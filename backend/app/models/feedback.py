@@ -16,3 +16,18 @@ class Feedback(Base):
     category = Column(String(40), nullable=False)
     reason = Column(Text, nullable=False)
     created_at = Column(DateTime, nullable=False, default=datetime.utcnow)
+    status = Column(String(20), nullable=False, server_default="pending")
+    priority = Column(String(12), nullable=False, server_default="medium")
+    resolved_at = Column(DateTime, nullable=True)
+
+
+class FeedbackHistory(Base):
+    __tablename__ = "feedback_history"
+
+    id = Column(Integer, primary_key=True)
+    feedback_id = Column(ForeignKey("feedback.id", ondelete="CASCADE"), nullable=False, index=True)
+    actor = Column(String(80), nullable=False)
+    status = Column(String(20), nullable=False)
+    priority = Column(String(12), nullable=False)
+    note = Column(Text, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=datetime.utcnow)

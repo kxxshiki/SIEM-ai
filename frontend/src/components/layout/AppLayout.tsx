@@ -1,5 +1,5 @@
 import { Suspense, useState } from "react";
-import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
+import { NavLink, Outlet, useNavigate } from "react-router-dom";
 import {
   Bell, BrainCircuit, CheckCircle2, FileText, LayoutDashboard, LogOut, Menu,
   MessageSquare, Network, Shield, ShieldCheck, Upload, UserCheck, MailWarning,
@@ -27,7 +27,7 @@ const USER_NAV_ITEMS: NavItem[] = [
   { to: "/threat-graph", label: "Graph Visualisation", icon: Network, end: false },
   { to: "/settings", label: "Account Preference", icon: Settings, end: false },
   { to: "/feedback", label: "Feedback", icon: MessageSquare, end: false },
-  { to: "/notifications", label: "Notification", icon: Bell, end: false },
+  { to: "/notifications", label: "Notifications", icon: Bell, end: false },
 ];
 
 const STAFF_NAV_ITEMS: NavItem[] = [
@@ -44,8 +44,6 @@ export default function AppLayout() {
   const [open, setOpen] = useState(false);
   const { user, logout, showWelcome, dismissWelcome } = useAuth();
   const navigate = useNavigate();
-  const location = useLocation();
-  const isSpamPage = location.pathname.startsWith("/spam");
   const navItems = user?.role === "admin"
     ? [{ ...STAFF_NAV_ITEMS[0], to: "/admin/dashboard", end: false },
       { to: "/admin/approvals", label: "User Management", icon: UserCheck, end: false },
@@ -53,6 +51,7 @@ export default function AppLayout() {
       { ...STAFF_NAV_ITEMS[2], to: "/admin/security-alerts" },
       { to: "/spam/spam-alerts", label: "Spam Alerts", icon: MailWarning, end: false },
       ...STAFF_NAV_ITEMS.slice(3),
+      { to: "/admin/feedback", label: "Feedback", icon: MessageSquare, end: false },
       { to: "/admin/settings", label: "System Settings", icon: Settings, end: false },
       ]
     : user?.role === "analyst" ? STAFF_NAV_ITEMS : USER_NAV_ITEMS;
@@ -158,7 +157,7 @@ export default function AppLayout() {
 
       {/* Page content */}
       <main className="pt-14">
-        <div className={cn("mx-auto w-full max-w-[1400px] px-4 py-6 sm:px-6", isSpamPage && "max-w-none px-0 py-0")}>
+        <div className="mx-auto w-full max-w-[1400px] px-4 py-6 sm:px-6">
           <Suspense fallback={<PageSkeleton />}>
             <Outlet context={spam} />
           </Suspense>

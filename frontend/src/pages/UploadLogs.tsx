@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type DragEvent } from "react";
 import { useCallback } from "react";
-import { Link } from "react-router-dom";
+import { Link, useLocation } from "react-router-dom";
 import axios from "axios";
 import { CheckCircle2, FileText, Loader2, RefreshCw, ServerCrash, Trash2, UploadCloud, XCircle } from "lucide-react";
 import { api, getErrorMessage } from "@/lib/api";
@@ -21,6 +21,7 @@ export default function UploadLogs() {
 }
 
 function UserUploadLogs() {
+  const { hash } = useLocation();
   const inputRef = useRef<HTMLInputElement>(null);
   const [files, setFiles] = useState<File[]>([]);
   const [dragging, setDragging] = useState(false);
@@ -36,6 +37,12 @@ function UserUploadLogs() {
   const [deletingUploadId, setDeletingUploadId] = useState<number | null>(null);
   const [deletingAll, setDeletingAll] = useState(false);
   const [deleteAllConfirmOpen, setDeleteAllConfirmOpen] = useState(false);
+
+  useEffect(() => {
+    if (hash === "#uploaded-files") {
+      document.getElementById("uploaded-files")?.scrollIntoView?.({ block: "start" });
+    }
+  }, [hash]);
 
   const loadUploadHistory = useCallback(async (showLoader = true) => {
     if (showLoader) setHistoryLoading(true);
@@ -345,7 +352,7 @@ function UserUploadLogs() {
           </CardContent>
         </Card>
 
-        <Card className="overflow-hidden border-border bg-card/95">
+        <Card id="uploaded-files" className="scroll-mt-16 overflow-hidden border-border bg-card/95">
           <CardHeader className="flex flex-row items-center justify-between gap-4 border-b border-border/70 px-5 py-4">
             <div>
               <CardTitle className="text-base">Uploaded files</CardTitle>

@@ -10,9 +10,11 @@ import ThreatGraph from "./ThreatGraph";
 import UploadLogs from "./UploadLogs";
 import AppLayout from "@/components/layout/AppLayout";
 import Spam from "./Spam";
+import Notifications from "./Notifications";
+import AdminFeedback from "./AdminFeedback";
 
 const mocks = vi.hoisted(() => ({
-  get: vi.fn(), post: vi.fn(), role: "user", getAlerts: vi.fn(), investigateAlert: vi.fn(),
+  get: vi.fn(), post: vi.fn(), patch: vi.fn(), role: "user", getAlerts: vi.fn(), getAlertById: vi.fn(), investigateAlert: vi.fn(),
   listPendingUsers: vi.fn(), listManagedUsers: vi.fn(), approveUser: vi.fn(),
   listAdminAuditLog: vi.fn(), listAnalystRoleCandidates: vi.fn(),
   deleteManagedUser: vi.fn(),
@@ -21,9 +23,9 @@ const mocks = vi.hoisted(() => ({
 vi.mock("@/context/AuthContext", () => ({ useAuth: () => ({ user: { role: mocks.role } }) }));
 vi.mock("@/lib/api", async (original) => ({
   ...await original<typeof import("@/lib/api")>(),
-  api: { defaults: { baseURL: "http://test/api/v1" }, get: mocks.get, post: mocks.post },
+  api: { defaults: { baseURL: "http://test/api/v1" }, get: mocks.get, post: mocks.post, patch: mocks.patch },
 }));
-vi.mock("@/api/alertsApi", () => ({ alertsApi: { getAlerts: mocks.getAlerts, investigateAlert: mocks.investigateAlert } }));
+vi.mock("@/api/alertsApi", () => ({ alertsApi: { getAlerts: mocks.getAlerts, getAlertById: mocks.getAlertById, investigateAlert: mocks.investigateAlert } }));
 vi.mock("@/lib/authApi", async (original) => ({
   ...await original<typeof import("@/lib/authApi")>(),
   listPendingUsers: mocks.listPendingUsers, listManagedUsers: mocks.listManagedUsers,
@@ -164,12 +166,58 @@ it("shows a queued admin upload and refreshes its processing status", async () =
   expect(await screen.findByText("completed", {}, { timeout: 3000 })).toBeVisible();
 });
 
+it("filters notifications and remembers read state after opening a linked alert", async () => {
+  const key = "siem-notification-reads:undefined";
+  localStorage.removeItem(key);
+  const alert = {
+    id: 35, alert_type: "Brute Force Attempt", severity: "critical", status: "RESOLVED",
+    description: "Repeated sign-in failures.", created_at: "2026-12-07T10:00:00Z",
+    investigated_at: "2026-12-07T10:01:00Z", investigation_result: "Correlated failures",
+    resolved_at: "2026-12-07T10:02:00Z", risk_score: 90, confidence: 0.9, rule_name: "signature_match",
+  };
+  mocks.get.mockImplementation((url: string) => Promise.resolve({ data: url === "/alerts" ? { alerts: [alert] } : [
+    { id: 20, filename: "access.log", status: "completed", created_at: "2026-12-07T09:00:00Z", logs_parsed: 50, alerts_created: 1 },
+  ] }));
+  mocks.getAlerts.mockResolvedValue([alert]);
+  mocks.getAlertById.mockResolvedValue(alert);
+  const renderFeed = () => render(<MemoryRouter initialEntries={["/notifications"]}>
+    <Routes>
+      <Route path="/notifications" element={<Notifications />} />
+      <Route path="/alerts" element={<Alerts />} />
+    </Routes>
+  </MemoryRouter>);
+  try {
+    const page = renderFeed();
+    expect(await screen.findByText("4 unread")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "System" }));
+    expect(screen.getByText("Log analysis completed")).toBeVisible();
+    expect(screen.queryByText("Security alert resolved")).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Security" }));
+    expect(screen.getByText("Investigation completed")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Filter by severity" }));
+    await userEvent.selectOptions(screen.getByLabelText("Severity"), "critical");
+    await userEvent.click(screen.getByRole("link", { name: "View alert" }));
+    expect(await screen.findByRole("button", { name: "Close alert details" })).toBeVisible();
+    expect(mocks.getAlertById).toHaveBeenCalledWith("35");
+
+    page.unmount();
+    renderFeed();
+    expect(await screen.findByText("3 unread")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: /^Unread$/ }));
+    expect(screen.queryByText("Repeated sign-in failures.")).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
+    expect(screen.getByText("No notifications match these filters.")).toBeVisible();
+  } finally {
+    localStorage.removeItem(key);
+  }
+});
+
 it("filters server alerts and investigates the selected alert ID", async () => {
   const alert = { id: 9, alert_type: "SSH failure", severity: "high", status: "NEW", rule_name: "signature_match", created_at: "2026-01-01T12:00:00Z", risk_score: 70, confidence: 0.8 };
   const updated = { ...alert, status: "UNDER_INVESTIGATION" };
   mocks.getAlerts.mockResolvedValueOnce([alert, { ...alert, id: 10, alert_type: "Port scan" }]).mockResolvedValue([updated]);
   mocks.investigateAlert.mockResolvedValue({ analysis: "Review the scoped source event." });
-  render(<Alerts />);
+  render(<MemoryRouter><Alerts /></MemoryRouter>);
   const search = await screen.findByPlaceholderText(/search alert/i);
   const first = await screen.findByRole("button", { name: "View alert 9" });
   await userEvent.type(search, "SSH");
@@ -232,4 +280,27 @@ it("requires confirmation before deleting a user and protects administrator acco
   } finally {
     confirm.mockRestore();
   }
+});
+
+it("shows submitted feedback and saves an administrative review", async () => {
+  const record = { id: 12, username: "reporter", email: "reporter@example.com", rating: 4,
+    category: "Bug Report", reason: "Upload progress jumped.", created_at: "2026-12-07T09:00:00Z" };
+  const before = { records: [{ ...record, status: "pending", priority: "medium" }], total: 1, counts: { pending: 1 },
+    average_rating: 4, average_resolution_days: null, categories: [{ name: "Bug Report", count: 1 }], rating_trend: [], history: [] };
+  mocks.get.mockResolvedValueOnce({ data: before }).mockResolvedValue({ data: {
+    ...before, records: [{ ...record, status: "resolved", priority: "high" }], counts: { resolved: 1 },
+    history: [{ id: 2, feedback_id: 12, actor: "admin", status: "resolved", priority: "high",
+      note: "Fixed progress display.", created_at: "2026-12-07T10:00:00Z" }],
+  } });
+  mocks.patch.mockResolvedValue({});
+  render(<AdminFeedback />);
+  await userEvent.click(await screen.findByRole("button", { name: "Review feedback 12" }));
+  await userEvent.selectOptions(screen.getByLabelText("Review status"), "resolved");
+  await userEvent.selectOptions(screen.getByLabelText("Priority"), "high");
+  await userEvent.type(screen.getByLabelText("Internal response or resolution note"), "Fixed progress display.");
+  await userEvent.click(screen.getByRole("button", { name: "Save review" }));
+  expect(mocks.patch).toHaveBeenCalledWith("/feedback/admin/12", {
+    status: "resolved", priority: "high", note: "Fixed progress display.",
+  });
+  expect(await screen.findByText("Fixed progress display.")).toBeVisible();
 });

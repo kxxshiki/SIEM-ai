@@ -1,7 +1,6 @@
 import { lazy, Suspense } from "react";
 import { Navigate, Route, Routes } from "react-router-dom";
 import ParticleNetworkBackground from "@/components/auth/ParticleNetworkBackground";
-import ComingSoon from "@/components/ComingSoon";
 import PageSkeleton from "@/components/PageSkeleton";
 import { PublicOnly, RequireAdmin, RequireAuth, RequireRoles } from "@/components/routing/guards";
 import Login from "@/pages/Login";
@@ -28,7 +27,9 @@ const AccountInformation = lazy(() => import("@/pages/AccountInformation"));
 const AccountSessions = lazy(() => import("@/pages/AccountSessions"));
 const PasswordChangeConfirm = lazy(() => import("@/pages/PasswordChangeConfirm"));
 const Feedback = lazy(() => import("@/pages/Feedback"));
+const AdminFeedback = lazy(() => import("@/pages/AdminFeedback"));
 const Spam = lazy(() => import("@/pages/Spam"));
+const Notifications = lazy(() => import("@/pages/Notifications"));
 const AIAnalysis = lazy(() => import("@/components/AIAnalysis"));
 const MITREAnalysis = lazy(() => import("@/pages/MITREAnalysis"));
 const DetectionRules = lazy(() => import("@/pages/DetectionRules"));
@@ -73,7 +74,7 @@ export default function App() {
                 <Route path="/settings/information" element={<AccountInformation />} />
                 <Route path="/settings/sessions" element={<AccountSessions />} />
                 <Route path="/feedback" element={<Feedback />} />
-                <Route path="/notifications" element={<ComingSoon title="Notifications" />} />
+                <Route element={<RequireRoles roles={["user"]} />}><Route path="/notifications" element={<Notifications />} /></Route>
                 <Route path="/account/connections" element={<ConnectedAccounts />} />
               </Route>
 
@@ -88,6 +89,7 @@ export default function App() {
                 <Route path="/admin/approvals" element={<Approvals />} />
                 <Route path="/admin/security-alerts" element={<AdminSecurityAlerts />} />
                 <Route path="/admin/settings" element={<AdminSystemSettings />} />
+                <Route path="/admin/feedback" element={<AdminFeedback />} />
               </Route>
             </Route>
 

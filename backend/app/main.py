@@ -38,6 +38,7 @@ from app.services import graph_sync_worker
 from app.services import login_protection
 from app.services import investigation_worker, upload_worker
 from app.api.v1 import ai
+from app.api.v1 import feedback
 
 
 app = FastAPI(
@@ -98,6 +99,7 @@ app.include_router(ml.router, prefix="/api/v1")
 app.include_router(mitre.router, prefix="/api/v1")
 app.include_router(graph.router, prefix="/api/v1")
 app.include_router(ai.router, prefix="/api/v1")
+app.include_router(feedback.router, prefix="/api/v1")
 
 
 def custom_openapi():

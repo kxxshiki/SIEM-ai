@@ -1,9 +1,8 @@
 ﻿import { Activity, Ban, BarChart3, ChevronRight, FileClock, Inbox, Link2, List, Mail, MapPin, ScanSearch, ShieldAlert } from "lucide-react";
 import { NavLink, Navigate, useLocation, useOutletContext } from "react-router-dom";
 import type { useSpamAlerts } from "@/components/SpamAlertNotice";
-import { formatDateTime } from "@/lib/utils";
+import { cn, formatDateTime } from "@/lib/utils";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { cn } from "@/lib/utils";
 
 const sections = [
   { id: "overview", label: "Spam Overview", icon: Activity },
@@ -33,11 +32,11 @@ const sectionDescriptions: Record<string, string> = {
 
 function EmptyState({ section }: { section: string }) {
   return (
-    <Card className="border-dashed shadow-none">
+    <Card className="border-border/80 bg-card/70 shadow-none backdrop-blur-md">
       <CardContent className="flex min-h-72 flex-col items-center justify-center p-8 text-center">
         <div className="mb-4 rounded-2xl bg-primary/10 p-4 text-primary"><Inbox size={25} aria-hidden="true" /></div>
-        <h2 className="text-base font-semibold">No spam data yet</h2>
-        <p className="mt-2 max-w-lg text-sm text-muted-foreground">
+        <h2 className="text-lg font-semibold">{section === "spam-alerts" ? "No open spam alerts" : "No spam data yet"}</h2>
+        <p className="mt-2 max-w-lg text-sm leading-relaxed text-muted-foreground">
           {sectionDescriptions[section] ?? sectionDescriptions.overview}
         </p>
         <p className="mt-3 text-xs text-muted-foreground">
@@ -48,17 +47,21 @@ function EmptyState({ section }: { section: string }) {
   );
 }
 
-function OverviewSections() {
+function OverviewSections({ alertCount }: { alertCount: number }) {
   return (
-    <div className="grid gap-4 lg:grid-cols-2 2xl:grid-cols-3">
+    <div className="grid auto-rows-fr gap-4 sm:grid-cols-2 xl:grid-cols-3">
       {sections.filter((section) => section.id !== "overview").map(({ id, label, icon: Icon }) => (
         <NavLink key={id} to={`/spam/${id}`} className="block rounded-2xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
-          <Card className="h-full min-h-40 shadow-none transition-colors hover:border-primary/40">
-            <CardHeader className="pb-2">
-              <CardTitle className="flex items-center gap-2 text-sm"><Icon size={15} className="text-primary" />{label}</CardTitle>
+          <Card className="flex h-full flex-col border-border/80 bg-card/70 shadow-lg shadow-primary/5 backdrop-blur-md hover:bg-card/90">
+            <CardHeader className="flex-row items-center gap-3 space-y-0 pb-3">
+              <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-primary/15 text-brand-purple"><Icon size={19} aria-hidden="true" /></span>
+              <CardTitle className="min-w-0 flex-1 text-base leading-snug">{label}</CardTitle>
+              <ChevronRight size={16} aria-hidden="true" className="shrink-0 text-muted-foreground" />
             </CardHeader>
-            <CardContent className="flex min-h-20 items-center justify-center text-xs text-muted-foreground">
-              No data yet
+            <CardContent className="text-sm leading-relaxed text-muted-foreground">
+              {id === "spam-alerts" && alertCount > 0
+                ? `${alertCount} open spam ${alertCount === 1 ? "alert" : "alerts"} to review.`
+                : sectionDescriptions[id]}
             </CardContent>
           </Card>
         </NavLink>
@@ -79,46 +82,47 @@ export default function Spam() {
   const title = sections.find((item) => item.id === section)?.label ?? "Spam Overview";
 
   return (
-    <div className="spam-workspace min-h-[calc(100vh-3.5rem)]">
-      <div className="border-b bg-card/80 px-4 py-4 sm:px-6">
-        <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-          <span>Security</span><ChevronRight size={13} /><span className="text-primary">Spam protection</span>
+    <div className="space-y-5">
+      <header>
+        <div className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
+          <span>Security</span><ChevronRight size={14} aria-hidden="true" /><span className="text-brand-purple">Spam protection</span>
         </div>
-        <h1 className="mt-1 text-xl font-bold tracking-tight">{title}</h1>
-      </div>
-      <div className="grid min-h-[calc(100vh-8rem)] lg:grid-cols-[220px_minmax(0,1fr)]">
-        <aside className="border-b bg-card/50 p-3 lg:border-b-0 lg:border-r">
-          <p className="px-3 pb-2 pt-1 text-[10px] font-bold uppercase tracking-widest text-muted-foreground">Spam security</p>
-          <nav className="flex gap-1 overflow-x-auto lg:flex-col lg:overflow-visible" aria-label="Spam sections">
+        <h1 className="mt-2 text-2xl font-bold tracking-tight sm:text-3xl">{title}</h1>
+      </header>
+      <div className="grid items-start gap-4 lg:grid-cols-[15rem_minmax(0,1fr)] lg:gap-5">
+        <aside className="rounded-2xl border border-border/80 bg-card/70 p-2 shadow-lg shadow-primary/5 backdrop-blur-md sm:p-3 lg:sticky lg:top-20">
+          <nav className="grid grid-cols-2 gap-1 sm:grid-cols-3 lg:grid-cols-1" aria-label="Spam sections">
             {sections.map(({ id, label, icon: Icon }) => (
               <NavLink
                 key={id}
                 to={`/spam/${id}`}
                 className={({ isActive }) => cn(
-                  "flex shrink-0 items-center gap-2.5 rounded-md px-3 py-2.5 text-xs transition-colors",
-                  isActive ? "bg-primary/10 font-semibold text-primary" : "text-muted-foreground hover:bg-accent hover:text-foreground"
+                  "flex min-h-11 items-center gap-2 rounded-lg border border-transparent px-2.5 py-2 text-sm font-medium leading-snug transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring lg:gap-3 lg:px-3 lg:text-base",
+                  isActive ? "border-primary/25 bg-primary/15 text-brand-purple" : "text-foreground/80 hover:bg-accent/70 hover:text-foreground"
                 )}
               >
-                <Icon size={15} aria-hidden="true" /><span>{label}</span>
+                <Icon size={18} aria-hidden="true" className="shrink-0" /><span>{label}</span>
               </NavLink>
             ))}
           </nav>
         </aside>
-        <main className="min-w-0 p-4 sm:p-6">
-          {section === "overview" ? <OverviewSections /> : section === "spam-alerts" && spam?.alerts.length ? (
-            <ul aria-label="Open spam alerts" className="space-y-3">
+        <section aria-label={title} className="min-w-0">
+          {section === "overview" ? <OverviewSections alertCount={spam?.alerts.length ?? 0} /> : section === "spam-alerts" && spam?.alerts.length ? (
+            <ul aria-label="Open spam alerts" className="space-y-4">
               {spam.alerts.map((alert) => (
                 <li key={alert.id}>
-                  <Card className={cn("bg-card/90", String(alert.id) === selectedAlert && "border-amber-400/70 ring-1 ring-amber-400/30")}>
-                    <CardHeader className="pb-2">
-                      <CardTitle className="flex flex-wrap items-center justify-between gap-2 text-base">
-                        <span>{alert.alert_type} <span className="text-sm font-normal text-muted-foreground">#{alert.id}</span></span>
-                        <span className="rounded-full bg-amber-500/15 px-2 py-1 text-xs capitalize text-amber-300">{alert.severity}</span>
-                      </CardTitle>
+                  <Card className={cn("border-border/80 bg-card/70 backdrop-blur-md", String(alert.id) === selectedAlert && "border-amber-400/70 ring-1 ring-amber-400/30")}>
+                    <CardHeader className="flex-row items-start gap-3 space-y-0 pb-3">
+                      <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-amber-500/15 text-amber-300"><ShieldAlert size={19} aria-hidden="true" /></span>
+                      <div className="min-w-0 flex-1">
+                        <CardTitle className="break-words text-lg leading-snug">{alert.alert_type}</CardTitle>
+                        <p className="mt-1 text-sm text-muted-foreground">#{alert.id}</p>
+                      </div>
+                      <span className="rounded-full bg-amber-500/15 px-2.5 py-1 text-sm capitalize text-amber-300">{alert.severity}</span>
                     </CardHeader>
-                    <CardContent className="space-y-2 text-sm">
-                      {alert.description && <p>{alert.description}</p>}
-                      <p className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
+                    <CardContent className="space-y-3 text-sm">
+                      {alert.description && <p className="break-words leading-relaxed">{alert.description}</p>}
+                      <p className="flex flex-wrap gap-x-4 gap-y-1 border-t border-border/80 pt-3 text-muted-foreground">
                         <time dateTime={alert.created_at}>{formatDateTime(alert.created_at)}</time>
                         {alert.ip_address && <span>Source IP {alert.ip_address}</span>}
                         <span>{alert.status.replace(/_/g, " ")}</span>
@@ -129,9 +133,9 @@ export default function Spam() {
               ))}
             </ul>
           ) : section === "spam-alerts" && (spam?.loading || spam?.error) ? (
-            <p role={spam.error ? "alert" : "status"}>{spam.error ? "Could not load spam alerts." : "Loading spam alerts…"}</p>
+            <Card className="bg-card/70 backdrop-blur-md"><p className="p-5 text-sm text-muted-foreground" role={spam.error ? "alert" : "status"}>{spam.error ? "Could not load spam alerts." : "Loading spam alerts…"}</p></Card>
           ) : <EmptyState section={section} />}
-        </main>
+        </section>
       </div>
     </div>
   );

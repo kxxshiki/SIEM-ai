@@ -1,10 +1,15 @@
-from fastapi import APIRouter, Depends
-from pydantic import BaseModel, Field
+from datetime import datetime, timedelta, timezone
+from typing import Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, ConfigDict, Field
+from sqlalchemy import extract, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_db, get_current_user
+from app.core.security import require_admin
 from app.ml.models.user import User
-from app.models.feedback import Feedback
+from app.models.feedback import Feedback, FeedbackHistory
 
 router = APIRouter(prefix="/feedback", tags=["Feedback"])
 
@@ -20,6 +25,62 @@ class FeedbackCreate(BaseModel):
 class FeedbackResponse(BaseModel):
     message: str
     id: int
+
+
+FeedbackStatus = Literal["pending", "in_progress", "resolved"]
+FeedbackPriority = Literal["low", "medium", "high"]
+
+
+class FeedbackUpdate(BaseModel):
+    status: FeedbackStatus
+    priority: FeedbackPriority
+    note: str = Field(default="", max_length=4000)
+
+
+class FeedbackRecord(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    username: str
+    email: str
+    rating: int
+    category: str
+    reason: str
+    status: FeedbackStatus
+    priority: FeedbackPriority
+    created_at: datetime
+    resolved_at: datetime | None
+
+
+class FeedbackHistoryRecord(FeedbackUpdate):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    feedback_id: int
+    actor: str
+    note: str | None
+    created_at: datetime
+
+
+class FeedbackCategoryCount(BaseModel):
+    name: str
+    count: int
+
+
+class FeedbackRatingPoint(BaseModel):
+    date: str
+    value: float
+
+
+class FeedbackAdminPage(BaseModel):
+    records: list[FeedbackRecord]
+    total: int
+    counts: dict[str, int]
+    average_rating: float | None
+    average_resolution_days: float | None
+    categories: list[FeedbackCategoryCount]
+    rating_trend: list[FeedbackRatingPoint]
+    history: list[FeedbackHistoryRecord]
 
 
 @router.post("", response_model=FeedbackResponse, status_code=201)
@@ -40,3 +101,72 @@ def submit_feedback(
     db.commit()
     db.refresh(feedback)
     return FeedbackResponse(message="Feedback submitted successfully", id=feedback.id)
+
+
+@router.get("/admin", response_model=FeedbackAdminPage)
+def list_feedback(
+    _: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+    status: FeedbackStatus | None = None,
+    category: str | None = Query(default=None, max_length=40),
+    search: str = Query(default="", max_length=160),
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=25, ge=1, le=100),
+):
+    filters = []
+    if status:
+        filters.append(Feedback.status == status)
+    if category:
+        filters.append(Feedback.category == category)
+    if term := search.strip():
+        filters.append(or_(*(column.icontains(term, autoescape=True)
+                             for column in (Feedback.username, Feedback.email, Feedback.reason))))
+    counts = dict(db.execute(select(Feedback.status, func.count()).group_by(Feedback.status)).all())
+    categories = db.execute(select(Feedback.category, func.count().label("count"))
+                            .group_by(Feedback.category).order_by(func.count().desc(), Feedback.category)).all()
+    average_rating, average_resolution = db.execute(select(
+        func.avg(Feedback.rating),
+        func.avg(extract("epoch", Feedback.resolved_at - Feedback.created_at)) / 86400,
+    )).one()
+    day = func.date(Feedback.created_at)
+    first_day = datetime.now(timezone.utc).date() - timedelta(days=13)
+    trend = db.execute(select(day, func.avg(Feedback.rating)).where(day >= first_day)
+                       .group_by(day).order_by(day)).all()
+    return {
+        "records": db.scalars(select(Feedback).where(*filters)
+                             .order_by(Feedback.created_at.desc(), Feedback.id.desc()).offset(offset).limit(limit)).all(),
+        "total": db.scalar(select(func.count()).select_from(Feedback).where(*filters)),
+        "counts": counts,
+        "average_rating": average_rating,
+        "average_resolution_days": average_resolution,
+        "categories": [{"name": name, "count": count} for name, count in categories],
+        "rating_trend": [{"date": date.isoformat(), "value": round(float(value), 2)} for date, value in trend],
+        "history": db.scalars(select(FeedbackHistory).order_by(
+            FeedbackHistory.created_at.desc(), FeedbackHistory.id.desc()).limit(10)).all(),
+    }
+
+
+@router.patch("/admin/{feedback_id}", response_model=FeedbackRecord)
+def update_feedback(
+    feedback_id: int,
+    payload: FeedbackUpdate,
+    admin: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    entry = db.scalar(select(Feedback).where(Feedback.id == feedback_id).with_for_update())
+    if entry is None:
+        raise HTTPException(404, "Feedback not found.")
+    note = payload.note.strip()
+    if (entry.status, entry.priority) == (payload.status, payload.priority) and not note:
+        return entry
+    if entry.status != payload.status:
+        entry.resolved_at = (
+            datetime.now(timezone.utc).replace(tzinfo=None) if payload.status == "resolved" else None
+        )
+    entry.status = payload.status
+    entry.priority = payload.priority
+    db.add(FeedbackHistory(feedback_id=entry.id, actor=admin.username, status=entry.status,
+                           priority=entry.priority, note=note or None))
+    db.commit()
+    db.refresh(entry)
+    return entry

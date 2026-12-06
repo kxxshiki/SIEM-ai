@@ -1,5 +1,6 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import {
   Search,
   MoreHorizontal,
@@ -77,6 +78,8 @@ function formatDate(value?: string | null): string {
 }
 
 export default function Alerts() {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const requestedAlert = searchParams.get("alert");
   const [alerts, setAlerts] = useState<Alert[]>([]);
   const [advice, setAdvice] = useState<{ id: number; analysis: string } | null>(null);
   const [selectedAlert, setSelectedAlert] = useState<Alert | null>(null);
@@ -86,6 +89,24 @@ export default function Alerts() {
   const [actionError, setActionError] = useState("");
   const [actionAlertId, setActionAlertId] = useState<number | null>(null);
   const [recentUploads, setRecentUploads] = useState<UploadHistoryItem[]>([]);
+
+  useEffect(() => {
+    if (!requestedAlert || !/^\d+$/.test(requestedAlert)) return;
+    let active = true;
+    alertsApi.getAlertById(requestedAlert)
+      .then((alert) => { if (active) setSelectedAlert(alert); })
+      .catch((error) => { if (active) setActionError(getErrorMessage(error)); });
+    return () => { active = false; };
+  }, [requestedAlert]);
+
+  function closeAlert() {
+    setSelectedAlert(null);
+    if (requestedAlert) {
+      const next = new URLSearchParams(searchParams);
+      next.delete("alert");
+      setSearchParams(next, { replace: true });
+    }
+  }
 
   useEffect(() => {
     let active = true;
@@ -518,7 +539,7 @@ export default function Alerts() {
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
           onMouseDown={(event) => {
             if (event.target === event.currentTarget) {
-              setSelectedAlert(null);
+              closeAlert();
             }
           }}
         >
@@ -535,7 +556,7 @@ export default function Alerts() {
                 variant="ghost"
                 aria-label="Close alert details"
                 className="h-8 w-8 text-slate-400 hover:text-white"
-                onClick={() => setSelectedAlert(null)}
+                onClick={closeAlert}
               >
                 <X size={18} />
               </Button>
@@ -710,7 +731,7 @@ export default function Alerts() {
               <Button
                 variant="outline"
                 className="border-slate-700 text-slate-300 hover:bg-slate-800"
-                onClick={() => setSelectedAlert(null)}
+                onClick={closeAlert}
               >
                 Close
               </Button>
