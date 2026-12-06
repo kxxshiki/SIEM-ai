@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Set
 from app.ml.feature_engineering import build_feature_matrix
 from app.ml import predict as ml_predict
 from app.services import mitre_mapping_service
-from app.services.normalization_service import classify_event_type
+from app.services.normalization_service import EXECUTION_AUDIT_TYPES, classify_event_type, has_suspicious_execution
 
 
 logger = logging.getLogger(__name__)
@@ -72,6 +72,22 @@ def _normalize_confidence(value: Any) -> float:
     return min(max(confidence, 0.0), 1.0)
 
 
+def _has_detection_context(row: Dict[str, Any]) -> bool:
+    event_type = row.get("event_type") or "general"
+    raw_log = row.get("raw_log", "")
+    # The trained models lack execution and account history. Unclassified
+    # free text only supplies severity, time, and length as useful features.
+    if event_type == "general":
+        return bool(row.get("src_ip") and row.get("dst_ip"))
+    if event_type in EXECUTION_AUDIT_TYPES:
+        return has_suspicious_execution(raw_log)
+    return not (
+        event_type == "login_success"
+        and row.get("severity") in {"low", "info"}
+        and classify_event_type(raw_log) == "login_success"
+    )
+
+
 # ---------------------------------------------------------------------------
 # BATCH ML EVALUATION
 # ---------------------------------------------------------------------------
@@ -114,8 +130,13 @@ def evaluate_batch(
                 "Every normalized log row must be a dictionary"
             )
 
-    # Step 1: Build the feature matrix.
-    X = build_feature_matrix(rows)
+    candidates = [(row, log_id) for row, log_id in zip(rows, log_ids)
+                  if log_id not in skip_ids and _has_detection_context(row)]
+    if not candidates:
+        return []
+
+    # Keep prediction positions paired with their original database IDs.
+    X = build_feature_matrix([row for row, _ in candidates])
 
     # Step 2: Run batch predictions.
     is_anomaly, predicted_class, confidence = ml_predict.predict_batch(X)
@@ -124,7 +145,7 @@ def evaluate_batch(
         len(is_anomaly)
         == len(predicted_class)
         == len(confidence)
-        == len(rows)
+        == len(candidates)
     ):
         raise ValueError(
             "ML prediction outputs must match the number of input rows"
@@ -133,18 +154,7 @@ def evaluate_batch(
     alerts: List[Dict[str, Any]] = []
 
     # Step 3: Process each prediction without changing row/ID alignment.
-    for index, (row, log_id) in enumerate(zip(rows, log_ids)):
-        # Do not duplicate alerts already created by signature rules.
-        if log_id in skip_ids:
-            continue
-
-        # A low-severity success message alone is insufficient evidence for this
-        # model, whose features do not include account history or login context.
-        if (row.get("event_type") == "login_success"
-                and row.get("severity") in {"low", "info"}
-                and classify_event_type(row.get("raw_log", "")) == "login_success"):
-            continue
-
+    for index, (row, log_id) in enumerate(candidates):
         is_anom = bool(is_anomaly[index])
 
         try:

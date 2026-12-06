@@ -14,6 +14,7 @@ from app.core.redis_client import (
     increment_and_get_counts_batch_per_item,
 )
 from app.services import mitre_mapping_service
+from app.services.normalization_service import EXECUTION_AUDIT_TYPES, has_suspicious_execution
 
 
 logger = logging.getLogger(__name__)
@@ -74,6 +75,13 @@ THRESHOLD_RULES: Dict[str, Dict[str, Any]] = {
         "escalated_score": 85,
     },
 }
+
+
+def _match_signature(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    event_type = row.get("event_type")
+    if event_type in EXECUTION_AUDIT_TYPES and not has_suspicious_execution(row.get("raw_log", "")):
+        return None
+    return SIGNATURE_RULES.get(event_type)
 
 
 def score_to_severity(score: float) -> str:
@@ -171,7 +179,7 @@ def evaluate(
 ) -> Optional[Dict[str, Any]]:
     """Evaluate a single normalized log entry."""
     event_type = normalized.get("event_type")
-    signature = SIGNATURE_RULES.get(event_type)
+    signature = _match_signature(normalized)
 
     if signature is None:
         return None
@@ -248,7 +256,7 @@ def evaluate_batch(
             raise TypeError("Each normalized row must be a dictionary")
 
         event_type = row.get("event_type")
-        signature = SIGNATURE_RULES.get(event_type)
+        signature = _match_signature(row)
 
         if signature is None:
             continue

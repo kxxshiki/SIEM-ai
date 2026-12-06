@@ -1,7 +1,7 @@
 import os
-import re
 
 import pytest
+from dotenv import dotenv_values
 from sqlalchemy.engine import make_url
 
 _TEST_DB = os.environ.get("TEST_DATABASE_URL", "")
@@ -11,18 +11,13 @@ if not _TEST_DB:
         returncode=2,
     )
 
-_db_name = _TEST_DB.rsplit("/", 1)[-1].split("?")[0].lower()
-_test_schema = os.environ.get("TEST_DATABASE_SCHEMA", "")
-
-if _test_schema:
-    if not re.fullmatch(r"siem_test_[a-f0-9]{12}", _test_schema):
-        pytest.exit("TEST_DATABASE_SCHEMA must be a fresh siem_test_<12 hex digits> schema.", returncode=2)
-    url = make_url(_TEST_DB).update_query_dict({"options": f"-csearch_path={_test_schema},pg_catalog"})
-    _TEST_DB = url.render_as_string(hide_password=False)
-elif "test" not in _db_name:
+_test_url = make_url(_TEST_DB)
+_db_name = (_test_url.database or "").lower()
+_app_db = os.environ.get("DATABASE_URL") or dotenv_values(".env").get("DATABASE_URL")
+_app_db_name = (make_url(_app_db).database or "").lower() if _app_db else ""
+if _test_url.get_backend_name() != "postgresql" or "test" not in _db_name or _db_name == _app_db_name:
     pytest.exit(
-        f"Refusing to run: database '{_db_name}' must contain 'test' "
-        "(these tests drop tables).",
+        "Provide a separate PostgreSQL database with 'test' in its name.",
         returncode=2,
     )
 
@@ -35,7 +30,8 @@ os.environ.update({
     "SEED_DEFAULT_USERS": "false",
     "DEV_CONSOLE_DELIVERY": "false",
     "FRONTEND_URL": "http://testserver",
-    "NEO4J_URI": "bolt://127.0.0.1:7687",
+    "NEO4J_URI": "bolt://127.0.0.1:1",
+    "NEO4J_PASSWORD": "",
     "REQUIRE_ADMIN_APPROVAL": "true",
     "LOGIN_MAX_ATTEMPTS": "5",
     "OTP_MAX_ATTEMPTS": "5",
@@ -59,12 +55,11 @@ sys.modules["tests.helpers"] = helpers
 
 @pytest.fixture(scope="session", autouse=True)
 def _schema():
-    if _test_schema:
-        with engine.connect() as conn:
-            assert conn.execute(text("SELECT current_schema()")).scalar_one() == _test_schema
-            assert conn.execute(text("SELECT count(*) FROM information_schema.tables WHERE table_schema = :schema"),
-                                {"schema": _test_schema}).scalar_one() == 0
-    Base.metadata.drop_all(bind=engine)
+    with engine.connect() as conn:
+        if conn.execute(text("SELECT current_database()")).scalar_one().lower() != _db_name:
+            pytest.exit("Connected PostgreSQL database differs from the requested test database.", returncode=2)
+        if conn.execute(text("SELECT to_regclass('users')")).scalar_one() is not None:
+            pytest.exit("Use an empty test database. An existing users table was found.", returncode=2)
     Base.metadata.create_all(bind=engine)
     yield
     Base.metadata.drop_all(bind=engine)

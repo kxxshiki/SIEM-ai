@@ -86,7 +86,8 @@ def _process(outbox_id: int, generation: int) -> None:
                 error = "Neo4j write failed or Neo4j is unavailable."
         except Exception as exc:
             synced = False
-            error = f"{type(exc).__name__}: {str(exc).splitlines()[0][:240]}"
+            detail = str(exc).partition("\n")[0][:240]
+            error = f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
 
     db = SessionLocal()
     try:

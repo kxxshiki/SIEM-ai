@@ -1,0 +1,20 @@
+[
+  {"id":"ssh-key-success","threat":false,"message":"Accepted publickey for backup from 192.0.2.10 port 53022 ssh2"},
+  {"id":"ssh-password-success","threat":false,"message":"Accepted password for operator from 192.0.2.11 port 53022 ssh2"},
+  {"id":"web-success","threat":false,"message":"GET /health HTTP/1.1 200 OK"},
+  {"id":"service-warning","threat":false,"message":"Warning: archive volume is 80 percent full"},
+  {"id":"backup-error","threat":false,"message":"Backup job failed: destination temporarily unavailable"},
+  {"id":"windows-process-audit","threat":false,"message":"event_id=4688 New Process Name: C:\\Windows\\System32\\notepad.exe"},
+  {"id":"windows-script-audit","threat":false,"message":"event_id=4104 PowerShell inventory job read the installed application list"},
+  {"id":"clean-antivirus-scan","threat":false,"message":"Antivirus scan completed: no malware detected"},
+  {"id":"service-start","threat":false,"message":"System service started successfully"},
+  {"id":"allowed-connection","threat":false,"message":"Firewall allowed an outbound connection to the internal update server"},
+  {"id":"ssh-invalid-user","threat":true,"message":"Failed password for invalid user guest from 192.0.2.20 port 22 ssh2"},
+  {"id":"waf-signature","threat":true,"message":"WAF blocked a request after SQL injection signature matched"},
+  {"id":"network-scan","threat":true,"message":"Network sensor detected a port scan against the gateway"},
+  {"id":"traffic-flood","threat":true,"message":"Upstream gateway confirmed a DDoS traffic flood"},
+  {"id":"malware-verdict","threat":true,"message":"Endpoint quarantined a file after a positive malware verdict"},
+  {"id":"privilege-escalation","threat":true,"message":"Endpoint detector confirmed unauthorized privilege escalation"},
+  {"id":"suspicious-script","threat":true,"message":"event_id=4104 Endpoint detector reported suspicious PowerShell activity"},
+  {"id":"restricted-export","threat":true,"message":"Data-loss control prevented a restricted export by an unapproved application"}
+]
