@@ -16,6 +16,7 @@ interface Props {
   disabled?: boolean;
   placeholder?: string;
   labelAction?: ReactNode;
+  inlineLabelAction?: boolean;
   errorAction?: ReactNode;
 }
 
@@ -31,6 +32,7 @@ export default function PasswordField({
   disabled,
   placeholder,
   labelAction,
+  inlineLabelAction = false,
   errorAction,
 }: Props) {
   const [visible, setVisible] = useState(false);
@@ -42,8 +44,8 @@ export default function PasswordField({
       .join(" ") || undefined;
 
   return (
-    <div className="space-y-1.5">
-      <div className="flex items-center justify-between gap-2">
+    <div className="relative space-y-1.5">
+      <div className={`flex items-center gap-2 ${inlineLabelAction ? "" : "justify-between"}`}>
         <Label htmlFor={id}>{label}</Label>
         {labelAction}
       </div>

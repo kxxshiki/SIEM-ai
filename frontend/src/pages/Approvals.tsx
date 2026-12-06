@@ -1,9 +1,10 @@
 import { useMemo, useState, type FormEvent } from "react";
 import { Button } from "@/components/ui/button";
+import AdminAuditLogs from "@/components/AdminAuditLogs";
 import { formatDateTime } from "@/lib/utils";
 import { useCachedQuery } from "@/lib/queryCache";
 import {
-  approveUser, convertAnalystToUser, createAdminAccount, listAnalystRoleCandidates,
+  approveUser, convertAnalystToUser, createAdminAccount, deleteManagedUser, listAnalystRoleCandidates,
   listAdminAuditLog, listManagedUsers, listPendingUsers, rejectUser, setManagedUserStatus, toProblem,
   type AdminAuditEvent, type AnalystRoleCandidate, type ManagedUser, type PendingUser,
 } from "@/lib/authApi";
@@ -16,7 +17,7 @@ const badge = (status: string) => status === "active" ? "bg-emerald-500/15 text-
 export default function Approvals() {
   const { data: pending, error, refresh: refreshPending } = useCachedQuery<PendingUser[]>("pending-users", listPendingUsers, { pollMs: 15000 });
   const { data: directory, error: directoryError, refresh: refreshDirectory } = useCachedQuery<ManagedUser[]>("managed-users", listManagedUsers, { pollMs: 30000 });
-  const { data: auditEvents, error: auditError } = useCachedQuery<AdminAuditEvent[]>("admin-audit-log", listAdminAuditLog, { pollMs: 30000 });
+  const { data: auditEvents, error: auditError, refresh: refreshAudit } = useCachedQuery<AdminAuditEvent[]>("admin-audit-log", listAdminAuditLog, { pollMs: 30000 });
   const { data: candidates, error: candidatesError, refresh: refreshCandidates } = useCachedQuery<AnalystRoleCandidate[]>("analyst-role-review", listAnalystRoleCandidates, { pollMs: 30000 });
   const [actionError, setActionError] = useState("");
   const [busyId, setBusyId] = useState<number | null>(null);
@@ -38,7 +39,7 @@ export default function Approvals() {
     ["Pending approvals", pending?.length ?? 0, "text-amber-300"],
   ] as const;
 
-  async function reload() { await Promise.all([refreshPending(), refreshDirectory(), refreshCandidates()]); }
+  async function reload() { await Promise.all([refreshPending(), refreshDirectory(), refreshCandidates(), refreshAudit()]); }
   const act = async (u: PendingUser, kind: "approve" | "reject") => {
     if (kind === "reject" && !window.confirm(`Reject ${u.username}? They will not be able to sign in.`)) return;
     setBusyId(u.id); setActionError("");
@@ -59,6 +60,13 @@ export default function Approvals() {
     setBusyId(user.id); setActionError("");
     try { await setManagedUserStatus(user.id, next); await reload(); }
     catch (err) { setActionError(toProblem(err).message); }
+    finally { setBusyId(null); }
+  }
+  async function removeUser(user: ManagedUser) {
+    if (!window.confirm(`Delete ${user.username}? This removes the account from the directory and revokes access. Audit history is kept.`)) return;
+    setBusyId(user.id); setActionError("");
+    try { await deleteManagedUser(user.id); await reload(); }
+    catch (err) { setActionError(toProblem(err, "Could not delete the user.").message); }
     finally { setBusyId(null); }
   }
   async function submitAdmin(event: FormEvent) {
@@ -99,7 +107,11 @@ export default function Approvals() {
         </div>
       </div>
       <div className="overflow-x-auto"><table className="w-full min-w-[780px] text-left text-sm"><thead><tr className="border-b text-xs uppercase tracking-wide text-muted-foreground"><th className="p-3">User</th><th className="p-3">Role</th><th className="p-3">Status</th><th className="p-3">Email verified</th><th className="p-3">Registered</th><th className="p-3">Action</th></tr></thead>
-        <tbody>{filtered.map((u) => <tr key={u.id} className="border-b last:border-0"><td className="p-3"><div className="font-medium">{u.full_name || u.username}</div><div className="text-xs text-muted-foreground">{u.username} · {u.email}</div></td><td className="p-3 capitalize">{u.role}</td><td className="p-3"><span className={`rounded-full px-2 py-1 text-xs ${badge(u.status)}`}>{u.status.replace(/_/g, " ")}</span></td><td className="p-3">{u.email_verified_at ? "Verified" : "Unverified"}</td><td className="p-3">{u.created_at ? formatDateTime(u.created_at) : "—"}</td><td className="p-3">{u.role === "admin" ? <span className="text-xs text-muted-foreground">Protected admin</span> : u.status === "awaiting_approval" || u.status === "pending" ? <span className="text-xs text-muted-foreground">Review below</span> : u.status === "rejected" ? <span className="text-xs text-muted-foreground">Rejected</span> : <Button size="sm" variant="outline" disabled={busyId === u.id} onClick={() => void statusAction(u)}>{u.status === "active" ? "Suspend" : "Activate"}</Button>}</td></tr>)}
+        <tbody>{filtered.map((u) => <tr key={u.id} className="border-b last:border-0"><td className="p-3"><div className="font-medium">{u.full_name || u.username}</div><div className="text-xs text-muted-foreground">{u.username} · {u.email}</div></td><td className="p-3 capitalize">{u.role}</td><td className="p-3"><span className={`rounded-full px-2 py-1 text-xs ${badge(u.status)}`}>{u.status.replace(/_/g, " ")}</span></td><td className="p-3">{u.email_verified_at ? "Verified" : "Unverified"}</td><td className="p-3">{u.created_at ? formatDateTime(u.created_at) : "—"}</td>
+        <td className="p-3">{u.role === "admin" ? <span className="text-xs text-muted-foreground">Protected admin</span> : <div className="flex flex-wrap items-center gap-2">
+          {u.status === "awaiting_approval" || u.status === "pending" ? <span className="text-xs text-muted-foreground">Review below</span> : u.status === "rejected" ? <span className="text-xs text-muted-foreground">Rejected</span> : <Button size="sm" variant="outline" disabled={busyId === u.id} onClick={() => void statusAction(u)}>{u.status === "active" ? "Suspend" : "Activate"}</Button>}
+          <Button size="sm" variant="destructive" aria-label={`Delete ${u.username}`} disabled={busyId === u.id} onClick={() => void removeUser(u)}>Delete</Button>
+        </div>}</td></tr>)}
         {directory && filtered.length === 0 && <tr><td colSpan={6} className="p-8 text-center text-muted-foreground">No accounts match these filters.</td></tr>}
         {!directory && !directoryError && <tr><td colSpan={6} className="p-8 text-center text-muted-foreground">Loading users…</td></tr>}</tbody></table></div>
     </section>
@@ -117,11 +129,6 @@ export default function Approvals() {
       </div>
     </section>
 
-    <section className="space-y-3 rounded-xl border bg-card p-4"><div><h2 className="text-lg font-semibold">Audit Log</h2><p className="text-sm text-muted-foreground">Recent account and administrator activity.</p></div>
-      {Boolean(auditError) && <p className="text-sm text-muted-foreground">Audit activity could not be loaded.</p>}
-      {!auditEvents && !auditError && <p className="text-sm text-muted-foreground">Loading activity…</p>}
-      {auditEvents?.length === 0 && <p className="text-sm text-muted-foreground">No recorded activity yet.</p>}
-      {auditEvents?.map((event) => <div key={event.id} className="flex flex-wrap items-center justify-between gap-2 border-b pb-2 text-sm last:border-0"><div><p className="font-medium">{event.action.replace(/_/g, " ")}</p><p className="text-xs text-muted-foreground">{event.user}{event.target ? ` · ${event.target}` : ""}</p></div><time className="text-xs text-muted-foreground">{event.timestamp ? formatDateTime(event.timestamp) : ""}</time></div>)}
-    </section>
+    <AdminAuditLogs events={auditEvents} hasError={Boolean(auditError)} />
   </div>;
 }

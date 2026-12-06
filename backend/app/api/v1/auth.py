@@ -4,8 +4,9 @@ import hmac
 import secrets
 from datetime import datetime, timedelta, timezone
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request, Response
 from fastapi.security import OAuth2PasswordRequestForm
+from jose import JWTError, jwt
 from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -32,8 +33,9 @@ from app.schemas.account import (
     CurrentPasswordChangeRequest,
 )
 from app.services import oauth_service as oa
-from app.schemas.auth import Token, UserOut
+from app.schemas.auth import LoginChallenge, LoginRecovery, Token, UserOut
 from app.services import delivery_service as delivery
+from app.services import login_protection as risk
 from app.services import verification_service as vs
 from app.models.user_session import UserSession
 from app.models.password_change_challenge import PasswordChangeChallenge
@@ -42,6 +44,12 @@ from app.models.auth_challenge import AuthChallenge
 log = logging.getLogger("siem.auth")
 router = APIRouter(prefix="/auth", tags=["Authentication"])
 PASSWORD_CHANGE_CONFIRM_MINUTES = 15
+LOGIN_RECOVERY_COOKIE = "siem_login_recovery"
+LOGIN_COOKIE_PATH = "/api/v1/auth"
+LOGIN_RATE_RESPONSE = {
+    429: {"description": "Sign-in temporarily throttled",
+          "headers": {"Retry-After": {"schema": {"type": "integer"}, "description": "Seconds to wait"}}},
+}
 
 
 def _password_change_digest(token: str) -> str:
@@ -93,16 +101,39 @@ def _issue_and_send_email(db: Session, user: User) -> None:
     delivery.send_email(user.email, subject, text, body)
 
 
-def _canonical_ident(ident: str) -> str:
-    return ident.strip().lower()
-
-
 def _find_user(db: Session, ident: str):
     if "@" in ident:
         return db.execute(
             select(User).where(func.lower(User.email) == ident.lower())
         ).scalar_one_or_none()
     return db.execute(select(User).where(User.username == ident)).scalar_one_or_none()
+
+
+def _lock_login_user(db: Session, user_id: int) -> User | None:
+    return db.scalar(select(User).where(User.id == user_id).with_for_update()
+                     .execution_options(populate_existing=True))
+
+
+def _has_login_recovery(request: Request, user: User | None) -> bool:
+    proof = request.cookies.get(LOGIN_RECOVERY_COOKIE)
+    if not proof or user is None:
+        return False
+    try:
+        claims = jwt.decode(proof, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
+        return (claims.get("scope") == "login_recovery" and claims.get("sub") == str(user.id)
+                and claims.get("tv") == user.token_version and claims.get("ip") == _ip(request))
+    except JWTError:
+        return False
+
+
+def _set_login_recovery(response: Response, request: Request, user: User) -> None:
+    proof = jwt.encode(
+        {"scope": "login_recovery", "sub": str(user.id), "tv": user.token_version,
+         "ip": _ip(request), "exp": datetime.now(timezone.utc) + timedelta(seconds=settings.LOGIN_RECOVERY_SECONDS)},
+        settings.SECRET_KEY, algorithm=settings.ALGORITHM,
+    )
+    response.set_cookie(LOGIN_RECOVERY_COOKIE, proof, max_age=settings.LOGIN_RECOVERY_SECONDS,
+                        httponly=True, secure=settings.is_production, samesite="lax", path=LOGIN_COOKIE_PATH)
 
 # ---------- registration ----------
 @router.post("/register", response_model=RegisterResponse, status_code=201)
@@ -155,19 +186,11 @@ def _authenticate(
 ):
     ident = form_data.username.strip()
     ip = _ip(request)
-
-    acct_key = f"login:fail:acct:{_canonical_ident(ident)}"
-    ip_key = f"login:fail:ip:{ip}"
-
-    if (
-        limiter.count(acct_key) >= settings.LOGIN_MAX_ATTEMPTS
-        or limiter.count(ip_key) >= settings.LOGIN_MAX_ATTEMPTS * 4
-    ):
-        raise _too_many(
-            max(limiter.ttl(acct_key), limiter.ttl(ip_key))
-        )
-
     user = _find_user(db, ident)
+    account = risk.account_key(ident, user.id if user else None)
+    recovered = _has_login_recovery(request, user)
+    if not recovered:
+        risk.check_password_attempt(db, ident, ip)
 
     if user is not None:
         valid, new_hash = verify_and_update(
@@ -179,9 +202,8 @@ def _authenticate(
         valid, new_hash = False, None
 
     if not valid:
-        limiter.hit(acct_key, settings.LOGIN_WINDOW_SECONDS)
-        limiter.hit(ip_key, settings.LOGIN_WINDOW_SECONDS)
-
+        risk.failure(db, account, ident, ip, portal_role.value, "password",
+                     user.username if user else None, recovered=recovered)
         if user is not None:
             db.add(
                 AuditLog(
@@ -190,7 +212,7 @@ def _authenticate(
                     target=None,
                 )
             )
-            db.commit()
+        risk.commit_failure(db)
 
         raise HTTPException(
             status_code=401,
@@ -208,7 +230,7 @@ def _authenticate(
             },
         )
 
-    if user.status == UserStatus.disabled.value:
+    if user.status in (UserStatus.disabled.value, UserStatus.deleted.value):
         raise HTTPException(
             status_code=403,
             detail={
@@ -244,45 +266,80 @@ def _authenticate(
             },
         )
 
+    # Serialize OTP issuance and verification for this user across workers.
+    previous_hash = user.hashed_password
+    user = _lock_login_user(db, user.id)
+    if not user or user.role != portal_role or user.status != UserStatus.active.value:
+        raise HTTPException(403, "This account cannot use this sign-in portal")
+    if user.hashed_password != previous_hash:
+        valid, new_hash = verify_and_update(form_data.password, user.hashed_password)
+        if not valid:
+            raise HTTPException(401, "Incorrect username or password")
     if new_hash:
         user.hashed_password = new_hash
     if not user.email:
         raise HTTPException(503, "Email authentication is not configured for this account")
-    if not limiter.acquire(f"cd:login-otp:{user.id}", settings.OTP_RESEND_COOLDOWN_SECONDS):
-        raise _too_many(limiter.ttl(f"cd:login-otp:{user.id}"))
+
+    latest = _latest_login_otp(db, user)
+    now = vs.utcnow()
+    if latest and latest.consumed_at is None and latest.expires_at > now:
+        result = _login_otp_response(user, portal_role.value, latest, "Use the verification code already sent")
+        db.commit()
+        return result
+    if latest and latest.attempts >= settings.OTP_MAX_ATTEMPTS:
+        _check_resend_cooldown(latest)
+    return _issue_login_otp(db, user, portal_role.value)
+
+
+def _latest_login_otp(db: Session, user: User) -> AuthChallenge | None:
+    return db.scalar(select(AuthChallenge).where(
+        AuthChallenge.user_id == user.id, AuthChallenge.purpose == vs.LOGIN_OTP,
+    ).order_by(AuthChallenge.id.desc()).limit(1))
+
+
+def _check_resend_cooldown(challenge: AuthChallenge) -> None:
+    remaining = settings.OTP_RESEND_COOLDOWN_SECONDS - (vs.utcnow() - challenge.created_at).total_seconds()
+    if remaining > 0:
+        raise _too_many(int(remaining) + 1)
+
+
+def _login_otp_response(user: User, portal: str, row: AuthChallenge, message: str) -> LoginChallenge:
+    return LoginChallenge(challenge_token=vs.create_login_challenge(user, portal, row.id),
+                          email_masked=_mask_email(user.email),
+                          expires_in=max(1, int((row.expires_at - vs.utcnow()).total_seconds())),
+                          message=message)
+
+
+def _issue_login_otp(db: Session, user: User, portal: str) -> LoginChallenge:
     try:
         code = vs.issue_otp(db, user, vs.LOGIN_OTP, user.email)
         subject, text, body = delivery.login_otp_email(user.full_name or user.username, code)
         delivery.send_email(user.email, subject, text, body)
-        otp_row = db.execute(select(AuthChallenge).where(
-            AuthChallenge.user_id == user.id, AuthChallenge.purpose == vs.LOGIN_OTP,
-            AuthChallenge.consumed_at.is_(None),
-        ).order_by(AuthChallenge.created_at.desc()).limit(1)).scalar_one()
-        challenge = vs.create_login_challenge(user, portal_role.value, otp_row.id)
+        result = _login_otp_response(user, portal, _latest_login_otp(db, user), "Verification code sent")
         db.commit()
+        return result
     except delivery.DeliveryError:
         db.rollback()
-        limiter.release(f"cd:login-otp:{user.id}")
         raise HTTPException(503, "Email delivery is not configured or is temporarily unavailable")
-    return {"challenge_token": challenge, "email_masked": _mask_email(user.email),
-            "expires_in": settings.OTP_TTL_SECONDS, "message": "Verification code sent"}
 
 
-@router.post("/login")
+@router.post("/login", response_model=LoginChallenge, responses=LOGIN_RATE_RESPONSE)
 def login(
     request: Request,
     form_data: OAuth2PasswordRequestForm = Depends(),
     db: Session = Depends(get_db),
 ):
+    """Start user sign-in. Submit the emailed OTP at /login/verify for a bearer token."""
     return _authenticate(request, form_data, db)
 
 
-@router.post("/admin/login")
+@router.post("/admin/login", response_model=LoginChallenge, responses=LOGIN_RATE_RESPONSE)
 def admin_login(
     request: Request,
     form_data: OAuth2PasswordRequestForm = Depends(),
     db: Session = Depends(get_db),
 ):
+    """Start admin sign-in. Submit the emailed OTP at /admin/login/verify for a bearer token."""
     return _authenticate(request, form_data, db, portal_role=UserRole.admin)
 
 
@@ -290,71 +347,67 @@ def _login_challenge_user(token: str, portal: UserRole, db: Session) -> tuple[Us
     parsed = vs.read_login_challenge(token)
     if not parsed or parsed[1] != portal.value:
         raise HTTPException(401, "Verification session expired. Sign in again")
-    user = db.get(User, parsed[0])
+    user = _lock_login_user(db, parsed[0])
     if not user or user.role != portal or user.status != UserStatus.active.value:
         raise HTTPException(403, "This account cannot use this sign-in portal")
+    if parsed[3] != user.token_version:
+        raise HTTPException(401, "Verification session expired. Sign in again")
     return user, parsed[2]
 
 
-def _finish_login(user: User, request: Request, db: Session) -> Token:
+def _finish_login(user: User, request: Request, response: Response, db: Session) -> Token:
     token = create_user_session(db, user, request)
     db.add(AuditLog(user=user.username, action="login", target=None))
+    risk.reset(db, risk.account_key("", user.id), _ip(request), user.username, user.email)
     db.commit()
-    # A fully completed, OTP-verified login resets both identifier variants
-    # and this client's failure counter. Password entry alone does not reset it.
-    limiter.reset(f"login:fail:acct:{user.username.lower()}")
-    limiter.reset(f"login:fail:acct:{user.email.lower()}")
-    limiter.reset(f"login:fail:ip:{_ip(request)}")
+    if _has_login_recovery(request, user):
+        response.delete_cookie(LOGIN_RECOVERY_COOKIE, path=LOGIN_COOKIE_PATH)
     return Token(access_token=token, username=user.username, role=user.role)
 
 
-@router.post("/login/verify", response_model=Token)
-def verify_login_otp(payload: OtpRequest, request: Request, db: Session = Depends(get_db)):
-    challenge = request.headers.get("X-Login-Challenge", "")
-    user, challenge_id = _login_challenge_user(challenge, UserRole.user, db)
-    result = vs.verify_otp(db, user.id, vs.LOGIN_OTP, payload.code, challenge_id)
+def _verify_login(payload: OtpRequest, request: Request, response: Response, challenge: str,
+                  db: Session, portal: UserRole) -> Token:
+    ip = _ip(request)
+    user, challenge_id = _login_challenge_user(challenge, portal, db)
+    result = vs.verify_otp(db, user.id, vs.LOGIN_OTP, payload.code, challenge_id, commit_failure=False)
     if result is not vs.OtpResult.ok:
+        if result in (vs.OtpResult.invalid, vs.OtpResult.locked):
+            risk.failure(db, risk.account_key("", user.id), user.username, ip, portal.value, "otp", user.username)
+        risk.commit_failure(db)
         raise _otp_error(result)
-    return _finish_login(user, request, db)
+    return _finish_login(user, request, response, db)
 
 
-@router.post("/admin/login/verify", response_model=Token)
-def verify_admin_login_otp(payload: OtpRequest, request: Request, db: Session = Depends(get_db)):
-    challenge = request.headers.get("X-Login-Challenge", "")
-    user, challenge_id = _login_challenge_user(challenge, UserRole.admin, db)
-    result = vs.verify_otp(db, user.id, vs.LOGIN_OTP, payload.code, challenge_id)
-    if result is not vs.OtpResult.ok:
-        raise _otp_error(result)
-    return _finish_login(user, request, db)
+@router.post("/login/verify", response_model=Token, responses=LOGIN_RATE_RESPONSE)
+def verify_login_otp(payload: OtpRequest, request: Request, response: Response,
+                     challenge: str = Header(default="", alias="X-Login-Challenge"), db: Session = Depends(get_db)):
+    """Submit the emailed code and the challenge_token in X-Login-Challenge."""
+    return _verify_login(payload, request, response, challenge, db, UserRole.user)
 
 
-@router.post("/login/resend")
+@router.post("/admin/login/verify", response_model=Token, responses=LOGIN_RATE_RESPONSE)
+def verify_admin_login_otp(payload: OtpRequest, request: Request, response: Response,
+                           challenge: str = Header(default="", alias="X-Login-Challenge"), db: Session = Depends(get_db)):
+    """Submit the emailed code and the challenge_token in X-Login-Challenge."""
+    return _verify_login(payload, request, response, challenge, db, UserRole.admin)
+
+
+@router.post("/login/resend", response_model=LoginChallenge, responses=LOGIN_RATE_RESPONSE)
 def resend_login_otp(payload: TokenRequest, request: Request, db: Session = Depends(get_db)):
     parsed = vs.read_login_challenge(payload.token)
     if not parsed or parsed[1] not in (UserRole.user.value, UserRole.admin.value):
         raise HTTPException(401, "Verification session expired. Sign in again")
-    user = db.get(User, parsed[0])
-    if not user or user.role.value != parsed[1] or user.status != UserStatus.active.value:
+    user = _lock_login_user(db, parsed[0])
+    if (not user or user.role.value != parsed[1] or user.status != UserStatus.active.value
+            or parsed[3] != user.token_version):
         raise HTTPException(401, "Verification session expired. Sign in again")
-    key = f"cd:login-otp:{user.id}"
-    if not limiter.acquire(key, settings.OTP_RESEND_COOLDOWN_SECONDS):
-        raise _too_many(limiter.ttl(key))
-    try:
-        code = vs.issue_otp(db, user, vs.LOGIN_OTP, user.email)
-        subject, text, body = delivery.login_otp_email(user.full_name or user.username, code)
-        delivery.send_email(user.email, subject, text, body)
-        otp_row = db.execute(select(AuthChallenge).where(
-            AuthChallenge.user_id == user.id, AuthChallenge.purpose == vs.LOGIN_OTP,
-            AuthChallenge.consumed_at.is_(None),
-        ).order_by(AuthChallenge.created_at.desc()).limit(1)).scalar_one()
-        renewed_challenge = vs.create_login_challenge(user, parsed[1], otp_row.id)
-        db.commit()
-    except delivery.DeliveryError:
-        db.rollback()
-        limiter.release(key)
-        raise HTTPException(503, "Email delivery is not configured or is temporarily unavailable")
-    return {"challenge_token": renewed_challenge, "email_masked": _mask_email(user.email),
-            "expires_in": settings.OTP_TTL_SECONDS, "message": "A new verification code was sent"}
+    latest = _latest_login_otp(db, user)
+    if latest is None or latest.id != parsed[2]:
+        raise HTTPException(401, "Verification session expired. Sign in again")
+    if latest.consumed_at and latest.attempts < settings.OTP_MAX_ATTEMPTS and latest.consumed_at < latest.expires_at:
+        raise HTTPException(401, "Verification session expired. Sign in again")
+    _check_resend_cooldown(latest)
+    return _issue_login_otp(db, user, parsed[1])
 
 
 @router.get("/me", response_model=UserOut)
@@ -638,13 +691,15 @@ def forgot_password(payload: ForgotPasswordRequest, request: Request,
     user = db.execute(
         select(User).where(func.lower(User.email) == payload.email.lower())
     ).scalar_one_or_none()
-    if (user and user.status != UserStatus.disabled.value
+    if (user and user.status not in (UserStatus.disabled.value, UserStatus.deleted.value)
             and limiter.acquire(f"cd:reset:{user.id}", settings.OTP_RESEND_COOLDOWN_SECONDS)):
-        token = vs.issue_link_token(db, user, vs.PASSWORD_RESET,
-                                    settings.RESET_TOKEN_TTL_MINUTES, user.email)
-        db.commit()
-        # Sent in the background so response time does not reveal whether the account exists.
-        background.add_task(_send_reset_email, user.full_name or user.username, user.email, token)
+        user = _lock_login_user(db, user.id)
+        if user and user.status not in (UserStatus.disabled.value, UserStatus.deleted.value):
+            token = vs.issue_link_token(db, user, vs.PASSWORD_RESET, settings.RESET_TOKEN_TTL_MINUTES,
+                                        user.email, replace_existing=False)
+            recipient = (user.full_name or user.username, user.email)
+            db.commit()
+            background.add_task(_send_reset_email, *recipient, token)
     return generic
 
 
@@ -655,14 +710,40 @@ def validate_reset_token(payload: TokenRequest, request: Request, db: Session = 
     return TokenValidity(valid=vs.peek_link(db, vs.PASSWORD_RESET, payload.token) is not None)
 
 
+def _consume_account_recovery(db: Session, token: str) -> User:
+    link = vs.peek_link(db, vs.PASSWORD_RESET, token)
+    error = HTTPException(400, "This link is invalid, expired, or already used")
+    if link is None:
+        raise error
+    # Lock the account before locking a particular link. Concurrent matches
+    # for different links must serialize before either can invalidate the rest.
+    user = _lock_login_user(db, link.user_id)
+    if (user is None or user.status in (UserStatus.disabled.value, UserStatus.deleted.value)
+            or vs.consume_link(db, vs.PASSWORD_RESET, token) is None):
+        raise error
+    return user
+
+
+@router.post("/login/recovery", response_model=LoginRecovery, responses=LOGIN_RATE_RESPONSE)
+def recover_login(payload: TokenRequest, request: Request, response: Response, db: Session = Depends(get_db)):
+    """Exchange an emailed recovery link for temporary access to password and OTP sign-in."""
+    user = _consume_account_recovery(db, payload.token)
+    if user.role not in {UserRole.user, UserRole.admin} or user.status != UserStatus.active.value:
+        raise HTTPException(400, "This link cannot be used for sign-in recovery")
+    vs.invalidate_active(db, user.id, vs.PASSWORD_RESET)
+    db.add(AuditLog(user=user.username, action="login_recovery_verified", target=None))
+    result = LoginRecovery(portal=user.role.value)
+    _set_login_recovery(response, request, user)
+    db.commit()
+    return result
+
+
 @router.post("/reset-password", response_model=MessageResponse)
-def reset_password(payload: ResetPasswordRequest, request: Request, db: Session = Depends(get_db)):
+def reset_password(payload: ResetPasswordRequest, request: Request, response: Response,
+                   db: Session = Depends(get_db)):
     if limiter.hit(f"verify:ip:{_ip(request)}", 600) > 30:
         raise _too_many()
-    ch = vs.consume_link(db, vs.PASSWORD_RESET, payload.token)
-    if ch is None:
-        raise HTTPException(400, "This link is invalid, expired or already used")
-    user = vs.lock_user(db, ch.user_id)
+    user = _consume_account_recovery(db, payload.token)
     problems = password_problems(payload.new_password, username=user.username, email=user.email)
     if problems:
         db.rollback()                              # un-consumes the token so the user can retry
@@ -670,6 +751,7 @@ def reset_password(payload: ResetPasswordRequest, request: Request, db: Session 
     user.hashed_password = get_password_hash(payload.new_password)
     user.token_version += 1                        # every old session / token dies now
     vs.invalidate_active(db, user.id, vs.PASSWORD_RESET)
+    vs.invalidate_active(db, user.id, vs.LOGIN_OTP)
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     db.query(UserSession).filter(
         UserSession.user_id == user.id,
@@ -680,9 +762,9 @@ def reset_password(payload: ResetPasswordRequest, request: Request, db: Session 
         PasswordChangeChallenge.consumed_at.is_(None),
     ).update({PasswordChangeChallenge.consumed_at: now})
     db.add(AuditLog(user=user.username, action="password_reset", target=None))
+    risk.reset(db, risk.account_key("", user.id), _ip(request), user.username, user.email)
+    _set_login_recovery(response, request, user)
     db.commit()
-    limiter.reset(f"login:fail:acct:{user.username.lower()}")
-    limiter.reset(f"login:fail:acct:{user.email.lower()}")
     return MessageResponse(message="Password updated. You can now log in.")
 
 # ---------- admin approval ----------
@@ -690,7 +772,7 @@ def _locked_user_or_404(db: Session, user_id: int) -> User:
     user = db.execute(
         select(User).where(User.id == user_id).with_for_update()
     ).scalar_one_or_none()
-    if user is None:
+    if user is None or user.status == UserStatus.deleted.value:
         raise HTTPException(404, "User not found")
     return user
 
@@ -705,7 +787,8 @@ def pending_users(admin: User = Depends(require_admin), db: Session = Depends(ge
 
 @router.get("/admin/users", response_model=List[AdminUserOut])
 def admin_users(admin: User = Depends(require_admin), db: Session = Depends(get_db)):
-    return db.execute(select(User).order_by(User.created_at.desc(), User.id.desc())).scalars().all()
+    return db.scalars(select(User).where(User.status != UserStatus.deleted.value)
+                      .order_by(User.created_at.desc(), User.id.desc())).all()
 
 
 @router.get("/admin/audit-log")
@@ -747,6 +830,25 @@ def create_admin_account(
     return account
 
 
+def _revoke_managed_sessions(db: Session, account: User) -> None:
+    account.token_version += 1
+    db.query(UserSession).filter(
+        UserSession.user_id == account.id,
+        UserSession.revoked_at.is_(None),
+    ).update({UserSession.revoked_at: vs.utcnow()})
+
+
+@router.delete("/admin/users/{user_id}", status_code=204)
+def delete_managed_user(user_id: int, admin: User = Depends(require_admin), db: Session = Depends(get_db)):
+    account = _locked_user_or_404(db, user_id)
+    if account.role == UserRole.admin:
+        raise HTTPException(409, "Admin accounts cannot be deleted through user management")
+    account.status = UserStatus.deleted.value
+    _revoke_managed_sessions(db, account)
+    db.add(AuditLog(user=admin.username, action="user_deleted", target=account.username))
+    db.commit()
+
+
 @router.post("/admin/users/{user_id}/status", response_model=MessageResponse)
 def set_managed_user_status(
     user_id: int,
@@ -765,11 +867,7 @@ def set_managed_user_status(
         raise HTTPException(409, "Use the approval controls for pending or rejected accounts")
     account.status = status
     if status == UserStatus.disabled.value:
-        account.token_version += 1
-        db.query(UserSession).filter(
-            UserSession.user_id == account.id,
-            UserSession.revoked_at.is_(None),
-        ).update({UserSession.revoked_at: datetime.now(timezone.utc).replace(tzinfo=None)})
+        _revoke_managed_sessions(db, account)
     db.add(AuditLog(user=admin.username, action=f"user_{status}", target=account.username))
     db.commit()
     return MessageResponse(message=f"{account.username} {status}")

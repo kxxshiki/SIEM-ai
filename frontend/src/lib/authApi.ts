@@ -8,7 +8,6 @@ export interface RegisterInput {
   username: string;
   full_name?: string;
   email: string;
-  phone: string;
   password: string;
   confirm_password: string;
   email_proof: string;
@@ -158,10 +157,9 @@ export function toProblem(
     if (typeof extra.message === "string") message = extra.message;
   }
 
-  if (status === 429) {
-    message = `Too many attempts. ${
-      retryAfter ? `Try again in ${formatWait(retryAfter)}.` : "Try again later."
-    }`;
+  if (status === 429 && retryAfter) {
+    const recovery = message.includes("password recovery") ? " You can also use password recovery." : "";
+    message = `Too many attempts. Try again in ${formatWait(retryAfter)}.${recovery}`;
   } else if (status >= 500) {
     message = "Server error: the request could not be completed. Please try again shortly.";
   }
@@ -176,6 +174,7 @@ export async function beginEmailLogin(username: string, password: string, admin 
   body.set("password", password);
   const res = await client.post<LoginChallenge>(admin ? "/auth/admin/login" : "/auth/login", body, {
     timeout: AUTH_REQUEST_TIMEOUT_MS,
+    withCredentials: true,
   });
   return res.data;
 }
@@ -184,6 +183,7 @@ export async function verifyLoginEmailOtp(challenge: LoginChallenge, code: strin
   const path = admin ? "/auth/admin/login/verify" : "/auth/login/verify";
   const res = await client.post<LoginResponse>(path, { code }, {
     headers: { "X-Login-Challenge": challenge.challenge_token },
+    withCredentials: true,
   });
   return res.data;
 }
@@ -253,12 +253,19 @@ export async function validateResetToken(token: string): Promise<{ valid: boolea
   return res.data;
 }
 
+export async function recoverEmailLogin(token: string): Promise<{ portal: "admin" | "user" }> {
+  const res = await client.post<{ portal: "admin" | "user" }>(
+    "/auth/login/recovery", { token }, { withCredentials: true },
+  );
+  return res.data;
+}
+
 export async function resetPassword(input: {
   token: string;
   new_password: string;
   confirm_password: string;
 }): Promise<MessageResult> {
-  const res = await client.post<MessageResult>("/auth/reset-password", input);
+  const res = await client.post<MessageResult>("/auth/reset-password", input, { withCredentials: true });
   return res.data;
 }
 
@@ -300,6 +307,9 @@ export async function createAdminAccount(input: {
 export async function setManagedUserStatus(id: number, status: "active" | "disabled"): Promise<MessageResult> {
   const res = await api.post<MessageResult>(`/auth/admin/users/${id}/status`, null, { params: { status } });
   return res.data;
+}
+export async function deleteManagedUser(id: number): Promise<void> {
+  await api.delete(`/auth/admin/users/${id}`);
 }
 export async function changeUsername(input: { username: string; current_password: string }): Promise<LoginResponse> {
   const res = await api.post<LoginResponse>("/auth/account/username", input);

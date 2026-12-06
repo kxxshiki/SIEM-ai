@@ -1,5 +1,8 @@
 import json
 import os
+from pathlib import Path
+from threading import Event
+from time import perf_counter
 
 from app.db.postgres import SessionLocal
 from app.graph import graph_client
@@ -9,10 +12,104 @@ from app.models.log_entry import LogEntry
 from app.models.upload import Upload
 from app.config import settings
 from app.ml.models.user import UserRole
-from app.services import graph_sync_worker
+from app.services import graph_sync_worker, log_processing_service, upload_worker
 from app.tests.helpers import GOOD_PW, bearer, login, login_portal, make_user
 
 SUMMARY = "/api/v1/dashboard/summary"
+
+
+def test_ingested_spam_alert_is_visible_to_its_owner_and_admin_only(client, monkeypatch):
+    from app.api.v1 import logs
+
+    monkeypatch.setattr(logs, "investigate_alerts_batch", lambda ids: None)
+    owner = make_user("spam-owner")
+    other = make_user("spam-other")
+    admin = make_user("spam-admin", role=UserRole.admin)
+    owner_headers = bearer(login(client, owner.username, GOOD_PW).json()["access_token"])
+    other_headers = bearer(login(client, other.username, GOOD_PW).json()["access_token"])
+    admin_headers = bearer(login_portal(client, admin.username, GOOD_PW, "admin").json()["access_token"])
+    source = json.dumps([{"event_type": "spam_detected", "raw_log": "Mail gateway blocked a message as spam"}])
+    assert client.post("/api/v1/logs/upload", headers=owner_headers,
+                       files={"file": ("mail.json", source, "application/json")}).status_code == 200
+    endpoint = "/api/v1/alerts/spam"
+    owner_alerts = client.get(endpoint, headers=owner_headers).json()["alerts"]
+    assert [alert["alert_type"] for alert in owner_alerts] == ["Spam Detected"]
+    assert client.get(endpoint, headers=other_headers).json()["alerts"] == []
+    assert client.get(endpoint, headers=admin_headers).json()["alerts"][0]["id"] == owner_alerts[0]["id"]
+    assert client.get(endpoint).status_code == 401
+
+
+def test_user_uploads_20_files_in_one_request(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "UPLOAD_STAGING_DIR", str(tmp_path))
+    jobs = []
+    monkeypatch.setattr(upload_worker, "enqueue", jobs.extend)
+    user = make_user("batch-user")
+    headers = bearer(login(client, user.username, GOOD_PW).json()["access_token"])
+    files = [
+        ("files", (f"log-{index}.log", bytes([index]) * (32 * 1024), "text/plain"))
+        for index in range(20)
+    ]
+    endpoint = "/api/v1/logs/upload/batch"
+
+    started = perf_counter()
+    response = client.post(endpoint, headers=headers, files=files)
+    print(f"20-file user batch (640 KiB) acknowledgment: {(perf_counter() - started) * 1000:.1f} ms")
+    assert response.status_code == 202
+    results = response.json()["file_results"]
+    assert len(jobs) == len(results) == 20
+    assert [row["filename"] for row in results] == [entry[1][0] for entry in files]
+    assert all(row["status"] == "queued" for row in results)
+    with SessionLocal() as db:
+        assert db.query(Upload).filter_by(username=user.username, status="queued").count() == 20
+    payloads = {name: payload for _, (name, payload, _) in files}
+    assert all(Path(path).read_bytes() == payloads[name] for _, path, name, _ in jobs)
+
+    duplicate = client.post(endpoint, headers=headers, files=[files[0], files[0], ("files", ("empty.log", b""))])
+    assert [row["status"] for row in duplicate.json()["file_results"]] == ["duplicate", "duplicate", "failed"]
+    assert len(list(tmp_path.iterdir())) == 20
+
+
+def test_admin_upload_acknowledges_before_processing_and_keeps_deduplication(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "UPLOAD_STAGING_DIR", str(tmp_path))
+    monkeypatch.setattr(log_processing_service.investigation_worker, "enqueue", lambda ids: None)
+    admin = make_user("upload-admin", role=UserRole.admin)
+    member = make_user("upload-member")
+    headers = bearer(login_portal(client, admin.username, GOOD_PW, "admin").json()["access_token"])
+    member_headers = bearer(login(client, member.username, GOOD_PW).json()["access_token"])
+    entered, release = Event(), Event()
+    parse = log_processing_service.parse_file_content
+    file = ("access.log", b"Dec  7 11:05:01 host sshd[42]: Accepted publickey for demo from 192.0.2.80 port 53022 ssh2")
+    endpoint = "/api/v1/logs/admin/upload"
+
+    def blocked_parser(*args):
+        entered.set()
+        assert release.wait(10), "Upload was not acknowledged before processing"
+        return parse(*args)
+
+    monkeypatch.setattr(log_processing_service, "parse_file_content", blocked_parser)
+    assert client.post(endpoint, headers=member_headers, files={"file": file}).status_code == 403
+    try:
+        started = perf_counter()
+        response = client.post(endpoint, headers=headers, files={"file": file})
+        print(f"Admin upload acknowledgment for {len(file[1])} bytes: {(perf_counter() - started) * 1000:.1f} ms")
+        assert response.status_code == 202
+        assert response.json()["status"] == "queued"
+        upload_id = response.json()["upload_id"]
+        assert entered.wait(5)
+        with SessionLocal() as db:
+            assert db.get(Upload, upload_id).status == "processing"
+            assert db.query(LogEntry).filter_by(upload_id=upload_id).count() == 0
+        assert client.post(endpoint, headers=headers, files={"file": file}).json()["status"] == "duplicate"
+    finally:
+        release.set()
+        upload_worker.stop()
+
+    with SessionLocal() as db:
+        assert db.get(Upload, upload_id).status == "completed"
+        log = db.query(LogEntry).filter_by(upload_id=upload_id).one()
+        assert log.source_file == "access.log"
+        assert db.query(GraphSyncOutbox).filter_by(log_id=log.id, alert_id=None).count() == 1
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_real_log_upload_flows_through_detection_and_projection_outbox(client, monkeypatch):

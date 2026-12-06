@@ -56,8 +56,10 @@ def issue_otp(db: Session, user: User, purpose: str, sent_to: str) -> str:
     return code
 
 
-def issue_link_token(db: Session, user: User, purpose: str, ttl_minutes: int, sent_to: str) -> str:
-    invalidate_active(db, user.id, purpose)
+def issue_link_token(db: Session, user: User, purpose: str, ttl_minutes: int, sent_to: str,
+                     *, replace_existing: bool = True) -> str:
+    if replace_existing:
+        invalidate_active(db, user.id, purpose)
     token = secrets.token_urlsafe(32)
     db.add(AuthChallenge(
         user_id=user.id, purpose=purpose, code_hash=_digest(purpose, token),
@@ -67,7 +69,8 @@ def issue_link_token(db: Session, user: User, purpose: str, ttl_minutes: int, se
     return token
 
 
-def verify_otp(db: Session, user_id: int, purpose: str, code: str, challenge_id: Optional[int] = None) -> OtpResult:
+def verify_otp(db: Session, user_id: int, purpose: str, code: str, challenge_id: Optional[int] = None,
+               *, commit_failure: bool = True) -> OtpResult:
     """On OK the challenge is marked used but NOT committed; the caller commits together
     with the user update so both succeed or both fail."""
     query = select(AuthChallenge).where(
@@ -86,7 +89,8 @@ def verify_otp(db: Session, user_id: int, purpose: str, code: str, challenge_id:
     now = utcnow()
     if ch.expires_at <= now:
         ch.consumed_at = now
-        db.commit()
+        if commit_failure:
+            db.commit()
         return OtpResult.expired
     if hmac.compare_digest(ch.code_hash, _digest(purpose, code, user_id)):
         ch.consumed_at = now
@@ -95,7 +99,8 @@ def verify_otp(db: Session, user_id: int, purpose: str, code: str, challenge_id:
     locked = ch.attempts >= settings.OTP_MAX_ATTEMPTS
     if locked:
         ch.consumed_at = now
-    db.commit()
+    if commit_failure:
+        db.commit()
     return OtpResult.locked if locked else OtpResult.invalid
 
 
@@ -141,16 +146,17 @@ LOGIN_CHALLENGE_TTL_SECONDS = 15 * 60
 
 def create_login_challenge(user: User, portal: str, challenge_id: int) -> str:
     return jwt.encode({"scope": LOGIN_OTP, "sub": str(user.id), "portal": portal, "challenge_id": challenge_id,
+                       "tv": user.token_version,
                        "exp": datetime.now(timezone.utc) + timedelta(seconds=LOGIN_CHALLENGE_TTL_SECONDS)},
                       settings.SECRET_KEY, algorithm=settings.ALGORITHM)
 
 
-def read_login_challenge(token: str) -> Optional[tuple[int, str, int]]:
+def read_login_challenge(token: str) -> Optional[tuple[int, str, int, int]]:
     try:
         claims = jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
         if claims.get("scope") != LOGIN_OTP:
             return None
-        return int(claims["sub"]), str(claims["portal"]), int(claims["challenge_id"])
+        return int(claims["sub"]), str(claims["portal"]), int(claims["challenge_id"]), int(claims.get("tv", 0))
     except (JWTError, KeyError, TypeError, ValueError):
         return None
 EMAIL_PROOF_MINUTES = 30

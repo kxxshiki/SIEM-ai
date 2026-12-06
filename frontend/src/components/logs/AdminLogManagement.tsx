@@ -4,7 +4,7 @@ import {
   Loader2, RefreshCw, Search, Trash2, UploadCloud, X,
 } from "lucide-react";
 import { api, getErrorMessage } from "@/lib/api";
-import type { AdminLogSummary, LogEntry, LogListResponse, UploadHistoryItem, UploadResult } from "@/types";
+import type { AdminLogSummary, LogEntry, LogListResponse, UploadHistoryItem } from "@/types";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { clearQueryCache } from "@/lib/queryCache";
@@ -12,6 +12,10 @@ import { clearQueryCache } from "@/lib/queryCache";
 const PAGE_SIZE = 50;
 const ACCEPTED = [".csv", ".json", ".jsonl", ".txt", ".log", ".syslog"];
 const PANEL = "rounded-xl border border-slate-700/80 bg-[#101b2a] text-slate-100 shadow-lg";
+type QueuedUpload = { filename: string } & (
+  { status: "queued"; upload_id: number; size_bytes: number } | { status: "duplicate" }
+);
+const isInProgress = (item: UploadHistoryItem) => item.status === "queued" || item.status === "processing";
 
 function formatDate(value?: string | null) {
   if (!value) return "—";
@@ -102,9 +106,24 @@ export default function AdminLogManagement() {
   useEffect(() => { void reload(false); }, [reload, revision]);
 
   useEffect(() => {
-    if (!uploads.some((item) => item.status === "queued" || item.status === "processing")) return;
-    const timer = window.setInterval(() => setRevision((value) => value + 1), 5000);
-    return () => window.clearInterval(timer);
+    if (!uploads.some(isInProgress)) return;
+    let cancelled = false;
+    let timer: number;
+    const poll = async () => {
+      try {
+        const response = await api.get<UploadHistoryItem[]>("/logs/uploads", { params: { limit: 100 } });
+        if (cancelled) return;
+        setUploads(response.data);
+        if (!response.data.some(isInProgress)) {
+          clearQueryCache();
+          setRevision((value) => value + 1);
+        }
+      } catch {
+        if (!cancelled) timer = window.setTimeout(poll, 1500);
+      }
+    };
+    timer = window.setTimeout(poll, 1000);
+    return () => { cancelled = true; window.clearTimeout(timer); };
   }, [uploads]);
 
   const sources = useMemo(() => Array.from(new Set(logs.map((row) => row.source).filter(Boolean) as string[])), [logs]);
@@ -131,26 +150,43 @@ export default function AdminLogManagement() {
     setUploading(true);
     setError("");
     setUploadMessage("");
-    const results: UploadResult[] = [];
+    let accepted = 0;
+    let duplicates = 0;
+    const failed: File[] = [];
     const failures: string[] = [];
-    for (const file of files) {
-      const body = new FormData();
-      body.append("file", file);
-      try {
-        const result = await api.post<UploadResult>("/logs/upload", body);
-        results.push(result.data);
-      } catch (err) {
-        failures.push(`${file.name}: ${getErrorMessage(err, "Upload failed.")}`);
+    let nextIndex = 0;
+    const sendNext = async () => {
+      while (nextIndex < files.length) {
+        const file = files[nextIndex++];
+        const body = new FormData();
+        body.append("file", file);
+        try {
+          const { data } = await api.post<QueuedUpload>("/logs/admin/upload", body);
+          if (data.status === "duplicate") {
+            duplicates++;
+            continue;
+          }
+          accepted++;
+          const item: UploadHistoryItem = {
+            id: data.upload_id, filename: data.filename, size_bytes: data.size_bytes,
+            status: "queued", logs_parsed: 0,
+            logs_failed: 0, alerts_created: 0, created_at: new Date().toISOString(),
+          };
+          setUploads((current) => current.some((row) => row.id === item.id) ? current : [item, ...current]);
+          setUploadMessage(`${accepted} file(s) queued. Processing continues in the background.`);
+        } catch (err) {
+          failed.push(file);
+          failures.push(`${file.name}: ${getErrorMessage(err, "Upload failed.")}`);
+        }
       }
-    }
-    setFiles([]);
+    };
+    await Promise.all(Array.from({ length: Math.min(3, files.length) }, sendNext));
+    setFiles(failed);
     if (fileRef.current) fileRef.current.value = "";
-    if (results.length) {
-      setUploadMessage(`${results.length} file(s) uploaded · ${results.reduce((sum, item) => sum + item.logs_parsed, 0).toLocaleString()} logs processed.`);
-      clearQueryCache();
+    if (duplicates) {
+      setUploadMessage((message) => `${message ? `${message} ` : ""}${duplicates} duplicate file(s) skipped.`);
     }
     if (failures.length) setError(failures.join(" "));
-    setRevision((value) => value + 1);
     setUploading(false);
   };
 

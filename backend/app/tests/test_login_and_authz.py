@@ -15,10 +15,35 @@ from app.tests.helpers import (
     bearer,
     get_user,
     login,
+    login_portal,
     make_user,
     register,
     set_user,
 )
+
+
+def test_admin_can_soft_delete_a_user_and_revoke_access(client):
+    from app.ml.models.user import UserRole
+
+    admin = make_user("directory-admin", role=UserRole.admin)
+    member = make_user("directory-member")
+    admin_headers = bearer(login_portal(client, admin.username, GOOD_PW, "admin").json()["access_token"])
+    member_headers = bearer(login(client, member.username, GOOD_PW).json()["access_token"])
+    directory = f"{API}/admin/users"
+    target = f"{directory}/{member.id}"
+
+    assert client.delete(target, headers=member_headers).status_code == 403
+    assert client.delete(f"{directory}/{admin.id}", headers=admin_headers).status_code == 409
+    assert client.delete(target, headers=admin_headers).status_code == 204
+    assert get_user(member.username).status == "deleted"
+    assert client.get(f"{API}/me", headers=member_headers).status_code == 401
+    assert login(client, member.username, GOOD_PW).status_code == 403
+    assert client.post(f"{target}/status", params={"status": "active"}, headers=admin_headers).status_code == 404
+    assert all(row["id"] != member.id for row in client.get(directory, headers=admin_headers).json())
+    events = client.get(f"{API}/admin/audit-log", headers=admin_headers).json()
+    assert any(event["action"] == "user_deleted" and event["user"] == admin.username
+               and event["target"] == member.username for event in events)
+    assert any(event["action"] == "login" and event["user"] == member.username for event in events)
 
 ME = f"{API}/me"
 
@@ -133,19 +158,12 @@ def test_disabling_user_kills_existing_token(client):
     assert client.get(ME, headers=bearer(token)).status_code == 401
 
 
-def test_login_rate_limit_locks_even_correct_password(client):
-    make_user("bob")
-    for _ in range(5):
-        assert login(client, "bob", "Wrong#Pass12345").status_code == 401
-    r = login(client, "bob", GOOD_PW)
-    assert r.status_code == 429 and "Retry-After" in r.headers
-
-
 def test_changing_username_case_does_not_bypass_limit(client):
     make_user("bob")
     for name in ("bob", "BOB", "Bob", "bOb", "boB"):
         login(client, name, "Wrong#Pass12345")
-    assert login(client, "bob", GOOD_PW).status_code == 429
+    response = login(client, "BOB", "Wrong#Pass12345")
+    assert response.status_code == 429 and "Retry-After" in response.headers
 
 
 def test_success_resets_failure_counter(client):

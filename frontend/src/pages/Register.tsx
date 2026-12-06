@@ -6,13 +6,11 @@ import AuthShell from "@/components/auth/AuthShell";
 import CodeEntry from "@/components/auth/CodeEntry";
 import PasswordField from "@/components/auth/PasswordField";
 import PasswordRequirements from "@/components/auth/PasswordRequirements";
-import PhoneInput from "@/components/auth/PhoneInput";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { evaluatePassword } from "@/lib/passwordPolicy";
-import { buildE164, DEFAULT_ISO, isPlausibleNational } from "@/lib/phone";
 import { useCooldown } from "@/lib/useCooldown";
 import {
   registerAccount,
@@ -22,18 +20,17 @@ import {
   verifySignupEmailCode,
 } from "@/lib/authApi";
 
-type FieldKey = "email" | "phone" | "username" | "password" | "confirm";
+type FieldKey = "email" | "username" | "password" | "confirm";
 type Busy = "" | "send" | "verify" | "submit";
 
 const IDS: Record<FieldKey, string> = {
   email: "reg-email",
-  phone: "reg-phone",
   username: "reg-username",
   password: "reg-password",
   confirm: "reg-confirm",
 };
 
-const ORDER: FieldKey[] = ["email", "phone", "username", "password", "confirm"];
+const ORDER: FieldKey[] = ["email", "username", "password", "confirm"];
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const RESEND_SECONDS = 60;
 
@@ -51,8 +48,6 @@ export default function Register() {
   const navigate = useNavigate();
 
   const [email, setEmail] = useState("");
-  const [iso, setIso] = useState(DEFAULT_ISO);
-  const [national, setNational] = useState("");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
@@ -78,8 +73,7 @@ export default function Register() {
     return () => window.clearInterval(timer);
   }, [codeSent]);
 
-  // Show the password requirements when the registration page opens.
-  const [rulesOpen, setRulesOpen] = useState(true);
+  const [rulesOpen, setRulesOpen] = useState(false);
 
   const errors = useMemo(() => {
     const e: Partial<Record<FieldKey, string>> = {};
@@ -88,15 +82,11 @@ export default function Register() {
       e.email = "Enter a valid email address.";
     }
 
-    if (!isPlausibleNational(national)) {
-      e.phone = "Enter your mobile number.";
-    }
-
     if (!/^[A-Za-z0-9_.-]{3,32}$/.test(username.trim())) {
       e.username = "3-32 characters: letters, numbers, dot, dash or underscore.";
     }
 
-    if (!evaluatePassword(password, username).allMet) {
+    if (!evaluatePassword(password, username, email).allMet) {
       e.password = "Password does not meet all requirements.";
     }
 
@@ -105,7 +95,7 @@ export default function Register() {
     }
 
     return e;
-  }, [email, national, username, password, confirm]);
+  }, [email, username, password, confirm]);
 
   const shown = (k: FieldKey) =>
     submitted || touched[k] ? errors[k] : undefined;
@@ -212,7 +202,6 @@ export default function Register() {
         const res = await registerAccount({
           username: username.trim(),
           email: email.trim(),
-          phone: buildE164(iso, national),
           password,
           confirm_password: confirm,
           email_proof: proof,
@@ -237,6 +226,7 @@ export default function Register() {
 
   return (
     <AuthShell
+      compact
       title="Create your account"
       subtitle="Create your account to get started."
       footer={
@@ -272,6 +262,7 @@ export default function Register() {
               autoCapitalize="none"
               spellCheck={false}
               placeholder="you@example.com"
+              className="min-w-0"
               value={email}
               onChange={(e) => {
                 setEmail(e.target.value);
@@ -341,18 +332,6 @@ export default function Register() {
           />
         )}
 
-        <PhoneInput
-          id={IDS.phone}
-          label="Mobile Number"
-          iso={iso}
-          onIsoChange={setIso}
-          national={national}
-          onNationalChange={setNational}
-          onBlur={() => touch("phone")}
-          error={shown("phone")}
-          disabled={busy === "submit"}
-        />
-
         <div className="space-y-1.5">
           <Label htmlFor={IDS.username}>Username</Label>
 
@@ -384,16 +363,20 @@ export default function Register() {
           onBlur={() => touch("password")}
           autoComplete="new-password"
           error={shown("password")}
-          describedBy="reg-password-rules"
+          describedBy={rulesOpen ? "reg-password-rules-panel" : undefined}
           disabled={busy === "submit"}
-        />
-
-        <PasswordRequirements
-          id="reg-password-rules"
-          password={password}
-          username={username}
-          open={rulesOpen}
-          onOpenChange={setRulesOpen}
+          inlineLabelAction
+          labelAction={
+            <PasswordRequirements
+              id="reg-password-rules"
+              password={password}
+              username={username}
+              email={email}
+              open={rulesOpen}
+              onOpenChange={setRulesOpen}
+              popover
+            />
+          }
         />
 
         <PasswordField
@@ -410,6 +393,7 @@ export default function Register() {
 
         <Button
           type="submit"
+          variant="gradient"
           className="h-11 w-full text-base font-semibold"
           disabled={busy !== ""}
         >

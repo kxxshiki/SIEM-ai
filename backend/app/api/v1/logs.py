@@ -1,8 +1,10 @@
 import hashlib
 import logging
+import os
+import tempfile
 import time
 from datetime import datetime, timezone
-from pathlib import PurePath
+from pathlib import Path, PurePath
 from typing import Annotated, Any, Dict, List
 
 from fastapi import (
@@ -19,6 +21,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_db, get_current_user
+from app.config import settings
 from app.core import ttl_cache
 from app.core.scope import DataScope, get_data_scope
 from app.core.security import require_admin
@@ -30,8 +33,9 @@ from app.ml.models.audit_log import AuditLog
 from app.ml.models.user import User
 from app.schemas.log import LogListResponse, UploadHistoryItem
 from app.services.log_parser_service import parse_file_content
+from app.services.log_processing_service import MAX_FILES_PER_BATCH
 from app.services.normalization_service import normalize
-from app.services import rule_engine_service, ml_service
+from app.services import rule_engine_service, ml_service, upload_worker
 from app.services.alert_investigation_service import investigate_alerts_batch
 
 router = APIRouter(prefix="/logs", tags=["Logs"])
@@ -134,6 +138,128 @@ def _process_normalized_events(
     return {"logs_saved": saved, "alerts_created": alerts_created}
 
 
+def _claim_upload(db: Session, user_id: int, upload: Upload, digest: str) -> bool:
+    fingerprint = pg_insert(UploadFingerprint).values(
+        user_id=user_id, format=PurePath(upload.filename).suffix.lower(),
+        digest=digest, upload_id=upload.id,
+    )
+    return db.execute(_fingerprint_claim(fingerprint)).scalar_one_or_none() is not None
+
+
+def _fingerprint_claim(fingerprint):
+    return fingerprint.on_conflict_do_update(
+        index_elements=[UploadFingerprint.user_id, UploadFingerprint.format, UploadFingerprint.digest],
+        set_={"upload_id": fingerprint.excluded.upload_id},
+        where=select(Upload.id).where(
+            Upload.id == UploadFingerprint.upload_id, Upload.status == "failed"
+        ).correlate(UploadFingerprint).exists(),
+    ).returning(UploadFingerprint.upload_id)
+
+
+@router.post("/admin/upload", status_code=202)
+def queue_admin_upload(
+    background_tasks: BackgroundTasks,
+    file: Annotated[UploadFile, File()],
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    """Stage an admin upload and acknowledge it before parsing."""
+    result = _queue_uploads([file], db, admin, background_tasks)[0]
+    if result["status"] == "failed":
+        raise HTTPException(400, result["message"])
+    return result
+
+
+@router.post("/upload/batch", status_code=202)
+def queue_log_batch(
+    background_tasks: BackgroundTasks,
+    files: Annotated[list[UploadFile], File()],
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Accept up to 20 files in one request and process them in the background."""
+    if not 1 <= len(files) <= MAX_FILES_PER_BATCH:
+        raise HTTPException(400, f"Select between 1 and {MAX_FILES_PER_BATCH} files.")
+    return {"file_results": _queue_uploads(files, db, user, background_tasks)}
+
+
+def _queue_uploads(files: list[UploadFile], db: Session, user: User, background_tasks: BackgroundTasks):
+    started = time.perf_counter()
+    staging_dir = Path(settings.UPLOAD_STAGING_DIR).resolve()
+    cleanup_paths: set[str] = set()
+    candidates = {}
+    results: list[dict[str, Any]] = []
+    jobs = []
+    owner = user.username
+
+    try:
+        staging_dir.mkdir(parents=True, exist_ok=True)
+        for file in files:
+            filename = file.filename or "unnamed_file"
+            result = {"filename": filename, "upload_id": 0, "logs_parsed": 0, "logs_failed": 0,
+                      "alerts_created": 0, "status": "failed", "message": "Unsupported file format."}
+            results.append(result)
+            if not filename.lower().endswith(ALLOWED_EXTENSIONS):
+                continue
+
+            digest = hashlib.sha256()
+            size = 0
+            with tempfile.NamedTemporaryFile(dir=staging_dir, delete=False) as staged:
+                path = staged.name
+                cleanup_paths.add(path)
+                while chunk := file.file.read(1024 * 1024):
+                    staged.write(chunk)
+                    digest.update(chunk)
+                    size += len(chunk)
+            if not size:
+                result["message"] = "File is empty."
+                continue
+
+            result.update(status="duplicate", message="This exact file is already uploaded or being processed.")
+            key = (PurePath(filename).suffix.lower(), digest.hexdigest())
+            if key not in candidates:
+                candidates[key] = (result, dict(username=owner, filename=filename, size_bytes=size,
+                                                status="queued", staging_path=path))
+
+        if candidates:
+            # Claim overlapping fingerprints in a consistent order across requests.
+            ordered = sorted(candidates.items())
+            rows = [row for _, (_, row) in ordered]
+            staged_at = time.perf_counter()
+            ids_by_path = {
+                path: upload_id for upload_id, path in db.execute(
+                    insert(Upload).values(rows).returning(Upload.id, Upload.staging_path)
+                )
+            }
+            upload_ids = [ids_by_path[row["staging_path"]] for row in rows]
+            claim = pg_insert(UploadFingerprint).values([
+                dict(user_id=user.id, format=key[0], digest=key[1], upload_id=upload_id)
+                for (key, _), upload_id in zip(ordered, upload_ids)
+            ])
+            accepted = set(db.scalars(_fingerprint_claim(claim)).all())
+            rejected = set(upload_ids) - accepted
+            if rejected:
+                db.execute(delete(Upload).where(Upload.id.in_(rejected)))
+            for (_, (result, row)), upload_id in zip(ordered, upload_ids):
+                if upload_id in accepted:
+                    result.update(upload_id=upload_id, size_bytes=row["size_bytes"], status="queued",
+                                  message="Processing continues in the background.")
+                    jobs.append((upload_id, row["staging_path"], row["filename"], owner))
+            db.commit()
+            logger.info("Staged upload batch files=%s queued=%s staging=%.3fs database=%.3fs",
+                        len(files), len(jobs), staged_at - started, time.perf_counter() - staged_at)
+            cleanup_paths.difference_update(path for _, path, _, _ in jobs)
+        if jobs:
+            background_tasks.add_task(upload_worker.enqueue, jobs)
+        return results
+    finally:
+        for path in cleanup_paths:
+            try:
+                os.unlink(path)
+            except OSError:
+                logger.exception("Could not remove an unqueued upload from staging")
+
+
 @router.post("/upload")
 async def upload_logs(
     background_tasks: BackgroundTasks,
@@ -208,20 +334,7 @@ async def upload_logs(
             )
             db.add(upload)
             db.flush()
-            fingerprint = pg_insert(UploadFingerprint).values(
-                user_id=current_user.id,
-                format=PurePath(filename).suffix.lower(),
-                digest=hashlib.sha256(content_bytes).hexdigest(),
-                upload_id=upload.id,
-            )
-            claimed = db.execute(fingerprint.on_conflict_do_update(
-                index_elements=[UploadFingerprint.user_id, UploadFingerprint.format, UploadFingerprint.digest],
-                set_={"upload_id": fingerprint.excluded.upload_id},
-                where=select(Upload.id).where(
-                    Upload.id == UploadFingerprint.upload_id, Upload.status == "failed"
-                ).correlate(UploadFingerprint).exists(),
-            ).returning(UploadFingerprint.upload_id)).scalar_one_or_none()
-            if claimed is None:
+            if not _claim_upload(db, current_user.id, upload, hashlib.sha256(content_bytes).hexdigest()):
                 db.rollback()
                 file_results.append({
                     "filename": filename, "status": "duplicate", "logs_parsed": 0,

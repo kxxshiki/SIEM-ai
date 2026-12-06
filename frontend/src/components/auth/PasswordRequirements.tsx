@@ -7,6 +7,8 @@ interface Props {
   id: string;
   password: string;
   username?: string;
+  email?: string;
+  popover?: boolean;
   /** Pass `open` and `onOpenChange` to control it from the parent. */
   open?: boolean;
   onOpenChange?: (open: boolean) => void;
@@ -14,7 +16,7 @@ interface Props {
 }
 
 export default function PasswordRequirements({
-  id, password, username, open, onOpenChange, defaultOpen = false,
+  id, password, username, email, popover = false, open, onOpenChange, defaultOpen = false,
 }: Props) {
   const [inner, setInner] = useState(defaultOpen);
   const controlled = open !== undefined;
@@ -24,7 +26,7 @@ export default function PasswordRequirements({
     onOpenChange?.(value);
   };
 
-  const { results, allMet } = evaluatePassword(password, username);
+  const { results, allMet } = evaluatePassword(password, username, email);
   const metCount = results.filter((r) => r.met).length;
   const panelId = `${id}-panel`;
 
@@ -43,20 +45,22 @@ export default function PasswordRequirements({
         aria-label={`Password requirements, ${metCount} of ${results.length} met`}
         title="Password requirements"
         className={cn(
-          "inline-flex h-7 w-7 items-center justify-center rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+          "inline-flex items-center justify-center rounded-full border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+          popover ? "size-5" : "size-7",
           allMet
             ? "border-green-500/60 text-green-500"
             : "border-primary/50 text-primary hover:bg-primary/10"
         )}
       >
-        <Info size={16} aria-hidden="true" />
+        <Info size={popover ? 13 : 16} aria-hidden="true" />
       </button>
 
       {isOpen && (
         <ul
           id={panelId}
           aria-label="Password requirements"
-          className="mt-2 space-y-1.5 rounded-md border bg-card/80 p-3 text-xs"
+          className={cn("mt-2 space-y-1.5 rounded-md border p-3 text-xs",
+            popover ? "absolute inset-x-0 top-full z-20 bg-card shadow-xl" : "bg-card/80")}
         >
           {results.map((r) => (
             <li

@@ -26,6 +26,8 @@ EVENT_TYPE_KEYWORDS = {
 EXECUTION_AUDIT_TYPES = {"powershell_activity", "process_creation"}
 _CLEAN_MALWARE_VERDICT = re.compile(r"\bno (?:malware|viruses|trojans|ransomware) (?:detected|found)\b")
 _MALWARE_WORDS = re.compile(r"\b(?:malware|virus|trojan|ransomware)\b")
+_SPAM_EVENT_TYPES = {"spam", "spam_alert", "spam_detected", "email_spam"}
+_SPAM_VERDICT = re.compile(r"""\b(?:blocked as spam|verdict["']?\s*[:=]\s*["']?spam)\b""", re.IGNORECASE)
 _SUSPICIOUS_EXECUTION = re.compile(
     r"\b(?:suspicious|malicious|unauthorized) (?:powershell|process|script|execution)\b"
 )
@@ -130,6 +132,10 @@ def normalize(parsed_line: Dict[str, Any]) -> Dict[str, Any]:
         severity = classify_severity(raw_log)
 
     event_type = str(parsed_line.get("event_type") or classify_event_type(raw_log))
+    if event_type.strip().lower().replace(" ", "_").replace("-", "_") in _SPAM_EVENT_TYPES or (
+        event_type == "general" and _SPAM_VERDICT.search(raw_log)
+    ):
+        event_type = "spam"
 
     source_file = parsed_line.get("source_file")
     stable_hash = hashlib.sha256(

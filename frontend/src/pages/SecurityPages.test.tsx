@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { beforeEach, expect, it, vi } from "vitest";
 import { clearQueryCache } from "@/lib/queryCache";
 import Alerts from "./Alerts";
@@ -8,11 +8,14 @@ import Approvals from "./Approvals";
 import Dashboard from "./Dashboard";
 import ThreatGraph from "./ThreatGraph";
 import UploadLogs from "./UploadLogs";
+import AppLayout from "@/components/layout/AppLayout";
+import Spam from "./Spam";
 
 const mocks = vi.hoisted(() => ({
   get: vi.fn(), post: vi.fn(), role: "user", getAlerts: vi.fn(), investigateAlert: vi.fn(),
   listPendingUsers: vi.fn(), listManagedUsers: vi.fn(), approveUser: vi.fn(),
   listAdminAuditLog: vi.fn(), listAnalystRoleCandidates: vi.fn(),
+  deleteManagedUser: vi.fn(),
 }));
 
 vi.mock("@/context/AuthContext", () => ({ useAuth: () => ({ user: { role: mocks.role } }) }));
@@ -26,6 +29,7 @@ vi.mock("@/lib/authApi", async (original) => ({
   listPendingUsers: mocks.listPendingUsers, listManagedUsers: mocks.listManagedUsers,
   approveUser: mocks.approveUser, listAdminAuditLog: mocks.listAdminAuditLog,
   listAnalystRoleCandidates: mocks.listAnalystRoleCandidates,
+  deleteManagedUser: mocks.deleteManagedUser,
 }));
 
 beforeEach(() => {
@@ -80,17 +84,84 @@ it("reports an unavailable graph without requesting visualization and recovers o
   expect(screen.getByRole("button", { name: /Event:/ })).toBeVisible();
 });
 
-it("uses a multipart upload and displays the server's duplicate result", async () => {
-  mocks.post.mockResolvedValue({ data: { filename: "audit.log", status: "duplicate", logs_parsed: 0, logs_failed: 0, alerts_created: 0, message: "This exact file is already uploaded." } });
+it("sends 20 user files in one multipart request and shows the batch results", async () => {
+  const files = Array.from({ length: 20 }, (_, index) => new File(["Accepted publickey"], `audit-${index}.log`));
+  mocks.post.mockResolvedValue({ data: { file_results: files.map((file, index) => ({
+    upload_id: index, filename: file.name, status: index === 0 ? "duplicate" : "queued",
+    logs_parsed: 0, logs_failed: 0, alerts_created: 0,
+    message: index === 0 ? "This exact file is already uploaded." : "Processing continues in the background.",
+  })) } });
   const { container } = render(<MemoryRouter><UploadLogs /></MemoryRouter>);
   expect(await screen.findByText("No files uploaded yet.")).toBeVisible();
-  const file = new File(["Accepted publickey"], "audit.log", { type: "text/plain" });
-  fireEvent.change(container.querySelector("input[type=file]")!, { target: { files: [file] } });
+  fireEvent.change(container.querySelector("input[type=file]")!, { target: { files } });
   await userEvent.click(screen.getByRole("button", { name: "Upload" }));
   expect(await screen.findByText(/this exact file is already uploaded/i)).toBeVisible();
   expect(mocks.post).toHaveBeenCalledOnce();
-  expect(mocks.post.mock.calls[0][0]).toBe("/logs/upload");
-  expect((mocks.post.mock.calls[0][1] as FormData).get("file")).toEqual(file);
+  expect(await screen.findByText(/upload received/i)).toBeVisible();
+  expect(mocks.post.mock.calls[0][0]).toBe("/logs/upload/batch");
+  expect((mocks.post.mock.calls[0][1] as FormData).getAll("files")).toEqual(files);
+});
+
+it("keeps the regular user navigation focused on their portal features", async () => {
+  render(<MemoryRouter><AppLayout /></MemoryRouter>);
+  await userEvent.click(screen.getByRole("button", { name: "Toggle menu" }));
+  expect(screen.getByRole("link", { name: "Upload Logs" })).toBeVisible();
+  expect(screen.queryByRole("link", { name: "AI Assistant" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("link", { name: "User Management" })).not.toBeInTheDocument();
+});
+
+it.each(["user", "admin"])("holds an injected spam notification until the %s opens Spam Alerts", async (role) => {
+  mocks.role = role;
+  const storageKey = `siem-reviewed-spam:${role}:undefined`;
+  localStorage.removeItem(storageKey);
+  const nativeShow = HTMLDialogElement.prototype.showModal;
+  HTMLDialogElement.prototype.showModal = function () { this.setAttribute("open", ""); };
+  const alert = { id: 83, alert_type: "Spam Detected", created_at: "2026-12-07T10:00:00Z", status: "NEW", severity: "medium" };
+  mocks.get.mockResolvedValueOnce({ data: { alerts: [] } }).mockResolvedValue({ data: { alerts: [alert] } });
+  const portal = () => <MemoryRouter><Routes><Route element={<AppLayout />}>
+    <Route index element={<p>Workspace</p>} />
+    <Route path="/spam/*" element={<Spam />} />
+  </Route></Routes></MemoryRouter>;
+  try {
+    const page = render(portal());
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    const notice = await screen.findByRole("alertdialog", { name: "Spam detected" }, { timeout: 5500 });
+    expect(fireEvent(notice, new Event("cancel", { cancelable: true }))).toBe(false);
+    await userEvent.click(within(notice).getByRole("button", { name: "Review spam alerts" }));
+    expect(await screen.findByRole("heading", { name: "Spam Alerts" })).toBeVisible();
+    expect(within(screen.getByRole("list", { name: "Open spam alerts" })).getByText("#83")).toBeVisible();
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    expect(localStorage.getItem(storageKey)).toBe("[83]");
+    page.unmount();
+    render(portal());
+    await waitFor(() => expect(mocks.get).toHaveBeenCalledTimes(3));
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+  } finally {
+    HTMLDialogElement.prototype.showModal = nativeShow;
+    localStorage.removeItem(storageKey);
+  }
+}, 10000);
+
+it("shows a queued admin upload and refreshes its processing status", async () => {
+  mocks.role = "admin";
+  const uploaded = { id: 24, filename: "access.log", status: "completed", created_at: "2026-12-07T09:00:00Z" };
+  let accepted = false;
+  mocks.get.mockImplementation((url: string) => Promise.resolve({ data:
+    url === "/logs/uploads" ? (accepted ? [uploaded] : []) :
+    url === "/logs" ? { total: 0, logs: [] } : {},
+  }));
+  mocks.post.mockImplementation(() => {
+    accepted = true;
+    return Promise.resolve({ data: { upload_id: 24, filename: "access.log", size_bytes: 17, status: "queued" } });
+  });
+  const { container } = render(<UploadLogs />);
+  await screen.findByText("No uploads yet");
+  const file = new File(["Accepted publickey"], "access.log");
+  fireEvent.change(container.querySelector("input[type=file]")!, { target: { files: [file] } });
+  await userEvent.click(screen.getByRole("button", { name: "Upload" }));
+  expect(await screen.findByText("1 file(s) queued. Processing continues in the background.")).toBeVisible();
+  expect(mocks.post).toHaveBeenCalledWith("/logs/admin/upload", expect.any(FormData));
+  expect(await screen.findByText("completed", {}, { timeout: 3000 })).toBeVisible();
 });
 
 it("filters server alerts and investigates the selected alert ID", async () => {
@@ -117,4 +188,48 @@ it("refreshes the admin approval queue after approving the selected verified acc
   await userEvent.click(await screen.findByRole("button", { name: "Approve" }));
   expect(mocks.approveUser).toHaveBeenCalledWith(19);
   expect(await screen.findByText("No users are waiting for approval.")).toBeVisible();
+});
+
+it("filters real audit record shapes and renders authentication activity in the timeline", async () => {
+  mocks.listAdminAuditLog.mockResolvedValue([
+    { id: 3, user: "admin", action: "user_disabled", target: "review-user", timestamp: "2026-12-07T12:00:00Z" },
+    { id: 2, user: "operator", action: "login_failed", target: null, timestamp: "2026-12-07T11:00:00Z" },
+    { id: 1, user: "operator", action: "login", target: null, timestamp: "2026-12-01T11:00:00Z" },
+  ]);
+  render(<Approvals />);
+  const table = within(await screen.findByRole("table", { name: "Audit Log" }));
+  const timeline = within(screen.getByRole("complementary", { name: "Authentication Audit Trail" }));
+  expect(await table.findByText("Suspended user")).toBeVisible();
+  expect(timeline.getByText("Sign-in failed")).toBeVisible();
+  expect(timeline.queryByText("Suspended user")).not.toBeInTheDocument();
+
+  await userEvent.type(screen.getByRole("textbox", { name: "Search logs" }), "operator");
+  await userEvent.selectOptions(screen.getByLabelText("Filter by Module"), "Authentication");
+  await userEvent.selectOptions(screen.getByLabelText("Filter by Status"), "Success");
+  expect(table.getByText("Signed in")).toBeVisible();
+  expect(timeline.queryByText("Sign-in failed")).not.toBeInTheDocument();
+
+  fireEvent.change(screen.getByLabelText("Date"), { target: { value: "2026-12-07" } });
+  expect(table.getByText("No audit logs match these filters.")).toBeVisible();
+});
+
+it("requires confirmation before deleting a user and protects administrator accounts", async () => {
+  const user = { id: 7, username: "member", email: "member@example.com", role: "user", status: "active" };
+  const admin = { id: 8, username: "owner", email: "owner@example.com", role: "admin", status: "active" };
+  mocks.listManagedUsers.mockResolvedValueOnce([user, admin]).mockResolvedValue([admin]);
+  mocks.listPendingUsers.mockResolvedValue([]);
+  mocks.deleteManagedUser.mockResolvedValue(undefined);
+  const confirm = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
+  try {
+    render(<Approvals />);
+    const remove = await screen.findByRole("button", { name: "Delete member" });
+    expect(screen.queryByRole("button", { name: "Delete owner" })).not.toBeInTheDocument();
+    await userEvent.click(remove);
+    expect(mocks.deleteManagedUser).not.toHaveBeenCalled();
+    await userEvent.click(remove);
+    expect(mocks.deleteManagedUser).toHaveBeenCalledWith(7);
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Delete member" })).not.toBeInTheDocument());
+  } finally {
+    confirm.mockRestore();
+  }
 });

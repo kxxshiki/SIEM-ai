@@ -3,9 +3,6 @@ import re
 from datetime import datetime, timedelta
 
 from sqlalchemy import select, update, func
-from sqlalchemy.exc import NoResultFound
-
-from app.core import limiter
 from app.core.security import get_password_hash
 from app.db.postgres import SessionLocal
 from app.ml.models.user import User, UserRole
@@ -151,13 +148,6 @@ def login(client, ident, password):
 
 
 def login_portal(client, ident, password, portal_role="user"):
-    # Most tests request several independent authenticated sessions in quick
-    # succession; only the explicit OTP resend/rate-limit tests exercise the
-    # 60-second delivery cooldown itself.
-    try:
-        limiter.reset(f"cd:login-otp:{get_user(ident).id}")
-    except NoResultFound:
-        pass
     path = {"admin": "admin/", "analyst": "analyst/", "user": ""}[portal_role]
     response = client.post(
         f"{API}/{path}login",

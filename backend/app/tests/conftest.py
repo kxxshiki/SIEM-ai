@@ -48,7 +48,9 @@ os.environ.update({
     "NEO4J_PASSWORD": os.environ["SIEM_TEST_NEO4J_PASSWORD"] if _live_graph else "",
     "NEO4J_DATABASE": _test_graph_name if _live_graph else "siem-unavailable-test",
     "REQUIRE_ADMIN_APPROVAL": "true",
-    "LOGIN_MAX_ATTEMPTS": "5",
+    "LOGIN_FAILURE_LIMIT": "10",
+    "LOGIN_FAILURE_WINDOW_SECONDS": "900",
+    "LOGIN_THROTTLE_AFTER": "5",
     "OTP_MAX_ATTEMPTS": "5",
 })
 
@@ -108,7 +110,7 @@ def _clean(monkeypatch):
 
     with engine.begin() as conn:
         conn.execute(text(
-            "TRUNCATE TABLE auth_challenges, signup_email_codes, uploads, alerts, "
+            "TRUNCATE TABLE login_limits, auth_challenges, signup_email_codes, uploads, alerts, "
             "log_entries, users RESTART IDENTITY CASCADE"
         ))
 

@@ -5,7 +5,7 @@ import PasswordField from "@/components/auth/PasswordField";
 import PasswordRequirements from "@/components/auth/PasswordRequirements";
 import { Button } from "@/components/ui/button";
 import { evaluatePassword, PASSWORD_RULES_MESSAGE } from "@/lib/passwordPolicy";
-import { resetPassword, toProblem, validateResetToken } from "@/lib/authApi";
+import { recoverEmailLogin, resetPassword, toProblem, validateResetToken } from "@/lib/authApi";
 
 type Phase = "checking" | "valid" | "invalid" | "error";
 
@@ -107,6 +107,29 @@ export default function ResetPassword() {
       } else {
         setFormError(p.message);
       }
+    } finally {
+      busy.current = false;
+      setSubmitting(false);
+    }
+  };
+
+  const handleRecovery = async () => {
+    if (busy.current) return;
+    busy.current = true;
+    setSubmitting(true);
+    setFormError("");
+
+    try {
+      const { portal } = await recoverEmailLogin(tokenRef.current);
+      tokenRef.current = "";
+      navigate(portal === "admin" ? "/admin/login" : "/login", {
+        replace: true,
+        state: { notice: "Sign in with your current password and the verification code sent after sign-in." },
+      });
+    } catch (err) {
+      const p = toProblem(err, "Could not start sign-in recovery. Please try again.");
+      if (p.status === 400) setPhase("invalid");
+      else setFormError(p.message);
     } finally {
       busy.current = false;
       setSubmitting(false);
@@ -226,6 +249,10 @@ export default function ResetPassword() {
           {submitting ? "Saving…" : "Reset password"}
         </Button>
       </form>
+      <Button type="button" variant="outline" className="mt-3 w-full" disabled={submitting}
+              onClick={() => void handleRecovery()}>
+        Recover sign-in with my current password
+      </Button>
     </AuthShell>
   );
 }

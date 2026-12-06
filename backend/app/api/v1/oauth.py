@@ -250,7 +250,7 @@ def _handle_login(db: Session, provider: str, profile: oa.Profile) -> RedirectRe
             db.rollback()
             return _frontend(LOGIN_PAGE, error="try_again")
 
-    if user.status == UserStatus.disabled.value:
+    if user.status in (UserStatus.disabled.value, UserStatus.deleted.value):
         return _frontend(LOGIN_PAGE, error="account_disabled")
     if user.status != UserStatus.active.value:
         return _frontend(LOGIN_PAGE, status="awaiting_approval"

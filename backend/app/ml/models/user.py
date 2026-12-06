@@ -18,6 +18,7 @@ class UserStatus(str, enum.Enum):
     active = "active"
     disabled = "disabled"
     rejected = "rejected"
+    deleted = "deleted"
 
 
 class User(Base):

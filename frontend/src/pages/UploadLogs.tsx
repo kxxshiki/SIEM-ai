@@ -13,6 +13,7 @@ import { useAuth } from "@/context/AuthContext";
 import AdminLogManagement from "@/components/logs/AdminLogManagement";
 
 const ALLOWED = [".log", ".txt", ".csv", ".json"];
+const MAX_UPLOAD_BATCH = 20;
 
 export default function UploadLogs() {
   const { user } = useAuth();
@@ -108,40 +109,43 @@ function UserUploadLogs() {
     setResults([]);
     setUploadProgress(0);
     const succeeded: UploadResult[] = [];
-    const failedFiles: { index: number; file: File }[] = [];
+    const failedFiles: File[] = [];
     const failureMessages: string[] = [];
     const serverFailureMessages: string[] = [];
     const queue = [...files];
     try {
-      let nextIndex = 0;
-      const uploadNext = async () => {
-        while (nextIndex < queue.length) {
-          const index = nextIndex++;
-          const file = queue[index];
-          const formData = new FormData();
-          formData.append("file", file);
-          try {
-            const response = await api.post<UploadResult>("/logs/upload", formData);
-            succeeded.push(response.data);
-            setResults([...succeeded]);
-          } catch (err) {
-            const message = `${file.name}: ${getErrorMessage(err, "Upload failed.")}`;
-            failedFiles.push({ index, file });
-            failureMessages.push(message);
-            if (!axios.isAxiosError(err) || !err.response || err.response.status >= 500) {
-              serverFailureMessages.push(message);
+      for (let start = 0; start < queue.length; start += MAX_UPLOAD_BATCH) {
+        const batch = queue.slice(start, start + MAX_UPLOAD_BATCH);
+        const formData = new FormData();
+        for (const file of batch) formData.append("files", file);
+        try {
+          const { data } = await api.post<{ file_results: UploadResult[] }>("/logs/upload/batch", formData);
+          data.file_results.forEach((result, index) => {
+            if (result.status !== "failed") {
+              succeeded.push(result);
+              return;
             }
-          } finally {
-            setUploadProgress((count) => count + 1);
+            failedFiles.push(batch[index]);
+            failureMessages.push(`${result.filename}: ${result.message}`);
+          });
+          setResults([...succeeded]);
+        } catch (err) {
+          const message = getErrorMessage(err, "Upload failed.");
+          failedFiles.push(...batch);
+          if (!axios.isAxiosError(err) || !err.response || err.response.status >= 500) {
+            serverFailureMessages.push(message);
+          } else {
+            failureMessages.push(message);
           }
+        } finally {
+          setUploadProgress((count) => count + batch.length);
         }
-      };
-      await Promise.all(Array.from({ length: Math.min(3, queue.length) }, () => uploadNext()));
+      }
       if (succeeded.length) {
         clearQueryCache();
-        await loadUploadHistory(false);
+        void loadUploadHistory(false);
       }
-      setFiles(failedFiles.sort((a, b) => a.index - b.index).map(({ file }) => file));
+      setFiles(failedFiles);
       if (inputRef.current) inputRef.current.value = "";
       if (serverFailureMessages.length) {
         setFailureAlert(serverFailureMessages.join("\n"));
@@ -305,7 +309,7 @@ function UserUploadLogs() {
           <Button variant="gradient" onClick={() => void upload()} disabled={!files.length || uploading}>
             {uploading ? <><Loader2 size={16} className="animate-spin" />Uploading {uploadProgress}/{files.length}…</> : <><UploadCloud size={16} />Upload</>}
           </Button>
-          {uploading && <span role="status" className="font-mono text-sm text-muted-foreground">{elapsed}s — processing on the server</span>}
+          {uploading && <span role="status" className="font-mono text-sm text-muted-foreground">{elapsed}s — transferring files</span>}
         </div>
 
         {results.length > 0 && (

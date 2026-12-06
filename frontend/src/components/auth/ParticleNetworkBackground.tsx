@@ -8,6 +8,8 @@ interface Particle {
   vx: number;
   vy: number;
   r: number;
+  depth: number;
+  phase: number;
 }
 
 interface Palette {
@@ -21,12 +23,12 @@ interface Palette {
 }
 
 const PALETTE: Palette = {
-  dot: "192, 153, 255",
-  line: "139, 92, 246",
-  pulse: "34, 211, 238",
+  dot: "223, 197, 255",
+  line: "174, 125, 255",
+  pulse: "245, 225, 255",
   dotAlpha: 0.95,
-  lineAlpha: 0.48,
-  glow: 11,
+  lineAlpha: 0.66,
+  glow: 13,
   pulseAlpha: 0.96,
 };
 
@@ -59,18 +61,23 @@ export default function ParticleNetworkBackground({
     let running = false;
     let resizeTimer = 0;
     let animationTime = 0;
+    const pointer = { x: 0, y: 0 };
+    const parallax = { x: 0, y: 0 };
 
     const motionDisabled = () => animate === false || (motionQuery.matches && animate !== true);
 
     const makeParticle = (): Particle => {
       const direction = Math.random() * Math.PI * 2;
-      const speed = 23 + Math.random() * 23;
+      const depth = Math.random();
+      const speed = 11 + depth * 19;
       return {
         x: Math.random() * width,
         y: Math.random() * height,
         vx: Math.cos(direction) * speed,
         vy: Math.sin(direction) * speed,
         r: 1.1 + Math.random() * 1.5,
+        depth,
+        phase: Math.random() * Math.PI * 2,
       };
     };
 
@@ -87,7 +94,7 @@ export default function ParticleNetworkBackground({
 
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-      linkDist = width < 640 ? 110 : 150;
+      linkDist = width < 640 ? 112 : 172;
 
       // Responsive particle density, capped to protect performance.
       const density = width < 640 ? 14000 : 11000;
@@ -116,13 +123,25 @@ export default function ParticleNetworkBackground({
       ctx.lineWidth = 1;
 
       const maxDistanceSquared = linkDist * linkDist;
+      const points = particles.map((particle) => {
+        const wave = time * 0.001 + particle.phase;
+        const depth = 0.2 + particle.depth * 0.8;
+        return {
+          x: particle.x + (parallax.x * 36 + Math.cos(wave) * 26) * depth,
+          y: particle.y + (parallax.y * 28 + Math.sin(wave) * 32) * depth,
+          r: particle.r * (0.55 + depth * 0.65),
+          depth,
+        };
+      });
 
       // Draw connections between nearby particles.
-      for (let i = 0; i < particles.length; i++) {
-        const a = particles[i];
+      for (let i = 0; i < points.length; i++) {
+        const a = points[i];
+        let firstNeighbor: typeof a | undefined;
+        let drewFacet = false;
 
-        for (let j = i + 1; j < particles.length; j++) {
-          const b = particles[j];
+        for (let j = i + 1; j < points.length; j++) {
+          const b = points[j];
           const dx = a.x - b.x;
           const dy = a.y - b.y;
           const distanceSquared = dx * dx + dy * dy;
@@ -130,7 +149,21 @@ export default function ParticleNetworkBackground({
           if (distanceSquared < maxDistanceSquared) {
             const distance = Math.sqrt(distanceSquared);
             const alpha =
-              (1 - distance / linkDist) * palette.lineAlpha;
+              (1 - distance / linkDist) * palette.lineAlpha * (a.depth + b.depth) / 2;
+
+            if (i % 3 === 0 && !drewFacet && distance < linkDist * 0.8) {
+              if (!firstNeighbor) {
+                firstNeighbor = b;
+              } else if (Math.hypot(firstNeighbor.x - b.x, firstNeighbor.y - b.y) < linkDist * 0.8) {
+                ctx.fillStyle = `rgba(${palette.line}, ${alpha * 0.35})`;
+                ctx.beginPath();
+                ctx.moveTo(a.x, a.y);
+                ctx.lineTo(firstNeighbor.x, firstNeighbor.y);
+                ctx.lineTo(b.x, b.y);
+                ctx.fill();
+                drewFacet = true;
+              }
+            }
 
             ctx.strokeStyle = `rgba(${palette.line}, ${alpha.toFixed(3)})`;
             ctx.beginPath();
@@ -154,11 +187,11 @@ export default function ParticleNetworkBackground({
       }
 
       // Draw glowing purple nodes.
-      ctx.fillStyle = `rgba(${palette.dot}, ${palette.dotAlpha})`;
       ctx.shadowColor = `rgba(${palette.dot}, 0.75)`;
       ctx.shadowBlur = palette.glow;
 
-      for (const particle of particles) {
+      for (const particle of points) {
+        ctx.fillStyle = `rgba(${palette.dot}, ${palette.dotAlpha * particle.depth})`;
         ctx.beginPath();
         ctx.arc(particle.x, particle.y, particle.r, 0, Math.PI * 2);
         ctx.fill();
@@ -200,6 +233,9 @@ export default function ParticleNetworkBackground({
         const dt = Math.min((time - last) / 1000, 0.1);
         last = time;
         animationTime += dt * 1000;
+        const ease = 1 - Math.exp(-5 * dt);
+        parallax.x += (pointer.x - parallax.x) * ease;
+        parallax.y += (pointer.y - parallax.y) * ease;
         moveParticles(dt);
         draw(animationTime);
       }
@@ -227,10 +263,23 @@ export default function ParticleNetworkBackground({
     const onMotionChange = () => {
       if (motionDisabled()) {
         stop();
+        parallax.x = 0;
+        parallax.y = 0;
         draw();
       } else {
         start();
       }
+    };
+
+    const onPointerMove = (event: PointerEvent) => {
+      if (event.pointerType === "touch" || motionDisabled()) return;
+      pointer.x = (event.clientX / width) * 2 - 1;
+      pointer.y = (event.clientY / height) * 2 - 1;
+    };
+
+    const resetPointer = () => {
+      pointer.x = 0;
+      pointer.y = 0;
     };
 
     const onResize = () => {
@@ -251,6 +300,8 @@ export default function ParticleNetworkBackground({
     document.addEventListener("visibilitychange", onVisibilityChange);
     motionQuery.addEventListener("change", onMotionChange);
     window.addEventListener("resize", onResize);
+    window.addEventListener("pointermove", onPointerMove, { passive: true });
+    document.documentElement.addEventListener("pointerleave", resetPointer);
 
     return () => {
       stop();
@@ -259,6 +310,8 @@ export default function ParticleNetworkBackground({
       document.removeEventListener("visibilitychange", onVisibilityChange);
       motionQuery.removeEventListener("change", onMotionChange);
       window.removeEventListener("resize", onResize);
+      window.removeEventListener("pointermove", onPointerMove);
+      document.documentElement.removeEventListener("pointerleave", resetPointer);
 
     };
   }, [animate]);
@@ -271,7 +324,10 @@ export default function ParticleNetworkBackground({
         "pointer-events-none fixed inset-0 z-0 h-screen w-screen",
         className,
       )}
-      style={{ pointerEvents: "none" }}
+      style={{
+        pointerEvents: "none",
+        background: "radial-gradient(ellipse at 85% 0%, #210d4d 0%, transparent 57%), radial-gradient(ellipse at 20% 70%, #120c2a 0%, transparent 65%), #070613",
+      }}
     />
   );
 }

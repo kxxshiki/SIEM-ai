@@ -220,6 +220,8 @@ def _process_single_upload(
 
             for parsed in parsed_batch:
                 try:
+                    parsed = dict(parsed)
+                    parsed["source_file"] = parsed.get("source_file") or filename
                     normalized = normalize(parsed)
 
                     if not normalized:

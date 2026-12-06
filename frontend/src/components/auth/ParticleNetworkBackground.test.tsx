@@ -111,8 +111,28 @@ describe("ParticleNetworkBackground", () => {
     expect(ctx.arc.mock.lastCall?.slice(0, 2)).not.toEqual(next);
   });
 
-  it("animates anyway when motion is forced on", () => {
+  it("shifts the mesh with the pointer while playing automatically", () => {
+    mockMotion(false);
+    vi.spyOn(Math, "random").mockReturnValue(0.25);
+    vi.spyOn(performance, "now").mockReturnValue(0);
+    const raf = vi.spyOn(window, "requestAnimationFrame").mockReturnValue(1);
+    const baseline = render(<ParticleNetworkBackground />);
+    raf.mock.lastCall?.[0](40);
+    const baselineX = ctx.arc.mock.lastCall![0];
+    baseline.unmount();
+
+    const { container } = render(<ParticleNetworkBackground />);
+    window.dispatchEvent(new MouseEvent("pointermove", { clientX: window.innerWidth }));
+    raf.mock.lastCall?.[0](40);
+
+    expect(ctx.arc.mock.lastCall![0]).toBeGreaterThan(baselineX);
+    expect(container.querySelector("button")).toBeNull();
+  });
+
+  it("moves automatically without pointer input when motion is forced on", () => {
     mockMotion(true);
+    vi.spyOn(Math, "random").mockReturnValue(0.25);
+    vi.spyOn(performance, "now").mockReturnValue(0);
 
     const raf = vi
       .spyOn(window, "requestAnimationFrame")
@@ -120,7 +140,9 @@ describe("ParticleNetworkBackground", () => {
 
     render(<ParticleNetworkBackground animate />);
 
-    expect(raf).toHaveBeenCalled();
+    const initial = ctx.arc.mock.lastCall?.slice(0, 2);
+    raf.mock.lastCall?.[0](40);
+    expect(ctx.arc.mock.lastCall?.slice(0, 2)).not.toEqual(initial);
   });
 
   it("stops the animation loop when animate changes to false", () => {

@@ -80,15 +80,17 @@ def test_mismatched_confirmation_rejected(client, outbox):
     assert _reset(client, outbox.reset_token(EMAIL), NEW_PW, "Different#Pass99xx").status_code == 422
 
 
-def test_new_request_invalidates_previous_token(client, outbox):
+def test_new_request_cannot_invalidate_an_existing_link(client, outbox):
     make_user("bob")
     _forgot(client)
     first = outbox.reset_token(EMAIL)
     limiter.reset(f"cd:reset:{get_user('bob').id}")
     _forgot(client)
     second = outbox.reset_token(EMAIL)
-    assert client.post(VALIDATE, json={"token": first}).json() == {"valid": False}
+    assert client.post(VALIDATE, json={"token": first}).json() == {"valid": True}
     assert client.post(VALIDATE, json={"token": second}).json() == {"valid": True}
+    assert _reset(client, first).status_code == 200
+    assert client.post(VALIDATE, json={"token": second}).json() == {"valid": False}
 
 
 def test_cooldown_sends_only_one_email(client, outbox):
@@ -104,16 +106,6 @@ def test_token_stored_hashed(client, outbox):
     t = outbox.reset_token(EMAIL)
     rows = challenges(get_user("bob").id)
     assert rows and all(c.code_hash != t and len(c.code_hash) == 64 for c in rows)
-
-
-def test_reset_clears_login_lockout(client, outbox):
-    make_user("bob")
-    for _ in range(5):
-        login(client, "bob", "Wrong#Pass12345")
-    assert login(client, "bob", GOOD_PW).status_code == 429
-    _forgot(client)
-    _reset(client, outbox.reset_token(EMAIL))
-    assert login(client, "bob", NEW_PW).status_code == 200
 
 
 def test_forgot_password_rate_limit(client, outbox):

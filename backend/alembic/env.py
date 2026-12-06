@@ -17,6 +17,7 @@ from app.models.log_entry import LogEntry
 from app.models.mitre_technique import MitreTechnique
 from app.models.upload import Upload
 from app.models.graph_sync_outbox import GraphSyncOutbox
+from app.models.login_limit import LoginLimit
 
 # Import these models if these files/classes exist in your project.
 # They were previously reported as existing tables by Alembic.

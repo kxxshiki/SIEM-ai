@@ -1,5 +1,6 @@
 from pydantic import BaseModel, EmailStr
 from datetime import datetime
+from typing import Literal
 from app.ml.models.user import UserRole
 
 
@@ -26,3 +27,14 @@ class Token(BaseModel):
     token_type: str = "bearer"
     username: str
     role: UserRole
+
+
+class LoginChallenge(BaseModel):
+    challenge_token: str
+    email_masked: str
+    expires_in: int
+    message: str
+
+
+class LoginRecovery(BaseModel):
+    portal: Literal["admin", "user"]

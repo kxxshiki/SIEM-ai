@@ -1,9 +1,11 @@
 import logging
 from datetime import datetime
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.openapi.utils import get_openapi
+from starlette.concurrency import run_in_threadpool
+from starlette.responses import JSONResponse
 from sqlalchemy.exc import SQLAlchemyError
 
 # Logging configuration
@@ -33,13 +35,46 @@ from app.services import mitre_mapping_service
 from app.graph import graph_schema
 from app.graph import graph_client
 from app.services import graph_sync_worker
+from app.services import login_protection
+from app.services import investigation_worker, upload_worker
 from app.api.v1 import ai
 
 
 app = FastAPI(
     title="Next-Gen SIEM API",
     version="0.2.0",
+    description=(
+        "To authorize in Swagger UI, execute the user or admin login operation, "
+        "then execute its /verify operation with the emailed code and X-Login-Challenge. "
+        "Paste the returned access_token into Authorize."
+    ),
 )
+
+LOGIN_REQUEST_PHASES = {
+    "/api/v1/auth/login": "password",
+    "/api/v1/auth/admin/login": "password",
+    "/api/v1/auth/login/verify": "verify",
+    "/api/v1/auth/admin/login/verify": "verify",
+    "/api/v1/auth/login/resend": "resend",
+    "/api/v1/auth/login/recovery": "recovery",
+}
+
+
+def _limit_login_request(ip: str, phase: str) -> None:
+    with SessionLocal() as db:
+        login_protection.request_limit(db, ip, phase)
+
+
+@app.middleware("http")
+async def limit_login_requests(request: Request, call_next):
+    phase = LOGIN_REQUEST_PHASES.get(request.url.path.rstrip("/"))
+    if request.method == "POST" and phase:
+        ip = request.client.host if request.client else "unknown"
+        try:
+            await run_in_threadpool(_limit_login_request, ip, phase)
+        except HTTPException as exc:
+            return JSONResponse({"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers)
+    return await call_next(request)
 
 
 # CORS Configuration
@@ -49,6 +84,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Retry-After"],
 )
 
 
@@ -189,10 +225,13 @@ def on_startup():
             status["message"],
         )
     graph_sync_worker.start()
+    upload_worker.recover_queued()
 
 
 @app.on_event("shutdown")
 def on_shutdown():
+    upload_worker.stop()
+    investigation_worker.stop()
     graph_sync_worker.stop()
 
 

@@ -7,6 +7,7 @@ import {
 } from "lucide-react";
 import Brand from "@/components/Brand";
 import PageSkeleton from "@/components/PageSkeleton";
+import SpamAlertNotice, { useSpamAlerts } from "@/components/SpamAlertNotice";
 import { useAuth } from "@/context/AuthContext";
 import { cn } from "@/lib/utils";
 
@@ -19,8 +20,6 @@ interface NavItem {
 
 const USER_NAV_ITEMS: NavItem[] = [
   { to: "/", label: "Dashboard", icon: LayoutDashboard, end: true },
-  { to: "/ai-assistant", label: "AI Assistant", icon: BrainCircuit, end: false },
-  { to: "/user-management", label: "User Management", icon: UserCheck, end: false },
   { to: "/alerts", label: "Security Alerts", icon: Bell, end: false },
   { to: "/upload-logs", label: "Upload Logs", icon: Upload, end: false },
   { to: "/spam", label: "Spam", icon: MailWarning, end: false },
@@ -52,10 +51,12 @@ export default function AppLayout() {
       { to: "/admin/approvals", label: "User Management", icon: UserCheck, end: false },
       { ...STAFF_NAV_ITEMS[1] },
       { ...STAFF_NAV_ITEMS[2], to: "/admin/security-alerts" },
+      { to: "/spam/spam-alerts", label: "Spam Alerts", icon: MailWarning, end: false },
       ...STAFF_NAV_ITEMS.slice(3),
       { to: "/admin/settings", label: "System Settings", icon: Settings, end: false },
       ]
     : user?.role === "analyst" ? STAFF_NAV_ITEMS : USER_NAV_ITEMS;
+  const spam = useSpamAlerts(user);
 
   const handleLogout = () => {
     logout();
@@ -159,10 +160,18 @@ export default function AppLayout() {
       <main className="pt-14">
         <div className={cn("mx-auto w-full max-w-[1400px] px-4 py-6 sm:px-6", isSpamPage && "max-w-none px-0 py-0")}>
           <Suspense fallback={<PageSkeleton />}>
-            <Outlet />
+            <Outlet context={spam} />
           </Suspense>
         </div>
       </main>
+
+      {!showWelcome && spam.unread.length > 0 && (
+        <SpamAlertNotice count={spam.unread.length} onReview={() => {
+          const latest = spam.unread[0];
+          spam.acknowledge();
+          navigate(`/spam/spam-alerts?alert=${latest.id}`);
+        }} />
+      )}
 
       {showWelcome && (
         <div className="fixed inset-0 z-[100] grid place-items-center bg-slate-950/80 p-5 backdrop-blur-lg">

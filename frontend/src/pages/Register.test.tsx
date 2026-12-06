@@ -46,7 +46,6 @@ async function verifyEmail() {
 }
 
 async function fillRest(confirm = STRONG) {
-  await userEvent.type(screen.getByLabelText("Mobile Number"), "98765 43210");
   await userEvent.type(screen.getByLabelText("Username"), "alice");
   await userEvent.type(screen.getByLabelText("Password"), STRONG);
   await userEvent.type(screen.getByLabelText("Confirm Password"), confirm);
@@ -64,16 +63,21 @@ describe("Register page", () => {
     expect(screen.getByLabelText("Email address")).toHaveValue("");
     expect(screen.getByLabelText("Email address")).toHaveAttribute("placeholder", "you@example.com");
     expect(screen.getByLabelText("Username")).toHaveValue("");
-    expect(screen.getByLabelText("Mobile Number")).toHaveValue("");
-    expect(screen.getByLabelText("Country code")).toHaveValue("IN");
+    expect(screen.queryByLabelText("Mobile Number")).not.toBeInTheDocument();
   });
 
-  it("updates the password checklist while typing", async () => {
+  it("opens the rules from the info button beside Password and updates them while typing", async () => {
     renderRegister();
+    const info = screen.getByRole("button", { name: /password requirements/i });
+    expect(screen.queryByRole("list", { name: "Password requirements" })).not.toBeInTheDocument();
+    expect(info.parentElement?.parentElement).toContainElement(screen.getByText("Password", { selector: "label" }));
+    await userEvent.click(info);
     const item = () => screen.getByText("At least 12 characters").closest("li");
     expect(item()).toHaveTextContent("(not met)");
     await userEvent.type(screen.getByLabelText("Password"), STRONG);
     expect(item()).toHaveTextContent("(met)");
+    await userEvent.click(info);
+    expect(screen.queryByRole("list", { name: "Password requirements" })).not.toBeInTheDocument();
   });
 
   it("refuses to create the account until the email is verified", async () => {
@@ -84,8 +88,8 @@ describe("Register page", () => {
     expect(mocks.register).not.toHaveBeenCalled();
   });
 
-  it("sends the code, verifies it, then registers with the proof and an E.164 number", async () => {
-    mocks.register.mockResolvedValue({ message: "ok", verification_token: "tok", next_step: "verify_phone" });
+  it("sends the code, verifies it, then registers with email proof", async () => {
+    mocks.register.mockResolvedValue({ message: "ok", verification_token: "tok", next_step: "awaiting_approval" });
     renderRegister();
     await verifyEmail();
     expect(mocks.sendCode).toHaveBeenCalledWith("alice@example.com");
@@ -97,7 +101,6 @@ describe("Register page", () => {
         expect.objectContaining({
           username: "alice",
           email: "alice@example.com",
-          phone: "+919876543210",
           email_proof: "proof-1",
         })
       )
@@ -122,7 +125,7 @@ describe("Register page", () => {
     await fillRest();
     await userEvent.dblClick(screen.getByRole("button", { name: "Create Account" }));
     expect(mocks.register).toHaveBeenCalledTimes(1);
-    resolve({ message: "ok", verification_token: "tok", next_step: "verify_phone" });
+    resolve({ message: "ok", verification_token: "tok", next_step: "awaiting_approval" });
     expect(await screen.findByText("verify page")).toBeInTheDocument();
   });
 

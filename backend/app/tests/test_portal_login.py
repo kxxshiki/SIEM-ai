@@ -8,7 +8,6 @@ from app.tests import helpers
 from app.tests.helpers import API, GOOD_PW, bearer, login_portal, make_user
 from app.db.postgres import SessionLocal
 from app.models.auth_challenge import AuthChallenge
-from app.core import limiter
 
 
 def _assert_token_role(client, response, username, role):
@@ -88,9 +87,12 @@ def test_login_otp_resend_replaces_previous_code(client):
     start = client.post(f"{API}/login", data={"username": "otp-resend", "password": GOOD_PW})
     challenge = start.json()
     old_code = helpers.ACTIVE_OUTBOX.login_code(user.email)
-    key = f"cd:login-otp:{user.id}"
     assert client.post(f"{API}/login/resend", json={"token": challenge["challenge_token"]}).status_code == 429
-    limiter.reset(key)  # simulate the end of the configured cooldown
+    with SessionLocal() as db:
+        db.query(AuthChallenge).filter_by(user_id=user.id, purpose="login_otp").update(
+            {AuthChallenge.created_at: datetime.utcnow() - timedelta(seconds=settings.OTP_RESEND_COOLDOWN_SECONDS + 1)}
+        )
+        db.commit()
     resend = client.post(f"{API}/login/resend", json={"token": challenge["challenge_token"]})
     assert resend.status_code == 200
     renewed_challenge = resend.json()["challenge_token"]
@@ -119,19 +121,17 @@ def test_login_rejects_expired_otp(client):
     assert "expired" in response.json()["detail"].lower()
 
 
-def test_otp_is_bound_to_its_login_challenge(client):
+def test_duplicate_password_submission_reuses_pending_code(client):
     user = make_user("otp-bound")
     first = client.post(f"{API}/login", data={"username": "otp-bound", "password": GOOD_PW}).json()
     first_code = helpers.ACTIVE_OUTBOX.login_code(user.email)
-    limiter.reset(f"cd:login-otp:{user.id}")
     second = client.post(f"{API}/login", data={"username": "otp-bound", "password": GOOD_PW}).json()
-    second_code = helpers.ACTIVE_OUTBOX.login_code(user.email)
-    assert first_code.isdigit() and second_code.isdigit()
-    response = client.post(f"{API}/login/verify", json={"code": second_code},
+    assert len(helpers.ACTIVE_OUTBOX.emails_to(user.email)) == 1
+    response = client.post(f"{API}/login/verify", json={"code": first_code},
                            headers={"X-Login-Challenge": first["challenge_token"]})
-    assert response.status_code == 400
-    assert client.post(f"{API}/login/verify", json={"code": second_code},
-                       headers={"X-Login-Challenge": second["challenge_token"]}).status_code == 200
+    assert response.status_code == 200
+    assert client.post(f"{API}/login/verify", json={"code": first_code},
+                       headers={"X-Login-Challenge": second["challenge_token"]}).status_code == 400
 
 
 def test_analyst_login_endpoint_is_removed(client):

@@ -97,6 +97,23 @@ def get_admin_alerts(
     return AlertListResponse(total=total, alerts=alerts)
 
 
+@router.get("/spam", response_model=AlertListResponse)
+def get_spam_alerts(
+    db: Session = Depends(get_db),
+    scope: DataScope = Depends(get_data_scope),
+):
+    """Recent open spam alerts within the caller's normal alert visibility."""
+    query = db.query(Alert).filter(
+        Alert.alert_type.op("~*")(r"\mspam\M"),
+        Alert.status.in_((AlertStatus.NEW.value, AlertStatus.UNDER_INVESTIGATION.value,
+                          AlertStatus.CONFIRMED_THREAT.value)),
+    )
+    if not scope.unrestricted:
+        query = query.filter(Alert.upload_id.in_(scope.upload_ids))
+    alerts = query.order_by(Alert.id.desc()).limit(50).all()
+    return AlertListResponse(total=len(alerts), alerts=alerts)
+
+
 @router.get("/{alert_id}", response_model=AlertOut)
 def get_alert_by_id(
     alert_id: int,

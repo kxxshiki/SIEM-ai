@@ -1,5 +1,7 @@
 ﻿import { Activity, Ban, BarChart3, ChevronRight, FileClock, Inbox, Link2, List, Mail, MapPin, ScanSearch, ShieldAlert } from "lucide-react";
-import { NavLink, Navigate, useLocation } from "react-router-dom";
+import { NavLink, Navigate, useLocation, useOutletContext } from "react-router-dom";
+import type { useSpamAlerts } from "@/components/SpamAlertNotice";
+import { formatDateTime } from "@/lib/utils";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { cn } from "@/lib/utils";
 
@@ -67,6 +69,8 @@ function OverviewSections() {
 
 export default function Spam() {
   const location = useLocation();
+  const spam = useOutletContext<ReturnType<typeof useSpamAlerts> | undefined>();
+  const selectedAlert = new URLSearchParams(location.search).get("alert");
   const path = location.pathname.replace(/\/$/, "");
   if (path === "/spam") return <Navigate to="/spam/overview" replace />;
 
@@ -75,7 +79,7 @@ export default function Spam() {
   const title = sections.find((item) => item.id === section)?.label ?? "Spam Overview";
 
   return (
-    <div className="spam-workspace min-h-[calc(100vh-3.5rem)] bg-background">
+    <div className="spam-workspace min-h-[calc(100vh-3.5rem)]">
       <div className="border-b bg-card/80 px-4 py-4 sm:px-6">
         <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
           <span>Security</span><ChevronRight size={13} /><span className="text-primary">Spam protection</span>
@@ -101,7 +105,32 @@ export default function Spam() {
           </nav>
         </aside>
         <main className="min-w-0 p-4 sm:p-6">
-          {section === "overview" ? <OverviewSections /> : <EmptyState section={section} />}
+          {section === "overview" ? <OverviewSections /> : section === "spam-alerts" && spam?.alerts.length ? (
+            <ul aria-label="Open spam alerts" className="space-y-3">
+              {spam.alerts.map((alert) => (
+                <li key={alert.id}>
+                  <Card className={cn("bg-card/90", String(alert.id) === selectedAlert && "border-amber-400/70 ring-1 ring-amber-400/30")}>
+                    <CardHeader className="pb-2">
+                      <CardTitle className="flex flex-wrap items-center justify-between gap-2 text-base">
+                        <span>{alert.alert_type} <span className="text-sm font-normal text-muted-foreground">#{alert.id}</span></span>
+                        <span className="rounded-full bg-amber-500/15 px-2 py-1 text-xs capitalize text-amber-300">{alert.severity}</span>
+                      </CardTitle>
+                    </CardHeader>
+                    <CardContent className="space-y-2 text-sm">
+                      {alert.description && <p>{alert.description}</p>}
+                      <p className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
+                        <time dateTime={alert.created_at}>{formatDateTime(alert.created_at)}</time>
+                        {alert.ip_address && <span>Source IP {alert.ip_address}</span>}
+                        <span>{alert.status.replace(/_/g, " ")}</span>
+                      </p>
+                    </CardContent>
+                  </Card>
+                </li>
+              ))}
+            </ul>
+          ) : section === "spam-alerts" && (spam?.loading || spam?.error) ? (
+            <p role={spam.error ? "alert" : "status"}>{spam.error ? "Could not load spam alerts." : "Loading spam alerts…"}</p>
+          ) : <EmptyState section={section} />}
         </main>
       </div>
     </div>

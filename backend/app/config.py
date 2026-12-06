@@ -76,8 +76,17 @@ class Settings(BaseSettings):
     OAUTH_STATE_TTL_SECONDS: int = 600
 
     # Rate limits (per window)
-    LOGIN_MAX_ATTEMPTS: int = 5
-    LOGIN_WINDOW_SECONDS: int = 300
+    LOGIN_FAILURE_LIMIT: int = Field(default=10, ge=2, le=100)
+    LOGIN_FAILURE_WINDOW_SECONDS: int = Field(default=900, ge=1)
+    LOGIN_THROTTLE_AFTER: int = Field(default=5, ge=1, le=99)
+    LOGIN_THROTTLE_BASE_SECONDS: int = Field(default=1, ge=1)
+    LOGIN_THROTTLE_MAX_SECONDS: int = Field(default=30, ge=1)
+    LOGIN_RESTRICTION_SECONDS: int = Field(default=900, ge=1)
+    LOGIN_SPRAY_DISTINCT_ACCOUNTS: int = Field(default=5, ge=2, le=100)
+    LOGIN_DISTRIBUTED_DISTINCT_IPS: int = Field(default=5, ge=2, le=100)
+    LOGIN_REQUEST_LIMIT: int = Field(default=120, ge=1)
+    LOGIN_REQUEST_WINDOW_SECONDS: int = Field(default=60, ge=1)
+    LOGIN_RECOVERY_SECONDS: int = Field(default=300, ge=1, le=900)
 
     # Data visibility scope
     # session = uploads made during the current sign-in
@@ -120,6 +129,10 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _enforce_production_safety(self):
+        if self.LOGIN_THROTTLE_AFTER >= self.LOGIN_FAILURE_LIMIT:
+            raise ValueError("LOGIN_THROTTLE_AFTER must be below LOGIN_FAILURE_LIMIT")
+        if self.LOGIN_THROTTLE_BASE_SECONDS > self.LOGIN_THROTTLE_MAX_SECONDS:
+            raise ValueError("LOGIN_THROTTLE_BASE_SECONDS must not exceed LOGIN_THROTTLE_MAX_SECONDS")
         if not self.is_production:
             return self
 

@@ -55,6 +55,54 @@ MATCH (n)-[r]->(m) RETURN labels(n), type(r), labels(m) LIMIT 50;
 ```
 
 Event `log_id` and `postgres_id` values correspond to `log_entries.id`; Alert `alert_id` and `postgres_id` correspond to `alerts.id`. Replaying an outbox item uses `MERGE` and uniqueness constraints, so it updates the same nodes and relationships.
+
+## Authentication protection
+
+Apply `alembic upgrade head` before deploying the new authentication code to backend workers.
+Set the following values in `backend/.env` to override the defaults. These names replace the former
+`LOGIN_MAX_ATTEMPTS` and `LOGIN_WINDOW_SECONDS` settings.
+
+```dotenv
+LOGIN_FAILURE_LIMIT=10
+LOGIN_FAILURE_WINDOW_SECONDS=900
+LOGIN_THROTTLE_AFTER=5
+LOGIN_THROTTLE_BASE_SECONDS=1
+LOGIN_THROTTLE_MAX_SECONDS=30
+LOGIN_RESTRICTION_SECONDS=900
+LOGIN_SPRAY_DISTINCT_ACCOUNTS=5
+LOGIN_DISTRIBUTED_DISTINCT_IPS=5
+LOGIN_REQUEST_LIMIT=120
+LOGIN_REQUEST_WINDOW_SECONDS=60
+LOGIN_RECOVERY_SECONDS=300
+```
+
+Both password portals share the same policy. The fifth admitted failure starts a
+cooldown for the submitted identifier and source. Subsequent failures increase the
+cooldown, up to the configured cap. The tenth admitted failure starts a restriction.
+Sources attempting multiple accounts are also throttled and can be temporarily
+restricted. A high failure count against one account across distinct sources produces
+a distributed-attack alert while sign-in from a clean source remains available with
+the existing password and email OTP.
+
+Request budgets are per source, with separate budgets for password submissions,
+OTP verification, OTP resends and recovery. Behind a reverse proxy, configure Uvicorn to
+trust forwarding headers only from your proxy. HTTPS deployments should serve the
+frontend and API on the same site so the browser can send the recovery cookie.
+
+On a restricted source, use **Forgot Password?**, then choose **Recover sign-in with my
+current password** on the emailed link. This consumes the link and grants a short-lived
+sign-in recovery cookie scoped to the account, password version and source. The matching
+portal still requires the current password and email OTP, and the request budget still
+applies. Requesting a new link leaves earlier links valid until one is used or they expire.
+
+In Swagger UI, run the matching portal's `/login` operation, copy the
+`challenge_token` into `X-Login-Challenge` on its `/verify` operation, and submit the
+emailed code. Paste the returned `access_token` into **Authorize**.
+
+Authentication events and alerts appear in the existing staff dashboard and alert
+views. PostgreSQL retains the history when an OTP-verified sign-in clears account
+and identifier/source streaks. The existing outbox projects events and alerts to Neo4j.
+
 ## AI review
 
 Set `AI_PROVIDER=gemini` and place your Gemini Developer API key in

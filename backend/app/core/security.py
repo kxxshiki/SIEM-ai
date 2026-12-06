@@ -4,7 +4,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional, Tuple
 
 from fastapi import Depends, HTTPException, Request, status
-from fastapi.security import OAuth2PasswordBearer
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jose import JWTError, jwt
 from passlib.context import CryptContext
 from sqlalchemy import select
@@ -26,15 +26,16 @@ pwd_context = CryptContext(
     argon2__parallelism=2,
 )
 
-oauth2_scheme = OAuth2PasswordBearer(
-    tokenUrl="/api/v1/auth/login",
-    auto_error=True,
+_bearer = HTTPBearer(
+    auto_error=False,
+    description="Complete password sign-in and email OTP verification in the matching portal, then paste the access_token.",
 )
-admin_oauth2_scheme = OAuth2PasswordBearer(
-    tokenUrl="/api/v1/auth/admin/login",
-    scheme_name="AdminOAuth2",
-    auto_error=True,
-)
+
+
+def _bearer_token(credentials: HTTPAuthorizationCredentials | None = Depends(_bearer)) -> str:
+    if credentials is None:
+        raise _unauthorized()
+    return credentials.credentials
 
 
 def verify_password(plain_password: str, hashed_password: str) -> bool:
@@ -177,14 +178,14 @@ def _user_from_access_token(token: str, db: Session) -> User:
 
 
 def get_current_user(
-    token: str = Depends(oauth2_scheme),
+    token: str = Depends(_bearer_token),
     db: Session = Depends(get_db),
 ) -> User:
     return _user_from_access_token(token, db)
 
 
 def get_session_started(
-    token: str = Depends(oauth2_scheme),
+    token: str = Depends(_bearer_token),
 ) -> datetime:
     """
     Return the session start from the signed access token.
@@ -230,13 +231,13 @@ def get_session_started(
     raise _unauthorized()
 
 
-def get_access_session_id(token: str = Depends(oauth2_scheme)) -> Optional[str]:
+def get_access_session_id(token: str = Depends(_bearer_token)) -> Optional[str]:
     session_id = _decode(token).get("sid")
     return session_id if isinstance(session_id, str) else None
 
 
 def get_verifying_user(
-    token: str = Depends(oauth2_scheme),
+    token: str = Depends(_bearer_token),
     db: Session = Depends(get_db),
 ) -> User:
     payload = _decode(token)
@@ -253,7 +254,7 @@ def get_verifying_user(
 
     if (
         user is None
-        or user.status == UserStatus.disabled.value
+        or user.status in (UserStatus.disabled.value, UserStatus.deleted.value)
         or payload.get("tv", 0) != user.token_version
     ):
         raise _unauthorized()
@@ -262,7 +263,7 @@ def get_verifying_user(
 
 
 def require_admin(
-    token: str = Depends(admin_oauth2_scheme),
+    token: str = Depends(_bearer_token),
     db: Session = Depends(get_db),
 ) -> User:
     current_user = _user_from_access_token(token, db)

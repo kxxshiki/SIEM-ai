@@ -21,6 +21,11 @@ logger = logging.getLogger(__name__)
 
 
 SIGNATURE_RULES: Dict[str, Dict[str, Any]] = {
+    "spam": {
+        "alert_type": "Spam Detected",
+        "base_score": 55,
+        "confidence": 0.80,
+    },
     "brute_force": {
         "alert_type": "Brute Force Attempt",
         "base_score": 70,
