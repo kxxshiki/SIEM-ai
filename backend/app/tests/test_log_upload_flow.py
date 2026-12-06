@@ -1,0 +1,137 @@
+import json
+import os
+
+from app.db.postgres import SessionLocal
+from app.graph import graph_client
+from app.models.alert import Alert
+from app.models.graph_sync_outbox import GraphSyncOutbox
+from app.models.log_entry import LogEntry
+from app.models.upload import Upload
+from app.config import settings
+from app.ml.models.user import UserRole
+from app.services import graph_sync_worker
+from app.tests.helpers import GOOD_PW, bearer, login, login_portal, make_user
+
+SUMMARY = "/api/v1/dashboard/summary"
+
+
+def test_real_log_upload_flows_through_detection_and_projection_outbox(client, monkeypatch):
+    monkeypatch.setattr(settings, "DATA_SCOPE", "all")
+    make_user("ingest-user")
+    headers = bearer(login(client, "ingest-user", GOOD_PW).json()["access_token"])
+    payload = [{
+        "timestamp": "2026-12-06T10:00:00Z",
+        "username": "backup",
+        "ip_address": "203.0.113.77",
+        "platform": "Linux",
+        "raw_log": "Failed password for invalid user backup from 203.0.113.77 port 22 ssh2",
+    }, {
+        "timestamp": "2026-12-06T10:00:01Z",
+        "username": "backup",
+        "ip_address": "192.0.2.80",
+        "platform": "Linux",
+        "raw_log": "Accepted publickey for backup from 192.0.2.80 port 53022 ssh2",
+    }]
+
+    response = client.post(
+        "/api/v1/logs/upload",
+        headers=headers,
+        files={"file": ("auth.json", json.dumps(payload), "application/json")},
+    )
+
+    assert response.status_code == 200, response.text
+    result = response.json()["file_results"][0]
+    assert result["logs_saved"] == 2
+    assert result["alerts_created"] == 1
+    summary = client.get(SUMMARY, headers=headers).json()
+    assert summary["total_logs"] == 2 and summary["total_alerts"] == 1
+    visible_alerts = client.get("/api/v1/alerts", headers=headers).json()
+    assert visible_alerts["total"] == 1
+    assert visible_alerts["alerts"][0]["rule_name"] == "signature_match"
+    assert visible_alerts["alerts"][0]["severity"] == "high"
+
+    duplicate = client.post(
+        "/api/v1/logs/upload",
+        headers=headers,
+        files={"file": ("renamed.json", json.dumps(payload), "application/json")},
+    )
+    assert duplicate.status_code == 200
+    assert duplicate.json()["file_results"][0]["status"] == "duplicate"
+    assert duplicate.json()["alerts_created"] == 0
+
+    alert_id = visible_alerts["alerts"][0]["id"]
+    alert_path = f"/api/v1/alerts/{alert_id}"
+    graph_path = "/api/v1/graph"
+    make_user("other-user")
+    other = bearer(login(client, "other-user", GOOD_PW).json()["access_token"])
+    assert client.get(alert_path, headers=headers).status_code == 200
+    assert client.get(alert_path, headers=other).status_code == 404
+    assert client.post(f"{alert_path}/investigate", headers=other).status_code == 404
+    assert client.put(f"{alert_path}/action", headers=other, json={"action": "RESOLVED"}).status_code == 404
+    assert client.post(f"{graph_path}/sync/{alert_id}", headers=other).status_code == 404
+    assert client.get(f"{graph_path}/correlation/ip/203.0.113.77", headers=other).status_code == 403
+    assert client.get(SUMMARY, headers=other).json()["total_logs"] == 0
+    make_user("review-admin", role=UserRole.admin)
+    admin = bearer(login_portal(client, "review-admin", GOOD_PW, "admin").json()["access_token"])
+    assert client.get(alert_path, headers=admin).status_code == 200
+
+    with SessionLocal() as db:
+        assert db.query(Upload).count() == 1
+        assert db.query(LogEntry).count() == 2
+        assert db.query(Alert).count() == 1
+        assert db.query(GraphSyncOutbox).count() == 3
+
+    if os.environ.get("SIEM_TEST_LIVE_GRAPH") == "1":
+        _verify_live_projection(client, monkeypatch, headers, other)
+
+
+def _verify_live_projection(client, monkeypatch, owner, other):
+    from neo4j import GraphDatabase, basic_auth
+
+    uri = settings.NEO4J_URI
+    monkeypatch.setattr(settings, "NEO4J_URI", "bolt://127.0.0.1:1")
+    graph_client.close_driver()
+    try:
+        response = client.get("/api/v1/graph/visualization", headers=owner)
+        assert response.status_code == 503
+    finally:
+        monkeypatch.setattr(settings, "NEO4J_URI", uri)
+        graph_client.close_driver()
+    assert graph_client.check_connectivity(force=True)
+
+    # Exercise the actual Cypher and worker against the existing graph in a
+    # transaction that is always rolled back. The test schema has its own log IDs.
+    with GraphDatabase.driver(uri, auth=basic_auth(settings.NEO4J_USER, settings.NEO4J_PASSWORD)) as driver:
+        with driver.session(database=settings.NEO4J_DATABASE) as session:
+            with session.begin_transaction() as tx:
+                with SessionLocal() as db:
+                    log_ids = [result[0] for result in db.query(LogEntry.id).all()]
+                    alert_ids = [result[0] for result in db.query(Alert.id).all()]
+                # A graph fixture must not reuse an existing ID, even transiently.
+                assert tx.run("MATCH (n:Event) WHERE n.log_id IN $ids RETURN count(n) AS n", ids=log_ids).single()["n"] == 0
+                assert tx.run("MATCH (n:Alert) WHERE n.alert_id IN $ids RETURN count(n) AS n", ids=alert_ids).single()["n"] == 0
+
+                def write(query, params=None):
+                    tx.run(query, params or {}).consume()
+                    return True
+
+                def read(query, params=None):
+                    return tx.run(query, params or {}).data()
+
+                monkeypatch.setattr(graph_client, "run_write", write)
+                monkeypatch.setattr(graph_client, "run_read", read)
+                items = [graph_sync_worker._claim_one() for _ in range(3)]
+                assert all(items)
+                for item in items:
+                    graph_sync_worker._process(*item)
+                    graph_sync_worker._process(*item)
+
+                with SessionLocal() as db:
+                    assert db.query(GraphSyncOutbox).filter_by(status="synced").count() == 3
+                body = client.get("/api/v1/graph/visualization", headers=owner).json()
+                assert sum("Event" in node["labels"] for node in body["nodes"]) == 2
+                assert sum("Alert" in node["labels"] for node in body["nodes"]) == 1
+                edges = {(edge["source"], edge["target"], edge["type"]) for edge in body["edges"]}
+                assert len(edges) == len(body["edges"])
+                assert client.get("/api/v1/graph/visualization", headers=other).json()["nodes"] == []
+                tx.rollback()

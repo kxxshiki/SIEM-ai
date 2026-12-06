@@ -1,0 +1,566 @@
+import hashlib
+import logging
+import time
+from datetime import datetime, timezone
+from pathlib import PurePath
+from typing import Annotated, Any, Dict, List
+
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    File,
+    HTTPException,
+    Query,
+    UploadFile,
+)
+from sqlalchemy import delete, func, insert, or_, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.orm import Session
+
+from app.api.deps import get_db, get_current_user
+from app.core import ttl_cache
+from app.core.scope import DataScope, get_data_scope
+from app.core.security import require_admin
+from app.models.log_entry import LogEntry
+from app.models.alert import Alert
+from app.models.upload import Upload, UploadFingerprint
+from app.models.graph_sync_outbox import GraphSyncOutbox
+from app.ml.models.audit_log import AuditLog
+from app.ml.models.user import User
+from app.schemas.log import LogListResponse, UploadHistoryItem
+from app.services.log_parser_service import parse_file_content
+from app.services.normalization_service import normalize
+from app.services import rule_engine_service, ml_service
+from app.services.alert_investigation_service import investigate_alerts_batch
+
+router = APIRouter(prefix="/logs", tags=["Logs"])
+logger = logging.getLogger("siem.upload")
+
+LOG_BATCH_SIZE = 10000
+INVESTIGATION_BATCH_SIZE = 500
+ALLOWED_EXTENSIONS = (".csv", ".json", ".jsonl", ".txt", ".log", ".syslog")
+
+
+def _decode_file(content_bytes: bytes) -> str:
+    try:
+        return content_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return content_bytes.decode("latin-1")
+
+
+def _log_entry_mapping(event: Dict[str, Any]) -> Dict[str, Any]:
+    """Keep only fields defined by the current SQLAlchemy LogEntry model."""
+    allowed_columns = {column.name for column in LogEntry.__table__.columns}
+    return {key: value for key, value in event.items() if key in allowed_columns}
+
+
+def _process_normalized_events(
+    events: List[Dict[str, Any]],
+    db: Session,
+    background_tasks: BackgroundTasks,
+    upload_id: int,
+    owner: str,
+) -> Dict[str, int]:
+    """Persist a batch and run the existing Rule/ML/alert pipeline."""
+    saved = 0
+    alerts_created = 0
+
+    for batch_start in range(0, len(events), LOG_BATCH_SIZE):
+        event_batch = events[batch_start:batch_start + LOG_BATCH_SIZE]
+        db_batch = [
+            {**_log_entry_mapping(event), "upload_id": upload_id}
+            for event in event_batch
+        ]
+
+        try:
+            result = db.execute(
+                insert(LogEntry).returning(LogEntry.id, sort_by_parameter_order=True),
+                db_batch,
+            )
+            log_ids = [row[0] for row in result]
+            saved += len(log_ids)
+            db.add_all([
+                GraphSyncOutbox(sync_key=f"log:{log_id}", log_id=log_id)
+                for log_id in log_ids
+            ])
+
+            rule_alerts = rule_engine_service.evaluate_batch(event_batch, log_ids, correlation_scope=owner)
+            already_flagged = {
+                alert["log_id"]
+                for alert in rule_alerts
+                if "log_id" in alert
+            }
+            ml_alerts = ml_service.evaluate_batch(
+                event_batch,
+                log_ids,
+                skip_ids=already_flagged,
+            )
+
+            all_alerts = [
+                {**alert, "upload_id": upload_id}
+                for alert in rule_alerts + ml_alerts
+            ]
+            new_alert_ids = []
+            if all_alerts:
+                result = db.execute(
+                    insert(Alert).returning(Alert.id, Alert.log_id),
+                    all_alerts,
+                )
+                alert_rows = list(result)
+                new_alert_ids = [row[0] for row in alert_rows]
+                db.add_all([
+                    GraphSyncOutbox(sync_key=f"alert:{alert_id}", log_id=log_id, alert_id=alert_id)
+                    for alert_id, log_id in alert_rows
+                ])
+                alerts_created += len(new_alert_ids)
+
+            db.commit()
+
+            for start in range(0, len(new_alert_ids), INVESTIGATION_BATCH_SIZE):
+                background_tasks.add_task(
+                    investigate_alerts_batch,
+                    new_alert_ids[start:start + INVESTIGATION_BATCH_SIZE],
+                )
+
+        except Exception:
+            db.rollback()
+            logger.exception(
+                "Failed processing normalized batch starting at index %s",
+                batch_start,
+            )
+            raise
+
+    return {"logs_saved": saved, "alerts_created": alerts_created}
+
+
+@router.post("/upload")
+async def upload_logs(
+    background_tasks: BackgroundTasks,
+    files: Annotated[
+        List[UploadFile] | None,
+        File(description="Select one or more log files to upload."),
+    ] = None,
+    single_file: Annotated[
+        UploadFile | None,
+        File(alias="file", description="Select one log file to upload."),
+    ] = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Upload one or multiple log files."""
+    files = [*(files or []), *([single_file] if single_file is not None else [])]
+    if not files:
+        raise HTTPException(
+            status_code=400,
+            detail="Please upload at least one log file.",
+        )
+
+    started_at = time.perf_counter()
+    file_results = []
+    errors = []
+    total_parsed = 0
+    total_saved = 0
+    total_failed = 0
+    total_alerts = 0
+
+    for uploaded_file in files:
+        filename = uploaded_file.filename or "unnamed_file"
+        file_started_at = time.perf_counter()
+        parsed_count = 0
+        normalization_failures = 0
+        upload: Upload | None = None
+
+        try:
+            if not filename.lower().endswith(ALLOWED_EXTENSIONS):
+                upload = Upload(
+                    username=current_user.username,
+                    filename=filename,
+                    size_bytes=uploaded_file.size,
+                    status="failed",
+                    error_message="Unsupported file format.",
+                )
+                db.add(upload)
+                db.commit()
+                db.refresh(upload)
+                file_results.append({
+                    "upload_id": upload.id,
+                    "filename": filename,
+                    "status": "failed",
+                    "logs_parsed": 0,
+                    "logs_saved": 0,
+                    "logs_failed": 0,
+                    "alerts_created": 0,
+                    "error": (
+                        "Unsupported file format. Supported: "
+                        "CSV, JSON, JSONL, TXT, LOG, SYSLOG."
+                    ),
+                })
+                total_failed += 1
+                continue
+
+            content_bytes = await uploaded_file.read()
+            upload = Upload(
+                username=current_user.username,
+                filename=filename,
+                size_bytes=len(content_bytes),
+                status="processing",
+            )
+            db.add(upload)
+            db.flush()
+            fingerprint = pg_insert(UploadFingerprint).values(
+                user_id=current_user.id,
+                format=PurePath(filename).suffix.lower(),
+                digest=hashlib.sha256(content_bytes).hexdigest(),
+                upload_id=upload.id,
+            )
+            claimed = db.execute(fingerprint.on_conflict_do_update(
+                index_elements=[UploadFingerprint.user_id, UploadFingerprint.format, UploadFingerprint.digest],
+                set_={"upload_id": fingerprint.excluded.upload_id},
+                where=select(Upload.id).where(
+                    Upload.id == UploadFingerprint.upload_id, Upload.status == "failed"
+                ).correlate(UploadFingerprint).exists(),
+            ).returning(UploadFingerprint.upload_id)).scalar_one_or_none()
+            if claimed is None:
+                db.rollback()
+                file_results.append({
+                    "filename": filename, "status": "duplicate", "logs_parsed": 0,
+                    "logs_saved": 0, "logs_failed": 0, "alerts_created": 0,
+                    "error": "This exact file is already uploaded or is being processed.",
+                })
+                continue
+            db.commit()
+            db.refresh(upload)
+
+            if not content_bytes:
+                upload.status = "failed"
+                upload.error_message = "File is empty."
+                db.commit()
+                file_results.append({
+                    "upload_id": upload.id,
+                    "filename": filename,
+                    "status": "failed",
+                    "logs_parsed": 0,
+                    "logs_saved": 0,
+                    "logs_failed": 0,
+                    "alerts_created": 0,
+                    "error": "File is empty.",
+                })
+                total_failed += 1
+                continue
+
+            content = _decode_file(content_bytes)
+            parse_started = time.perf_counter()
+            parsed_records = parse_file_content(content, filename)
+            parse_seconds = time.perf_counter() - parse_started
+
+            if not parsed_records:
+                upload.status = "failed"
+                upload.error_message = "No parseable log records found."
+                db.commit()
+                file_results.append({
+                    "upload_id": upload.id,
+                    "filename": filename,
+                    "status": "failed",
+                    "logs_parsed": 0,
+                    "logs_saved": 0,
+                    "logs_failed": 0,
+                    "alerts_created": 0,
+                    "parse_seconds": round(parse_seconds, 3),
+                    "error": "No parseable log records found.",
+                })
+                total_failed += 1
+                continue
+
+            parsed_count = len(parsed_records)
+            total_parsed += parsed_count
+            normalized_events = []
+
+            for record in parsed_records:
+                try:
+                    record = dict(record)
+                    record["source_file"] = record.get("source_file") or filename
+                    normalized_events.append(normalize(record))
+                except Exception:
+                    normalization_failures += 1
+                    logger.exception(
+                        "Failed to normalize a record from %s",
+                        filename,
+                    )
+
+            if not normalized_events:
+                upload.status = "failed"
+                upload.logs_parsed = parsed_count
+                upload.logs_failed = parsed_count
+                upload.error_message = "No valid logs could be normalized."
+                db.commit()
+                file_results.append({
+                    "upload_id": upload.id,
+                    "filename": filename,
+                    "status": "failed",
+                    "logs_parsed": parsed_count,
+                    "logs_saved": 0,
+                    "logs_failed": parsed_count,
+                    "alerts_created": 0,
+                    "error": "No valid logs could be normalized.",
+                })
+                total_failed += parsed_count
+                continue
+
+            processing_result = _process_normalized_events(
+                normalized_events,
+                db,
+                background_tasks,
+                upload.id,
+                current_user.username,
+            )
+
+            saved = processing_result["logs_saved"]
+            alerts = processing_result["alerts_created"]
+            failed = normalization_failures + max(
+                0,
+                len(normalized_events) - saved,
+            )
+
+            total_saved += saved
+            total_alerts += alerts
+            total_failed += failed
+
+            status = "success" if saved == parsed_count else "partial"
+            upload.logs_parsed = saved
+            upload.logs_failed = failed
+            upload.alerts_created = alerts
+            upload.status = "completed" if saved else "failed"
+            if failed:
+                upload.error_message = f"{failed} record(s) could not be processed."
+            db.commit()
+            file_results.append({
+                "upload_id": upload.id,
+                "filename": filename,
+                "status": status,
+                "logs_parsed": parsed_count,
+                "logs_saved": saved,
+                "logs_failed": failed,
+                "alerts_created": alerts,
+                "parse_seconds": round(parse_seconds, 3),
+                "processing_seconds": round(
+                    time.perf_counter() - file_started_at,
+                    3,
+                ),
+            })
+
+            try:
+                db.add(AuditLog(
+                    user=current_user.username,
+                    action="upload_logs",
+                    target=filename,
+                ))
+                db.commit()
+            except Exception:
+                db.rollback()
+                logger.exception(
+                    "Could not save audit log for %s",
+                    filename,
+                )
+                errors.append({
+                    "filename": filename,
+                    "stage": "audit_log",
+                    "error": (
+                        "Logs were processed, but the audit record "
+                        "could not be saved."
+                    ),
+                })
+
+        except Exception as exc:
+            db.rollback()
+            if upload is not None:
+                saved_upload = db.get(Upload, upload.id)
+                if saved_upload is not None:
+                    db.query(Alert).filter(Alert.upload_id == upload.id).delete(synchronize_session=False)
+                    db.query(LogEntry).filter(LogEntry.upload_id == upload.id).delete(synchronize_session=False)
+                    saved_upload.status = "failed"
+                    saved_upload.error_message = str(exc)[:2000]
+                    saved_upload.logs_parsed = 0
+                    saved_upload.logs_failed = parsed_count
+                    saved_upload.alerts_created = 0
+                    db.commit()
+            logger.exception(
+                "Failed processing uploaded file %s",
+                filename,
+            )
+            file_results.append({
+                "upload_id": upload.id if upload is not None else 0,
+                "filename": filename,
+                "status": "failed",
+                "logs_parsed": parsed_count,
+                "logs_saved": 0,
+                "logs_failed": parsed_count,
+                "alerts_created": 0,
+                "error": str(exc),
+            })
+            errors.append({
+                "filename": filename,
+                "error": str(exc),
+            })
+            total_failed += parsed_count
+        finally:
+            await uploaded_file.close()
+
+    total_seconds = time.perf_counter() - started_at
+    logger.info(
+        "UPLOAD COMPLETE files=%s parsed=%s saved=%s failed=%s alerts=%s total=%.2fs",
+        len(files),
+        total_parsed,
+        total_saved,
+        total_failed,
+        total_alerts,
+        total_seconds,
+    )
+
+    if total_saved == 0 and not any(item["status"] == "duplicate" for item in file_results):
+        raise HTTPException(
+            status_code=400,
+            detail={
+                "message": "No logs were saved. Check file_results and errors.",
+                "file_results": file_results,
+                "errors": errors,
+            },
+        )
+
+    return {
+        "upload_id": file_results[0].get("upload_id", 0) if len(file_results) == 1 else 0,
+        "filename": file_results[0].get("filename", "") if len(file_results) == 1 else "multiple files",
+        "status": file_results[0].get("status", "failed") if len(file_results) == 1 else "completed",
+        "message": (
+            "This exact file is already uploaded or is being processed."
+            if not total_saved else "Upload processing completed. Successfully normalized logs were saved to "
+            "PostgreSQL and evaluated by the existing Rule/ML pipeline. Alert investigations "
+            "were scheduled in the background."
+        ),
+        "total_files": len(files),
+        "files_succeeded": sum(
+            1 for item in file_results if item["status"] == "success"
+        ),
+        "files_partial_or_failed": sum(
+            1 for item in file_results if item["status"] != "success"
+        ),
+        "logs_parsed": total_parsed,
+        "logs_saved": total_saved,
+        "logs_failed": total_failed,
+        "alerts_created": total_alerts,
+        "processing_seconds": round(total_seconds, 3),
+        "file_results": file_results,
+        "errors": errors,
+    }
+
+
+@router.get("/admin/summary")
+def admin_log_summary(
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    """Aggregate ingestion totals for the administrator log workspace."""
+    today = datetime.now(timezone.utc).date()
+    start = datetime.combine(today, datetime.min.time())
+    total_logs = db.query(func.count(LogEntry.id)).scalar() or 0
+    logs_today = db.query(func.count(LogEntry.id)).filter(LogEntry.created_at >= start).scalar() or 0
+    upload_count = db.query(func.count(Upload.id)).scalar() or 0
+    parsed = db.query(func.coalesce(func.sum(Upload.logs_parsed), 0)).scalar() or 0
+    failed = db.query(func.coalesce(func.sum(Upload.logs_failed), 0)).scalar() or 0
+    processed = parsed + failed
+    return {
+        "total_logs": int(total_logs),
+        "logs_today": int(logs_today),
+        "success_percent": round(parsed * 100 / processed, 1) if processed else 0.0,
+        "failure_percent": round(failed * 100 / processed, 2) if processed else 0.0,
+        "total_uploads": int(upload_count),
+    }
+
+
+@router.get("/uploads", response_model=List[UploadHistoryItem])
+def list_uploads(
+    limit: int = Query(default=100, ge=1, le=500),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    query = db.query(Upload)
+    role = getattr(current_user.role, "value", current_user.role)
+    if role not in {"admin", "analyst"}:
+        query = query.filter(Upload.username == current_user.username)
+    return query.order_by(Upload.created_at.desc()).limit(limit).all()
+
+
+@router.delete("/uploads/{upload_id}", status_code=204)
+def delete_upload(
+    upload_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    upload = db.query(Upload).filter(Upload.id == upload_id).first()
+    if upload is None:
+        raise HTTPException(status_code=404, detail="Upload not found")
+    role = getattr(current_user.role, "value", current_user.role)
+    if role != "admin" and upload.username != current_user.username:
+        raise HTTPException(status_code=404, detail="Upload not found")
+    if upload.status in {"queued", "processing"}:
+        raise HTTPException(status_code=409, detail="Upload is still processing")
+
+    db.query(Alert).filter(Alert.upload_id == upload_id).delete(synchronize_session=False)
+    db.query(LogEntry).filter(LogEntry.upload_id == upload_id).delete(synchronize_session=False)
+    db.add(AuditLog(
+        user=current_user.username,
+        action="delete_log_upload",
+        target=upload.filename or str(upload_id),
+    ))
+    db.delete(upload)
+    db.commit()
+    ttl_cache.invalidate_prefix("summary:")
+
+
+@router.get("", response_model=LogListResponse)
+def get_logs(
+    skip: int = Query(default=0, ge=0),
+    limit: int = Query(default=100, ge=1, le=500),
+    severity: str = None,
+    platform: str = None,
+    source: str = None,
+    event_type: str = None,
+    search: str = Query(default="", max_length=200),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+    scope: DataScope = Depends(get_data_scope),
+):
+    """Retrieve paginated logs with optional filters."""
+    if scope.is_empty:
+        return LogListResponse(total=0, logs=[])
+    query = db.query(LogEntry)
+
+    if not scope.unrestricted:
+        query = query.filter(LogEntry.upload_id.in_(scope.upload_ids))
+
+    if severity:
+        query = query.filter(LogEntry.severity == severity)
+    if platform:
+        query = query.filter(LogEntry.platform == platform)
+    if source:
+        query = query.filter(LogEntry.source == source)
+    if event_type:
+        query = query.filter(LogEntry.event_type == event_type)
+    if search.strip():
+        pattern = f"%{search.strip()}%"
+        query = query.filter(or_(
+            LogEntry.source.ilike(pattern),
+            LogEntry.event_type.ilike(pattern),
+            LogEntry.username.ilike(pattern),
+            LogEntry.ip_address.ilike(pattern),
+            LogEntry.raw_log.ilike(pattern),
+        ))
+
+    total = query.count()
+    logs = (
+        query.order_by(LogEntry.created_at.desc())
+        .offset(skip)
+        .limit(limit)
+        .all()
+    )
+    return LogListResponse(total=total, logs=logs)

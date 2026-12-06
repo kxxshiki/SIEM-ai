@@ -21,3 +21,10 @@ build/
 # OS
 .DS_Store
 Thumbs.db
+
+# Local audit data and database backups
+.pytest_cache/
+/backend/backups/
+/backend/Magnet_CTF_2019_Windows_Desktop_evt.csv
+*.dump
+*.log

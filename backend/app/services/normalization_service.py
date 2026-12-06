@@ -1,0 +1,152 @@
+import hashlib
+import ipaddress
+import re
+from datetime import datetime, timezone
+from typing import Any, Dict, Optional
+
+SEVERITY_KEYWORDS = {
+    "critical": ("critical", "emergency", "fatal", "root login", "privilege escalation", "ransomware"),
+    "high": ("error", "failed", "brute", "attack", "malware", "ddos", "injection", "denied"),
+    "medium": ("warning", "warn", "unauthorized", "suspicious", "multiple failed", "scan"),
+    "low": ("info", "notice", "accepted", "success", "connected", "login successful"),
+}
+
+EVENT_TYPE_KEYWORDS = {
+    "brute_force": ("failed password", "authentication failure", "invalid user", "event_id=4625", "event_id=4771", "event_id=4776"),
+    "sql_injection": ("union select", "drop table", "1=1", " or 1", "sql injection"),
+    "port_scan": ("port scan", "nmap", "masscan", "syn scan"),
+    "ddos": ("ddos", "flood", "udp flood"),
+    "malware": ("malware", "virus", "trojan", "ransomware"),
+    "unauthorized_access": ("unauthorized", "privilege escalation", "event_id=4672", "event_id=1102", "event_id=4720", "event_id=4726", "event_id=4697", "event_id=7045"),
+    "powershell_activity": ("event_id=4104", "powershell"),
+    "process_creation": ("event_id=4688",),
+    "login_success": ("accepted password", "accepted publickey", "login successful", "event_id=4624", "successful logon"),
+}
+
+
+def _text(record: Dict[str, Any]) -> str:
+    raw = record.get("raw_log") or record.get("message") or ""
+    return str(raw).lower()
+
+
+def classify_severity(raw_log: str) -> str:
+    text = str(raw_log or "").lower()
+    for severity in ("critical", "high", "medium", "low"):
+        if any(keyword in text for keyword in SEVERITY_KEYWORDS[severity]):
+            return severity
+    return "low"
+
+
+def classify_event_type(raw_log: str) -> str:
+    text = str(raw_log or "").lower()
+    for event_type, keywords in EVENT_TYPE_KEYWORDS.items():
+        if any(keyword in text for keyword in keywords):
+            return event_type
+    return "general"
+
+
+def normalize_ip(value: Any) -> Optional[str]:
+    if value is None or str(value).strip() == "":
+        return None
+    candidate = str(value).strip()
+    try:
+        return str(ipaddress.ip_address(candidate))
+    except ValueError:
+        return None
+
+
+def guess_country(ip: Optional[str]) -> Optional[str]:
+    """Only label private/loopback addresses as Local; don't guess public countries."""
+    normalized = normalize_ip(ip)
+    if not normalized:
+        return None
+    parsed = ipaddress.ip_address(normalized)
+    if parsed.is_private or parsed.is_loopback or parsed.is_link_local:
+        return "Local"
+    return None
+
+
+def _timestamp(value: Any) -> Optional[datetime]:
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        result = value
+    elif isinstance(value, (int, float)):
+        try:
+            result = datetime.fromtimestamp(value, tz=timezone.utc)
+        except (ValueError, OSError, OverflowError):
+            return None
+    else:
+        text = str(value).strip()
+        try:
+            result = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            for fmt in ("%Y/%m/%d %H:%M:%S", "%m/%d/%Y %H:%M:%S", "%b %d %H:%M:%S"):
+                try:
+                    result = datetime.strptime(text, fmt)
+                    break
+                except ValueError:
+                    result = None
+            if result is None:
+                return None
+
+    if result.tzinfo is not None:
+        result = result.astimezone(timezone.utc).replace(tzinfo=None)
+    return result
+
+
+def _first(record: Dict[str, Any], *keys: str) -> Any:
+    normalized = {re.sub(r"[^a-z0-9_]", "_", str(k).lower()): v for k, v in record.items()}
+    for key in keys:
+        value = normalized.get(re.sub(r"[^a-z0-9_]", "_", key.lower()))
+        if value not in (None, ""):
+            return value
+    return None
+
+
+def normalize(parsed_line: Dict[str, Any]) -> Dict[str, Any]:
+    raw_log = str(parsed_line.get("raw_log") or parsed_line.get("message") or "")
+    platform = str(parsed_line.get("platform") or "Unknown")
+    ip = normalize_ip(_first(parsed_line, "ip_address", "ip", "src_ip", "source_ip"))
+    source = str(parsed_line.get("source") or platform.lower())
+    timestamp = _timestamp(parsed_line.get("timestamp"))
+
+    severity = str(parsed_line.get("severity") or classify_severity(raw_log)).lower()
+    if severity not in {"critical", "high", "medium", "low", "info", "warning", "error"}:
+        severity = classify_severity(raw_log)
+
+    event_type = str(parsed_line.get("event_type") or classify_event_type(raw_log))
+
+    source_file = parsed_line.get("source_file")
+    stable_hash = hashlib.sha256(
+        f"{source_file or ''}|{timestamp.isoformat() if timestamp else ''}|{raw_log}".encode("utf-8", errors="replace")
+    ).hexdigest()
+
+    result = {
+        "timestamp": timestamp,
+        "source": source,
+        "event_type": event_type,
+        "username": _first(parsed_line, "username", "user", "user_name"),
+        "ip_address": ip,
+        "device": _first(parsed_line, "device", "hostname", "host"),
+        "severity": severity,
+        "platform": platform,
+        "country": parsed_line.get("country") or guess_country(ip),
+        "raw_log": raw_log,
+        "source_file": source_file,
+        "event_id": stable_hash,
+    }
+
+    # Preserve useful fields in the normalized event response for downstream processing.
+    optional_fields = (
+        "src_ip", "dst_ip", "src_port", "dst_port", "protocol",
+        "bytes_sent", "bytes_received", "user_agent", "url",
+        "is_internal_traffic", "label", "attack_type", "action",
+        "outcome", "hostname", "extra_fields",
+    )
+    for field in optional_fields:
+        value = parsed_line.get(field)
+        if value is not None:
+            result[field] = value
+
+    return result

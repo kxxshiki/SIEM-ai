@@ -1,0 +1,214 @@
+import logging
+from datetime import datetime
+
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.openapi.utils import get_openapi
+from sqlalchemy.exc import SQLAlchemyError
+
+# Logging configuration
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+
+# Hide individual investigation INFO logs
+logging.getLogger("siem.investigation").setLevel(logging.WARNING)
+
+from app.db.postgres import engine, SessionLocal
+from app.db.base import Base
+from app.config import settings
+
+# Import all models so SQLAlchemy registers them before create_all()
+from app.ml.models.user import User, UserRole, UserStatus
+from app.ml.models.audit_log import AuditLog
+from app.models.log_entry import LogEntry
+from app.models.alert import Alert
+from app.models.mitre_technique import MitreTechnique
+from app.models.graph_sync_outbox import GraphSyncOutbox
+
+from app.api.v1 import auth, logs, alerts, ml, mitre, graph, oauth, dashboard
+from app.core.security import get_password_hash
+from app.services import mitre_mapping_service
+from app.graph import graph_schema
+from app.graph import graph_client
+from app.services import graph_sync_worker
+from app.api.v1 import ai
+
+
+app = FastAPI(
+    title="Next-Gen SIEM API",
+    version="0.2.0",
+)
+
+
+# CORS Configuration
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.cors_origins_list,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# API Routers
+app.include_router(auth.router, prefix="/api/v1")
+app.include_router(oauth.router, prefix="/api/v1")
+app.include_router(logs.router, prefix="/api/v1")
+app.include_router(alerts.router, prefix="/api/v1")
+app.include_router(dashboard.router, prefix="/api/v1")
+app.include_router(ml.router, prefix="/api/v1")
+app.include_router(mitre.router, prefix="/api/v1")
+app.include_router(graph.router, prefix="/api/v1")
+app.include_router(ai.router, prefix="/api/v1")
+
+
+def custom_openapi():
+    """
+    Generate the OpenAPI schema and normalize file-upload fields for Swagger UI.
+    This changes documentation schema only; it does not alter upload processing.
+    """
+    if app.openapi_schema:
+        return app.openapi_schema
+
+    schema = get_openapi(
+        title=app.title,
+        version=app.version,
+        description=app.description,
+        routes=app.routes,
+        openapi_version="3.0.3",
+    )
+
+    def fix_file_schema(node):
+        if isinstance(node, dict):
+            if (
+                node.get("type") == "string"
+                and node.get("contentMediaType") == "application/octet-stream"
+            ):
+                node.pop("contentMediaType", None)
+                node["format"] = "binary"
+
+            for value in node.values():
+                fix_file_schema(value)
+
+        elif isinstance(node, list):
+            for item in node:
+                fix_file_schema(item)
+
+    fix_file_schema(schema)
+    app.openapi_schema = schema
+    return app.openapi_schema
+
+
+app.openapi = custom_openapi
+
+
+def ensure_default_admin(db):
+    """Create the one-time initial admin only while the database has no admins."""
+    if db.query(User).filter(User.role == UserRole.admin).first() is not None:
+        return False
+    username_taken = db.query(User).filter(User.username == "admin").first() is not None
+    email_taken = db.query(User).filter(User.email == "admin@siem.local").first() is not None
+    if username_taken or email_taken:
+        logging.getLogger("siem.startup").warning(
+            "Default admin bootstrap skipped because the default username or email is already in use"
+        )
+        return False
+    db.add(User(
+        username="admin",
+        email="admin@siem.local",
+        hashed_password=get_password_hash("admin123"),
+        role=UserRole.admin,
+        status=UserStatus.active.value,
+        email_verified_at=datetime.utcnow(),
+    ))
+    db.commit()
+    return True
+
+
+@app.on_event("startup")
+def on_startup():
+    """
+    Initialize database tables, default users, and MITRE ATT&CK mappings.
+    """
+
+    # Create database tables.
+    Base.metadata.create_all(bind=engine)
+
+    db = SessionLocal()
+    try:
+        # Bootstrap one hashed default admin only when the database has no admin.
+        # Once its credentials are changed, the existing admin row prevents reseeding.
+        ensure_default_admin(db)
+
+        # Existing opt-in analyst seed remains available for development.
+        if settings.SEED_DEFAULT_USERS:
+            for username, password, role in (
+                (settings.ANALYST_USERNAME, settings.ANALYST_PASSWORD, UserRole.analyst),
+            ):
+                if (
+                    not username
+                    or username.startswith("<")
+                    or not password
+                    or password.startswith("<")
+                ):
+                    logging.getLogger("siem.startup").warning(
+                        "Skipping development staff seed: credentials are not configured"
+                    )
+                    continue
+                existing = db.query(User).filter(User.username == username).first()
+                if existing is None:
+                    db.add(User(
+                        username=username,
+                        email=f"{username}@siem.local",
+                        hashed_password=get_password_hash(password),
+                        role=role,
+                        status=UserStatus.active.value,
+                        email_verified_at=datetime.utcnow(),
+                    ))
+            db.commit()
+
+        # Seed the MITRE ATT&CK reference table and load the
+        # in-memory mapping cache used by the Rule Engine and ML Engine.
+        # This is idempotent, so it is safe to execute on every startup.
+        mitre_mapping_service.seed_mitre_techniques(db)
+    except Exception:
+        logging.getLogger("siem.startup").exception(
+            "Database startup seeding failed unexpectedly"
+        )
+    finally:
+        db.close()
+
+    status = graph_client.status()
+    if status["available"]:
+        graph_schema.setup_constraints()
+    else:
+        logging.getLogger("siem.graph").warning(
+            "Neo4j is unavailable at startup (%s). Backend will keep running and retry graph sync.",
+            status["message"],
+        )
+    graph_sync_worker.start()
+
+
+@app.on_event("shutdown")
+def on_shutdown():
+    graph_sync_worker.stop()
+
+
+@app.get("/")
+def root():
+    return {
+        "message": "Next-Gen SIEM API is running"
+    }
+
+@app.get("/health")
+def health():
+    try:
+        with engine.connect() as connection:
+            connection.exec_driver_sql("SELECT 1")
+    except SQLAlchemyError:
+        raise HTTPException(status_code=503, detail="PostgreSQL unavailable")
+    return {
+        "status": "ok"
+    }
