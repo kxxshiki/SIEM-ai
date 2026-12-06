@@ -33,6 +33,7 @@ function ChartAvailability({ empty, error, children }: { empty: boolean; error: 
 export default function AdminSecurityAlerts() {
   const [alerts, setAlerts] = useState<Alert[]>([]);
   const [total, setTotal] = useState(0);
+  const [advice, setAdvice] = useState<{ id: number; analysis: string } | null>(null);
   const [selected, setSelected] = useState<Alert | null>(null);
   const [search, setSearch] = useState("");
   const [severity, setSeverity] = useState("all");
@@ -111,9 +112,13 @@ export default function AdminSecurityAlerts() {
   async function updateAlert(alert: Alert, action: "investigate" | AlertStatus) {
     setBusy(true); setError("");
     try {
-      const updated = action === "investigate" ? await alertsApi.investigateAlert(String(alert.id)) : await alertsApi.updateAlertStatus(String(alert.id), action);
+      if (action === "investigate") {
+        const result = await alertsApi.investigateAlert(String(alert.id));
+        setAdvice({ id: alert.id, analysis: result.analysis });
+        return;
+      }
+      const updated = await alertsApi.updateAlertStatus(String(alert.id), action);
       setAlerts((current) => current.map((item) => item.id === updated.id ? updated : item)); setSelected(updated);
-      if (action === "investigate") window.setTimeout(() => void load(), 2500);
     } catch (err) {
       const detail = (err as { response?: { data?: { detail?: string } } }).response?.data?.detail;
       setError(typeof detail === "string" ? detail : "The alert action could not be completed.");
@@ -160,6 +165,7 @@ export default function AdminSecurityAlerts() {
           <div><h3 className="mb-1 text-xs font-semibold text-slate-300">Related Log</h3><p className="rounded-md border border-slate-800 bg-[#0c1522] p-3 text-xs text-slate-400">Log record #{selected.log_id}{selected.source_filename ? ` · ${selected.source_filename}` : ""}</p></div>
           {(selected.mitre_technique_id || selected.mitre_tactic) && <div><h3 className="mb-1 text-xs font-semibold text-slate-300">Detection Evidence</h3><p className="rounded-md border border-slate-800 bg-[#0c1522] p-3 text-xs text-slate-400">{selected.mitre_technique_id ? `${selected.mitre_technique_id} · ${selected.mitre_technique_name || "MITRE ATT&CK"}` : selected.mitre_tactic}</p></div>}
           <div className="grid grid-cols-2 gap-2"><Button size="sm" disabled={busy || selected.status === "RESOLVED" || selected.status === "UNDER_INVESTIGATION"} onClick={() => void updateAlert(selected, "investigate")}>Investigate Alert</Button><Button size="sm" variant="outline" disabled={busy || selected.status === "RESOLVED"} onClick={() => void updateAlert(selected, "CONFIRMED_THREAT")}>Confirm Threat</Button><Button size="sm" variant="outline" disabled={busy || selected.status === "RESOLVED"} onClick={() => void updateAlert(selected, "FALSE_POSITIVE")}>False Positive</Button><Button size="sm" variant="outline" disabled={busy || selected.status === "RESOLVED"} onClick={() => void updateAlert(selected, "RESOLVED")}>Mark Resolved</Button></div>
+          {advice?.id === selected.id && <div aria-live="polite"><h3 className="mb-1 text-xs font-semibold text-sky-300">AI review recommendations</h3><p className="max-h-40 overflow-y-auto whitespace-pre-wrap rounded-md border border-slate-800 bg-[#0c1522] p-3 text-xs text-slate-300">{advice.analysis}</p></div>}
           {selected.investigation_reason && <div><h3 className="mb-1 text-xs font-semibold text-sky-300">Investigation Notes</h3><p className="max-h-40 overflow-y-auto whitespace-pre-wrap rounded-md border border-slate-800 bg-[#0c1522] p-3 text-xs text-slate-300">{selected.investigation_reason}</p></div>}
         </> : <p className="rounded-md border border-dashed border-slate-700 p-5 text-sm text-slate-500">Choose an alert in the table to inspect its evidence and take action.</p>}
       </aside>

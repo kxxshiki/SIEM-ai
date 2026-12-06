@@ -3,8 +3,10 @@ uvicorn[standard]==0.29.0
 sqlalchemy==2.0.30
 psycopg2-binary==2.9.9
 alembic==1.13.1
-pydantic==2.7.1
+pydantic==2.14.4
 pydantic-settings==2.2.1
+langchain-core==1.7.7
+langgraph==1.2.25
 email-validator==2.1.1
 passlib[bcrypt]==1.7.4
 python-multipart==0.0.9
@@ -16,7 +18,7 @@ numpy==1.26.4
 bcrypt==4.0.1
 neo4j==6.4.0
 ollama
-certifi==2024.12.14
+certifi>=2026.10.19
 passlib[argon2]==1.7.4
 bcrypt==4.0.1
 email-validator>=2.1,<3

@@ -55,3 +55,22 @@ MATCH (n)-[r]->(m) RETURN labels(n), type(r), labels(m) LIMIT 50;
 ```
 
 Event `log_id` and `postgres_id` values correspond to `log_entries.id`; Alert `alert_id` and `postgres_id` correspond to `alerts.id`. Replaying an outbox item uses `MERGE` and uniqueness constraints, so it updates the same nodes and relationships.
+## AI review
+
+Set `AI_PROVIDER=gemini` and place your Gemini Developer API key in
+`backend/.env` as `GEMINI_API_KEY`. The default model is
+`gemini-3.5-flash-lite`; `GEMINI_MODEL` can select a different supported Flash
+model. Use a project that stays on Google's free tier. The app does not set
+up billing and cannot inspect or enforce the Google project's billing tier.
+
+The User Portal's **AI Assistant** and the staff **AI Analysis** page run on
+demand. They use scoped PostgreSQL evidence and send only numbered abstract
+signals to the provider. Alert suggestions remain read-only, and Neo4j is
+outside this workflow. Results are retained in process memory for up to ten
+minutes. Default limits are four uncached requests per account per minute
+and 25 requests across the application per 24-hour counter window.
+When Redis is unavailable the counters are local to the running process.
+
+For offline use, set `AI_PROVIDER=ollama` and `OLLAMA_MODEL` to an already
+installed local model. This uses the service on `127.0.0.1:11434`. Gemini mode
+has no dependency on the Ollama application, daemon, or model files.

@@ -19,6 +19,7 @@ interface NavItem {
 
 const USER_NAV_ITEMS: NavItem[] = [
   { to: "/", label: "Dashboard", icon: LayoutDashboard, end: true },
+  { to: "/ai-assistant", label: "AI Assistant", icon: BrainCircuit, end: false },
   { to: "/user-management", label: "User Management", icon: UserCheck, end: false },
   { to: "/alerts", label: "Security Alerts", icon: Bell, end: false },
   { to: "/upload-logs", label: "Upload Logs", icon: Upload, end: false },

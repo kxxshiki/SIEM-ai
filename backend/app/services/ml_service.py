@@ -75,10 +75,13 @@ def _normalize_confidence(value: Any) -> float:
 def _has_detection_context(row: Dict[str, Any]) -> bool:
     event_type = row.get("event_type") or "general"
     raw_log = row.get("raw_log", "")
-    # The trained models lack execution and account history. Unclassified
-    # free text only supplies severity, time, and length as useful features.
+    # An unclassified record supplies the model with severity, time, and
+    # length. Require network context and a source signal before alerting.
     if event_type == "general":
-        return bool(row.get("src_ip") and row.get("dst_ip"))
+        if not (row.get("src_ip") and row.get("dst_ip")):
+            return False
+        action = str(row.get("action") or row.get("outcome") or "").lower()
+        return row.get("severity") in {"high", "critical"} or action in {"blocked", "denied", "rejected"}
     if event_type in EXECUTION_AUDIT_TYPES:
         return has_suspicious_execution(raw_log)
     return not (

@@ -97,6 +97,20 @@ describe("ParticleNetworkBackground", () => {
     expect(ctx.clearRect).toHaveBeenCalled();
   });
 
+  it("draws particles at new coordinates as frames advance", () => {
+    mockMotion(false);
+    vi.spyOn(Math, "random").mockReturnValue(0.25);
+    vi.spyOn(performance, "now").mockReturnValue(0);
+    const raf = vi.spyOn(window, "requestAnimationFrame").mockReturnValue(1);
+    render(<ParticleNetworkBackground />);
+    const initial = ctx.arc.mock.lastCall?.slice(0, 2);
+    raf.mock.lastCall?.[0](40);
+    const next = ctx.arc.mock.lastCall?.slice(0, 2);
+    raf.mock.lastCall?.[0](80);
+    expect(next).not.toEqual(initial);
+    expect(ctx.arc.mock.lastCall?.slice(0, 2)).not.toEqual(next);
+  });
+
   it("animates anyway when motion is forced on", () => {
     mockMotion(true);
 

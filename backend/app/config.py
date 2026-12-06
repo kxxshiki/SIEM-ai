@@ -3,7 +3,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import List, Literal
 
-from pydantic import model_validator
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 INSECURE_SECRETS = {
@@ -87,6 +87,12 @@ class Settings(BaseSettings):
 
     # Dashboard summary cache duration, in seconds
     SUMMARY_CACHE_SECONDS: int = 30
+
+    AI_PROVIDER: Literal["gemini", "ollama"] = "gemini"
+    GEMINI_API_KEY: SecretStr = SecretStr("")
+    GEMINI_MODEL: str = Field(default="gemini-3.5-flash-lite", pattern=r"^gemini-[a-z0-9][a-z0-9.-]*-flash(?:-lite)?(?:-[a-z0-9][a-z0-9.-]*)?$")
+    OLLAMA_MODEL: str = "qwen3:4b"
+    AI_DAILY_REQUEST_LIMIT: int = Field(default=25, ge=1, le=100)
 
     model_config = SettingsConfigDict(
         env_file=".env",

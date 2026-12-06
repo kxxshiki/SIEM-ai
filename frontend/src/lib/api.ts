@@ -11,7 +11,7 @@ export const api = axios.create({ baseURL: API_URL });
 // Attach the JWT (login token) to every request automatically.
 api.interceptors.request.use((config) => {
   const token = localStorage.getItem(TOKEN_KEY);
-  if (token) config.headers.Authorization = `Bearer ${token}`;
+  if (token && !config.headers.has("Authorization")) config.headers.set("Authorization", `Bearer ${token}`);
   return config;
 });
 
@@ -22,7 +22,10 @@ api.interceptors.response.use(
     const requestUrl = String(error?.config?.url ?? "");
     const isLoginCall = requestUrl.includes("/auth/login")
       || requestUrl.includes("/auth/admin/login");
-    if (axios.isAxiosError(error) && error.response?.status === 401 && !isLoginCall) {
+    const currentToken = localStorage.getItem(TOKEN_KEY);
+    const requestAuth = error?.config?.headers?.get?.("Authorization");
+    if (axios.isAxiosError(error) && error.response?.status === 401 && !isLoginCall
+        && currentToken && requestAuth === `Bearer ${currentToken}`) {
       localStorage.removeItem(TOKEN_KEY);
       if (window.location.pathname !== "/login") window.location.href = "/login";
     }

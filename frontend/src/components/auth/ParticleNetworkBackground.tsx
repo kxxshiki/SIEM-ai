@@ -62,13 +62,17 @@ export default function ParticleNetworkBackground({
 
     const motionDisabled = () => animate === false || (motionQuery.matches && animate !== true);
 
-    const makeParticle = (): Particle => ({
-      x: Math.random() * width,
-      y: Math.random() * height,
-      vx: (Math.random() - 0.5) * 42,
-      vy: (Math.random() - 0.5) * 42,
-      r: 1.1 + Math.random() * 1.5,
-    });
+    const makeParticle = (): Particle => {
+      const direction = Math.random() * Math.PI * 2;
+      const speed = 23 + Math.random() * 23;
+      return {
+        x: Math.random() * width,
+        y: Math.random() * height,
+        vx: Math.cos(direction) * speed,
+        vy: Math.sin(direction) * speed,
+        r: 1.1 + Math.random() * 1.5,
+      };
+    };
 
     const resize = () => {
       width = Math.max(window.innerWidth, 1);
@@ -105,7 +109,7 @@ export default function ParticleNetworkBackground({
       }
     };
 
-    const draw = (time = performance.now()) => {
+    const draw = (time = animationTime) => {
       const palette = PALETTE;
 
       ctx.clearRect(0, 0, width, height);
@@ -136,12 +140,12 @@ export default function ParticleNetworkBackground({
 
             // A moving signal pulse gives the network a live data-flow feel.
             if ((i * 13 + j * 7) % 9 === 0) {
-              const progress = (time * 0.00022 + ((i * 17 + j * 31) % 100) / 100) % 1;
+              const progress = (time * 0.00065 + ((i * 17 + j * 31) % 100) / 100) % 1;
               ctx.fillStyle = `rgba(${palette.pulse}, ${palette.pulseAlpha})`;
               ctx.shadowColor = `rgba(${palette.pulse}, 0.9)`;
               ctx.shadowBlur = 7;
               ctx.beginPath();
-              ctx.arc(a.x + dx * progress, a.y + dy * progress, 1.7, 0, Math.PI * 2);
+              ctx.arc(a.x - dx * progress, a.y - dy * progress, 1.7, 0, Math.PI * 2);
               ctx.fill();
               ctx.shadowBlur = 0;
             }

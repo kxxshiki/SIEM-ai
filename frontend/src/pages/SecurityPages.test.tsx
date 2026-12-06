@@ -17,7 +17,8 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("@/context/AuthContext", () => ({ useAuth: () => ({ user: { role: mocks.role } }) }));
 vi.mock("@/lib/api", async (original) => ({
-  ...await original<typeof import("@/lib/api")>(), api: { get: mocks.get, post: mocks.post },
+  ...await original<typeof import("@/lib/api")>(),
+  api: { defaults: { baseURL: "http://test/api/v1" }, get: mocks.get, post: mocks.post },
 }));
 vi.mock("@/api/alertsApi", () => ({ alertsApi: { getAlerts: mocks.getAlerts, investigateAlert: mocks.investigateAlert } }));
 vi.mock("@/lib/authApi", async (original) => ({
@@ -53,6 +54,20 @@ it("separates a failed dashboard request from an empty dashboard and permits ret
   expect(await screen.findByRole("status")).toHaveTextContent("No logs uploaded yet");
 });
 
+it("renders an empty Admin Dashboard for an administrator", async () => {
+  mocks.role = "admin";
+  mocks.get.mockImplementation(async (path: string) => ({
+    data: path === "/alerts" ? { alerts: [] } : {
+      has_data: false, total_logs: 0, total_alerts: 0, threat_trend: [], status_breakdown: [],
+      severity_breakdown: [], generated_at: "2026-01-01T12:00:00Z",
+    },
+  }));
+  render(<MemoryRouter><Dashboard /></MemoryRouter>);
+  expect(await screen.findByRole("heading", { name: "Admin Dashboard" })).toBeVisible();
+  expect(await screen.findByText("No alert data available.")).toBeVisible();
+  await waitFor(() => expect(mocks.get).toHaveBeenCalledWith("/alerts", { params: { limit: 100 } }));
+});
+
 it("reports an unavailable graph without requesting visualization and recovers on refresh", async () => {
   mocks.get.mockResolvedValueOnce({ data: { available: false, message: "Neo4j unavailable" } })
     .mockResolvedValueOnce({ data: { available: true } })
@@ -71,7 +86,7 @@ it("uses a multipart upload and displays the server's duplicate result", async (
   expect(await screen.findByText("No files uploaded yet.")).toBeVisible();
   const file = new File(["Accepted publickey"], "audit.log", { type: "text/plain" });
   fireEvent.change(container.querySelector("input[type=file]")!, { target: { files: [file] } });
-  await userEvent.click(screen.getByRole("button", { name: /upload & analyze/i }));
+  await userEvent.click(screen.getByRole("button", { name: "Upload" }));
   expect(await screen.findByText(/this exact file is already uploaded/i)).toBeVisible();
   expect(mocks.post).toHaveBeenCalledOnce();
   expect(mocks.post.mock.calls[0][0]).toBe("/logs/upload");
@@ -82,16 +97,17 @@ it("filters server alerts and investigates the selected alert ID", async () => {
   const alert = { id: 9, alert_type: "SSH failure", severity: "high", status: "NEW", rule_name: "signature_match", created_at: "2026-01-01T12:00:00Z", risk_score: 70, confidence: 0.8 };
   const updated = { ...alert, status: "UNDER_INVESTIGATION" };
   mocks.getAlerts.mockResolvedValueOnce([alert, { ...alert, id: 10, alert_type: "Port scan" }]).mockResolvedValue([updated]);
-  mocks.investigateAlert.mockResolvedValue(updated);
+  mocks.investigateAlert.mockResolvedValue({ analysis: "Review the scoped source event." });
   render(<Alerts />);
   const search = await screen.findByPlaceholderText(/search alert/i);
-  await screen.findByText("SSH failure");
+  const first = await screen.findByRole("button", { name: "View alert 9" });
   await userEvent.type(search, "SSH");
-  expect(screen.queryByText("Port scan")).not.toBeInTheDocument();
-  const row = screen.getByText("SSH failure").closest("tr")!;
+  expect(screen.queryByRole("button", { name: "View alert 10" })).not.toBeInTheDocument();
+  const row = first.closest("tr")!;
   await userEvent.click(within(row).getByRole("button", { name: "Investigate" }));
   await waitFor(() => expect(mocks.investigateAlert).toHaveBeenCalledWith("9"));
   expect(await screen.findByRole("button", { name: "Close alert details" })).toBeVisible();
+  expect(screen.getByText("Review the scoped source event.")).toBeVisible();
 });
 
 it("refreshes the admin approval queue after approving the selected verified account", async () => {

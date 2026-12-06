@@ -25,6 +25,7 @@ EVENT_TYPE_KEYWORDS = {
 
 EXECUTION_AUDIT_TYPES = {"powershell_activity", "process_creation"}
 _CLEAN_MALWARE_VERDICT = re.compile(r"\bno (?:malware|viruses|trojans|ransomware) (?:detected|found)\b")
+_MALWARE_WORDS = re.compile(r"\b(?:malware|virus|trojan|ransomware)\b")
 _SUSPICIOUS_EXECUTION = re.compile(
     r"\b(?:suspicious|malicious|unauthorized) (?:powershell|process|script|execution)\b"
 )
@@ -50,7 +51,10 @@ def classify_severity(raw_log: str) -> str:
 def classify_event_type(raw_log: str) -> str:
     text = _CLEAN_MALWARE_VERDICT.sub("", str(raw_log or "").lower())
     for event_type, keywords in EVENT_TYPE_KEYWORDS.items():
-        if any(keyword in text for keyword in keywords):
+        if event_type == "malware":
+            if _MALWARE_WORDS.search(text):
+                return event_type
+        elif any(keyword in text for keyword in keywords):
             return event_type
     return "general"
 

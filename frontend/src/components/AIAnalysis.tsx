@@ -31,10 +31,10 @@ const severityTone = (severity?: string) => {
   return value === "CRITICAL" ? "text-rose-300 bg-rose-500/10" : value === "HIGH" ? "text-orange-300 bg-orange-500/10" : value === "MEDIUM" ? "text-amber-300 bg-amber-500/10" : "text-sky-300 bg-sky-500/10";
 };
 
-export default function AIAnalysis() {
+export default function AIAnalysis({ userPortal = false }: { userPortal?: boolean }) {
   const [alerts, setAlerts] = useState<Alert[]>([]);
   const [selectedId, setSelectedId] = useState<number | "">("");
-  const [question, setQuestion] = useState("Analyze the available security evidence and identify the highest-priority risks.");
+  const [focus, setFocus] = useState("overview");
   const [mode, setMode] = useState<"auto" | "manual">("auto");
   const [result, setResult] = useState<AnalysisResult | null>(null);
   const [history, setHistory] = useState<HistoryItem[]>([]);
@@ -60,7 +60,8 @@ export default function AIAnalysis() {
   useEffect(() => { void loadAlerts(); }, [loadAlerts]);
 
   const selected = alerts.find((alert) => alert.id === selectedId) ?? null;
-  const analyzedCount = alerts.filter((alert) => alert.investigation_result || alert.investigation_reason).length;
+  const analyzedCount = new Set(history.filter((item) => item.status === "Completed" && item.alertId)
+    .map((item) => item.alertId)).size;
   const highRisk = alerts.filter((alert) => ["HIGH", "CRITICAL"].includes(alert.severity.toUpperCase()) || alert.risk_score >= 70).length;
   const suspicious = alerts.filter((alert) => alert.status !== "FALSE_POSITIVE" && alert.status !== "RESOLVED").length;
   const pending = Math.max(0, alerts.length - analyzedCount);
@@ -87,30 +88,28 @@ export default function AIAnalysis() {
   }).slice(0, 5);
 
   async function analyze() {
-    if (!question.trim()) { setError("Enter a question for the analysis."); return; }
     if (mode === "manual" && !selected) { setError("Select a security alert for manual analysis."); return; }
     setAnalyzing(true);
     setError("");
     setResult(null);
     try {
-      const response = await api.post<AnalysisResult>("/ai/analyze", {
-        question: question.trim(),
-        mode,
-        events: mode === "manual" && selected ? [selected] : [],
+      const response = await api.post<AnalysisResult>(userPortal ? "/ai/assistant" : "/ai/analyze", {
+        focus,
+        alert_id: mode === "manual" ? selected?.id : undefined,
       });
       setResult(response.data);
-      setHistory((items) => [{ id: Date.now(), alertId: selected?.id, date: new Date().toLocaleString(), status: "Completed" as const, result: response.data }, ...items].slice(0, 8));
+      setHistory((items) => [{ id: Date.now(), alertId: mode === "manual" ? selected?.id : undefined, date: new Date().toLocaleString(), status: "Completed" as const, result: response.data }, ...items].slice(0, 8));
     } catch (err) {
       const message = getErrorMessage(err, "Unable to complete AI analysis.");
       setError(message);
-      setHistory((items) => [{ id: Date.now(), alertId: selected?.id, date: new Date().toLocaleString(), status: "Failed" as const, result: { success: false, model: "—", analysis: message, execution_time_seconds: 0, cached: false } }, ...items].slice(0, 8));
+      setHistory((items) => [{ id: Date.now(), alertId: mode === "manual" ? selected?.id : undefined, date: new Date().toLocaleString(), status: "Failed" as const, result: { success: false, model: "—", analysis: message, execution_time_seconds: 0, cached: false } }, ...items].slice(0, 8));
     } finally {
       setAnalyzing(false);
     }
   }
 
   const stats = [
-    { label: "Alerts Analyzed", value: analyzedCount.toLocaleString(), icon: FileSearch, tone: "text-sky-300 bg-sky-500/10" },
+    { label: "Alerts Reviewed This Session", value: analyzedCount.toLocaleString(), icon: FileSearch, tone: "text-sky-300 bg-sky-500/10" },
     { label: "High-Risk Threats", value: highRisk.toLocaleString(), icon: ShieldAlert, tone: "text-rose-300 bg-rose-500/10" },
     { label: "Open Patterns", value: suspicious.toLocaleString(), icon: TriangleAlert, tone: "text-amber-300 bg-amber-500/10" },
     { label: "Pending Analysis", value: pending.toLocaleString(), icon: Clock3, tone: "text-violet-300 bg-violet-500/10" },
@@ -120,7 +119,7 @@ export default function AIAnalysis() {
     <section className="space-y-4 text-slate-100">
       <header className="flex flex-wrap items-start justify-between gap-3">
         <div>
-          <div className="flex items-center gap-2"><BrainCircuit className="text-sky-300" size={21} /><h1 className="text-2xl font-semibold tracking-tight">AI Security Analysis</h1></div>
+          <div className="flex items-center gap-2"><BrainCircuit className="text-sky-300" size={21} /><h1 className="text-2xl font-semibold tracking-tight">{userPortal ? "AI Assistant" : "AI Security Analysis"}</h1></div>
           <p className="mt-1 text-sm text-slate-400">Analyze threats and generate evidence-based security insights</p>
         </div>
         <button type="button" onClick={() => void loadAlerts()} disabled={loadingAlerts} className="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-[#111b2a] px-3 py-2 text-sm text-slate-200 hover:border-sky-500/60 disabled:opacity-60">
@@ -142,7 +141,7 @@ export default function AIAnalysis() {
           <div className="grid gap-3 sm:grid-cols-2">
             <label className="text-xs font-medium text-slate-300">Analysis mode
               <select value={mode} onChange={(event) => setMode(event.target.value as "auto" | "manual")} className="mt-1.5 w-full rounded-lg border border-slate-700 bg-[#0c1522] px-3 py-2.5 text-sm text-slate-100 outline-none focus:border-sky-500">
-                <option value="auto">Automatic · analyze graph evidence</option><option value="manual">Manual · analyze selected alert</option>
+                <option value="auto">Automatic · review recent events</option><option value="manual">Manual · analyze selected alert</option>
               </select>
             </label>
             <label className="text-xs font-medium text-slate-300">Security alert
@@ -153,10 +152,14 @@ export default function AIAnalysis() {
             </label>
           </div>
           <label htmlFor="ai-question" className="mt-3 block text-xs font-medium text-slate-300">Analysis question</label>
-          <textarea id="ai-question" value={question} onChange={(event) => setQuestion(event.target.value)} rows={3} maxLength={2000} placeholder="Ask about suspicious activity, affected systems, or attack paths..." className="mt-1.5 w-full resize-y rounded-lg border border-slate-700 bg-[#0c1522] px-3 py-2.5 text-sm text-slate-100 outline-none placeholder:text-slate-500 focus:border-sky-500" />
+          <select id="ai-question" value={focus} onChange={(event) => setFocus(event.target.value)} className="mt-1.5 w-full rounded-lg border border-slate-700 bg-[#0c1522] px-3 py-2.5 text-sm text-slate-100">
+            <option value="overview">Summarize the evidence</option>
+            <option value="correlation">Review related events</option>
+            <option value="mitre">Review recorded MITRE mappings</option>
+          </select>
           <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
-            <span className="text-xs text-slate-500">{mode === "auto" ? "Uses available graph evidence" : selected ? `Uses alert A-${selected.id}` : "Select an alert to continue"}</span>
-            <button type="button" onClick={() => void analyze()} disabled={analyzing || loadingAlerts || !question.trim() || (mode === "manual" && !selected)} className="inline-flex items-center gap-2 rounded-lg bg-sky-500 px-4 py-2.5 text-sm font-semibold text-slate-950 transition hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-50">
+            <span className="text-xs text-slate-500">{mode === "auto" ? "Uses scoped PostgreSQL evidence" : selected ? `Uses alert A-${selected.id}` : "Select an alert to continue"}</span>
+            <button type="button" onClick={() => void analyze()} disabled={analyzing || loadingAlerts || (mode === "manual" && !selected)} className="inline-flex items-center gap-2 rounded-lg bg-sky-500 px-4 py-2.5 text-sm font-semibold text-slate-950 transition hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-50">
               {analyzing ? <RefreshCw size={15} className="animate-spin" /> : <Play size={15} fill="currentColor" />}{analyzing ? "Analyzing evidence…" : "Run AI analysis"}
             </button>
           </div>
@@ -169,7 +172,7 @@ export default function AIAnalysis() {
             <div className="flex flex-wrap items-center gap-2 text-xs"><span className="rounded-full bg-emerald-500/10 px-2.5 py-1 font-medium text-emerald-300">{result.success ? "Analysis complete" : "Analysis returned an issue"}</span><span className="text-slate-400">{result.model} · {result.execution_time_seconds.toFixed(1)}s{result.cached ? " · cached" : ""}</span></div>
             <div className="max-h-56 overflow-y-auto whitespace-pre-wrap rounded-lg border border-slate-800 bg-[#0c1522] p-3 text-sm leading-6 text-slate-200">{result.analysis}</div>
           </div> : <div className="flex min-h-36 flex-col items-center justify-center rounded-lg border border-dashed border-slate-700 bg-[#0c1522]/70 px-5 text-center">
-            <BrainCircuit size={24} className="mb-2 text-slate-500" /><p className="text-sm font-medium text-slate-300">Your investigation findings will appear here</p><p className="mt-1 max-w-sm text-xs leading-5 text-slate-500">Run an analysis to get a summary of the evidence, likely risks, and suggested next steps.</p>
+            <BrainCircuit size={24} className="mb-2 text-slate-500" /><p className="text-sm font-medium text-slate-300">Your investigation findings will appear here</p><p className="mt-1 max-w-sm text-xs leading-5 text-slate-500">Run an analysis to get a summary of the evidence, and suggested review steps.</p>
           </div>}
         </article>
       </div>
@@ -218,12 +221,12 @@ export default function AIAnalysis() {
           {selected ? <div className="space-y-2 text-sm text-slate-300">
             <p className="flex items-start gap-2"><span className="mt-0.5 text-sky-300">01</span><span>Validate the event with the owner of <strong className="font-medium text-slate-100">{selected.source_filename || "the affected log source"}</strong>.</span></p>
             <p className="flex items-start gap-2"><span className="mt-0.5 text-sky-300">02</span><span>Correlate the source IP, timestamp, and related alerts before containment.</span></p>
-            <p className="flex items-start gap-2"><span className="mt-0.5 text-sky-300">03</span><span>Use AI analysis to summarize evidence and identify a likely attack path.</span></p>
+            <p className="flex items-start gap-2"><span className="mt-0.5 text-sky-300">03</span><span>Use AI analysis to summarize evidence and prioritize evidence review.</span></p>
           </div> : <p className="text-sm text-slate-500">Select an alert to see investigation guidance.</p>}
         </article>
         <article className={`${panel} p-4`}>
           <div className="mb-3 flex items-center justify-between"><div><h2 className="font-semibold">AI Analysis History</h2><p className="text-xs text-slate-400">Runs from this session</p></div><Clock3 size={17} className="text-slate-400" /></div>
-          {history.length ? <div className="overflow-x-auto"><table className="w-full text-left text-xs"><thead className="text-slate-400"><tr><th className="pb-2 font-medium">Analysis</th><th className="pb-2 font-medium">Alert ID</th><th className="pb-2 font-medium">Date</th><th className="pb-2 font-medium">Status</th><th /></tr></thead><tbody>{history.map((item, index) => <tr key={item.id} className="border-t border-slate-800"><td className="py-2.5 text-slate-200">Analysis {history.length - index}</td><td className="py-2.5 text-slate-400">{item.alertId ? `A-${item.alertId}` : "Graph"}</td><td className="py-2.5 text-slate-400">{item.date}</td><td className={`py-2.5 ${item.status === "Completed" ? "text-emerald-300" : "text-rose-300"}`}>{item.status}</td><td className="py-2.5"><button type="button" onClick={() => setResult(item.result)} className="inline-flex items-center gap-1 rounded bg-sky-500/15 px-2 py-1 font-medium text-sky-300 hover:bg-sky-500/25">View <ArrowUpRight size={12} /></button></td></tr>)}</tbody></table></div> : <p className="rounded-lg bg-[#0c1522] p-3 text-sm text-slate-500">Analysis runs from this session will appear here.</p>}
+          {history.length ? <div className="overflow-x-auto"><table className="w-full text-left text-xs"><thead className="text-slate-400"><tr><th className="pb-2 font-medium">Analysis</th><th className="pb-2 font-medium">Alert ID</th><th className="pb-2 font-medium">Date</th><th className="pb-2 font-medium">Status</th><th /></tr></thead><tbody>{history.map((item, index) => <tr key={item.id} className="border-t border-slate-800"><td className="py-2.5 text-slate-200">Analysis {history.length - index}</td><td className="py-2.5 text-slate-400">{item.alertId ? `A-${item.alertId}` : "Recent events"}</td><td className="py-2.5 text-slate-400">{item.date}</td><td className={`py-2.5 ${item.status === "Completed" ? "text-emerald-300" : "text-rose-300"}`}>{item.status}</td><td className="py-2.5"><button type="button" onClick={() => setResult(item.result)} className="inline-flex items-center gap-1 rounded bg-sky-500/15 px-2 py-1 font-medium text-sky-300 hover:bg-sky-500/25">View <ArrowUpRight size={12} /></button></td></tr>)}</tbody></table></div> : <p className="rounded-lg bg-[#0c1522] p-3 text-sm text-slate-500">Analysis runs from this session will appear here.</p>}
         </article>
       </div>
     </section>

@@ -175,11 +175,7 @@ export default function VerifyAccount() {
           For your security this page forgets your session when it is closed or refreshed.
           Sign in with your username and password to continue verification.
         </p>
-      <Button variant="gradient" className="w-full" onClick={() => {
-    window.location.href = "/login";
-  }}
->
-</Button>
+        <div className="text-center">{backToLogin}</div>
       </AuthShell>
     );
   }
@@ -205,7 +201,7 @@ export default function VerifyAccount() {
         <p className="text-center text-sm text-muted-foreground">
           {step === "done"
             ? "Your account is active. You can sign in now."
-            : "Your email and phone are verified. An administrator must approve your account before you can sign in. We cannot notify you automatically, so try signing in again later."}
+            : "Your email is verified. An administrator must approve your account before you can sign in. Try signing in again later."}
         </p>
       </AuthShell>
     );

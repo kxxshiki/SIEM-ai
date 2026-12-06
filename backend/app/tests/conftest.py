@@ -1,4 +1,5 @@
 import os
+import re
 
 import pytest
 from dotenv import dotenv_values
@@ -13,13 +14,23 @@ if not _TEST_DB:
 
 _test_url = make_url(_TEST_DB)
 _db_name = (_test_url.database or "").lower()
-_app_db = os.environ.get("DATABASE_URL") or dotenv_values(".env").get("DATABASE_URL")
+_app_env = dotenv_values(".env")
+_app_db = os.environ.get("DATABASE_URL") or _app_env.get("DATABASE_URL")
 _app_db_name = (make_url(_app_db).database or "").lower() if _app_db else ""
 if _test_url.get_backend_name() != "postgresql" or "test" not in _db_name or _db_name == _app_db_name:
     pytest.exit(
         "Provide a separate PostgreSQL database with 'test' in its name.",
         returncode=2,
     )
+
+_test_graph_name = os.environ.get("SIEM_TEST_NEO4J_DATABASE", "")
+_live_graph = os.environ.get("SIEM_TEST_LIVE_GRAPH") == "1"
+if _live_graph and (
+    not re.fullmatch(r"siem-test-[0-9a-f]{12}", _test_graph_name)
+    or _test_graph_name == (os.environ.get("NEO4J_DATABASE") or _app_env.get("NEO4J_DATABASE"))
+    or not all(os.environ.get(key) for key in ("SIEM_TEST_NEO4J_URI", "SIEM_TEST_NEO4J_USER", "SIEM_TEST_NEO4J_PASSWORD"))
+):
+    pytest.exit("Live graph integration requires an explicit, separate siem-test-<12 hex digits> Neo4j database.", returncode=2)
 
 # Real environment variables beat .env, so this isolates the tests from your dev config.
 os.environ.update({
@@ -29,9 +40,13 @@ os.environ.update({
     "SECRET_KEY": "test-secret-key-0123456789abcdef0123456789",
     "SEED_DEFAULT_USERS": "false",
     "DEV_CONSOLE_DELIVERY": "false",
+    "AI_PROVIDER": "gemini",
+    "GEMINI_API_KEY": "",
     "FRONTEND_URL": "http://testserver",
-    "NEO4J_URI": "bolt://127.0.0.1:1",
-    "NEO4J_PASSWORD": "",
+    "NEO4J_URI": os.environ["SIEM_TEST_NEO4J_URI"] if _live_graph else "bolt://127.0.0.1:1",
+    "NEO4J_USER": os.environ["SIEM_TEST_NEO4J_USER"] if _live_graph else "neo4j",
+    "NEO4J_PASSWORD": os.environ["SIEM_TEST_NEO4J_PASSWORD"] if _live_graph else "",
+    "NEO4J_DATABASE": _test_graph_name if _live_graph else "siem-unavailable-test",
     "REQUIRE_ADMIN_APPROVAL": "true",
     "LOGIN_MAX_ATTEMPTS": "5",
     "OTP_MAX_ATTEMPTS": "5",

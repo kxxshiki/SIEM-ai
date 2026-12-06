@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import axios from "axios";
 import { api, AUTH_REQUEST_TIMEOUT_MS, TOKEN_KEY } from "@/lib/api";
 import { clearQueryCache } from "@/lib/queryCache";
@@ -49,6 +49,7 @@ function forget(): void {
 export function AuthProvider({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(readCachedUser);
   const [showWelcome, setShowWelcome] = useState(false);
+  const sessionRevision = useRef(0);
   const [loading, setLoading] = useState<boolean>(
     () => localStorage.getItem(TOKEN_KEY) !== null && readCachedUser() === null
   );
@@ -59,13 +60,18 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setLoading(false);
       return;
     }
+    let mounted = true;
+    const revision = sessionRevision.current;
+    const isCurrent = () => mounted && revision === sessionRevision.current;
     api
       .get<User>("/auth/me", { timeout: AUTH_REQUEST_TIMEOUT_MS })
       .then((res) => {
+        if (!isCurrent()) return;
         setUser(res.data);
         remember(res.data);
       })
       .catch((err) => {
+        if (!isCurrent()) return;
         const status = axios.isAxiosError(err) ? err.response?.status : undefined;
         if (status === 401 || status === 403) {
           forget();
@@ -74,10 +80,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         }
         // Network or server error: keep the session and try again on the next request.
       })
-      .finally(() => setLoading(false));
+      .finally(() => { if (isCurrent()) setLoading(false); });
+    return () => { mounted = false; };
   }, []);
 
   const loginWithToken = useCallback((res: LoginResponse) => {
+    sessionRevision.current += 1;
+    setLoading(false);
     clearQueryCache();
     localStorage.setItem(TOKEN_KEY, res.access_token);
     remember(res);
@@ -86,6 +95,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const updateUsername = useCallback((res: LoginResponse) => {
+    sessionRevision.current += 1;
+    setLoading(false);
     localStorage.setItem(TOKEN_KEY, res.access_token);
     const updated = { username: res.username, role: res.role };
     remember(updated);
@@ -95,6 +106,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const dismissWelcome = useCallback(() => setShowWelcome(false), []);
 
   const logout = useCallback(() => {
+    sessionRevision.current += 1;
+    setLoading(false);
     const token = localStorage.getItem(TOKEN_KEY);
     forget();
     clearQueryCache();

@@ -1,5 +1,4 @@
 import type { ReactNode } from "react";
-import ParticleNetworkBackground from "@/components/auth/ParticleNetworkBackground"; // <-- Import it here
 
 interface Props {
   title: string;
@@ -16,9 +15,6 @@ export default function AuthShell({
 }: Props) {
   return (
     <div className="auth-page relative min-h-screen overflow-hidden">
-      {/* Render the interactive plexus background here */}
-      <ParticleNetworkBackground />
-
       <main className="relative z-10 mx-auto grid min-h-screen w-full max-w-6xl items-center gap-12 px-6 py-16 lg:grid-cols-2">
         <section className="hidden lg:block">
           <p className="font-serif text-sm font-semibold uppercase tracking-[0.2em] text-brand-purple">

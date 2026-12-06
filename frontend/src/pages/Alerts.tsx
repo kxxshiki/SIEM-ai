@@ -78,6 +78,7 @@ function formatDate(value?: string | null): string {
 
 export default function Alerts() {
   const [alerts, setAlerts] = useState<Alert[]>([]);
+  const [advice, setAdvice] = useState<{ id: number; analysis: string } | null>(null);
   const [selectedAlert, setSelectedAlert] = useState<Alert | null>(null);
   const [search, setSearch] = useState("");
   const [isLoading, setIsLoading] = useState(true);
@@ -186,15 +187,9 @@ export default function Alerts() {
     setActionAlertId(alert.id);
 
     try {
-      const updated = await alertsApi.investigateAlert(String(alert.id));
-
-      setAlerts((current) =>
-        current.map((item) => (item.id === alert.id ? updated : item)),
-      );
-      setSelectedAlert(updated);
-
-      // Fetch again in case the background task has already finished.
-      await loadAlerts();
+      const result = await alertsApi.investigateAlert(String(alert.id));
+      setAdvice({ id: alert.id, analysis: result.analysis });
+      setSelectedAlert(alert);
     } catch (error) {
       setActionError(getErrorMessage(error));
     } finally {
@@ -664,6 +659,13 @@ export default function Alerts() {
                   </p>
                 )}
               </div>
+
+              {advice?.id === selectedAlert.id && (
+                <section aria-live="polite" className="rounded-lg border border-slate-700 p-3">
+                  <h3 className="text-sm font-semibold">AI review recommendations</h3>
+                  <p className="mt-2 whitespace-pre-wrap text-sm text-slate-300">{advice.analysis}</p>
+                </section>
+              )}
 
               {selectedAlert.recommended_action && (
                 <div className="space-y-2">

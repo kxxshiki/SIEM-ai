@@ -38,7 +38,7 @@ export default function App() {
   return (
     <div className="relative isolate min-h-screen">
       {/* Animated purple network behind the application content */}
-      <ParticleNetworkBackground />
+      <ParticleNetworkBackground animate />
 
       {/* Keep all routes above the background canvas */}
       <div className="relative z-10">
@@ -68,6 +68,7 @@ export default function App() {
               </Route>
 
               <Route element={<RequireRoles roles={["user", "admin"]} />}>
+                <Route element={<RequireRoles roles={["user"]} />}><Route path="/ai-assistant" element={<AIAnalysis userPortal />} /></Route>
                 <Route path="/user-management" element={<ComingSoon title="User Management" description="Manage your own account from Account Preference." />} />
                 <Route path="/spam/*" element={<Spam />} />
                 <Route path="/settings" element={<SettingsPage />} />

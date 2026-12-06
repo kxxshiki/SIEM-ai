@@ -8,7 +8,7 @@ import { Link } from "react-router-dom";
 import { api, getErrorMessage } from "@/lib/api";
 
 type HealthStatus = { status: string };
-type AIStatus = { status: string; model: string };
+type AIStatus = { provider?: string; status: string; model: string };
 type CheckState = "checking" | "online" | "unavailable";
 
 const card = "rounded-xl border border-slate-800 bg-[#111b2a]";
@@ -30,6 +30,7 @@ function Status({ state, label }: { state: CheckState; label: string }) {
 export default function AdminSystemSettings() {
   const [apiState, setApiState] = useState<CheckState>("checking");
   const [aiState, setAiState] = useState<CheckState>("checking");
+  const [provider, setProvider] = useState("?");
   const [model, setModel] = useState("Checking model status…");
   const [lastCheck, setLastCheck] = useState<Date | null>(null);
   const [error, setError] = useState("");
@@ -49,6 +50,7 @@ export default function AdminSystemSettings() {
     try {
       const response = await api.get<AIStatus>("/ai/health");
       setAiState(response.data.status === "configured" ? "online" : "unavailable");
+      setProvider(response.data.provider ?? "?");
       setModel(response.data.model || "Model name not reported");
     } catch (err) {
       setAiState("unavailable");
@@ -81,7 +83,7 @@ export default function AdminSystemSettings() {
     </Section>
 
     <Section number="4" title="AI Configuration" icon={Sparkles}>
-      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4"><div className="rounded-lg border border-slate-800 bg-[#0c1522] p-3"><p className="text-[11px] text-slate-400">AI Provider</p><p className="mt-1 text-sm text-slate-200">Ollama</p><div className="mt-2"><Status state={aiState} label={aiState === "online" ? "Configured" : aiState === "checking" ? "Checking status" : "Status unavailable"} /></div></div><SettingRow label="AI Model" value={model} /><SettingRow label="Analysis Settings" value="Configured on the server" note="Model parameters and timeouts are not exposed for editing." /><div className="rounded-lg border border-slate-800 bg-[#0c1522] p-3"><p className="text-[11px] text-slate-400">AI Analysis</p><Link to="/ai-analysis" className="mt-2 inline-flex items-center gap-1.5 text-sm text-sky-300 hover:text-sky-200">Open AI Analysis <ExternalLink size={12} /></Link></div></div>
+      <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4"><div className="rounded-lg border border-slate-800 bg-[#0c1522] p-3"><p className="text-[11px] text-slate-400">AI Provider</p><p className="mt-1 text-sm text-slate-200">{provider}</p><div className="mt-2"><Status state={aiState} label={aiState === "online" ? "Configured" : aiState === "checking" ? "Checking status" : "Status unavailable"} /></div></div><SettingRow label="AI Model" value={model} /><SettingRow label="Analysis Settings" value="Configured on the server" note="Model parameters and timeouts are not exposed for editing." /><div className="rounded-lg border border-slate-800 bg-[#0c1522] p-3"><p className="text-[11px] text-slate-400">AI Analysis</p><Link to="/ai-analysis" className="mt-2 inline-flex items-center gap-1.5 text-sm text-sky-300 hover:text-sky-200">Open AI Analysis <ExternalLink size={12} /></Link></div></div>
     </Section>
 
     <Section number="5" title="System Monitoring" icon={Activity}>

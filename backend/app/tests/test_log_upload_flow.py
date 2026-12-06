@@ -99,8 +99,8 @@ def _verify_live_projection(client, monkeypatch, owner, other):
         graph_client.close_driver()
     assert graph_client.check_connectivity(force=True)
 
-    # Exercise the actual Cypher and worker against the existing graph in a
-    # transaction that is always rolled back. The test schema has its own log IDs.
+    # Exercise the actual Cypher and worker in a dedicated test database. Keep
+    # graph writes in an explicit transaction so failures also roll them back.
     with GraphDatabase.driver(uri, auth=basic_auth(settings.NEO4J_USER, settings.NEO4J_PASSWORD)) as driver:
         with driver.session(database=settings.NEO4J_DATABASE) as session:
             with session.begin_transaction() as tx:

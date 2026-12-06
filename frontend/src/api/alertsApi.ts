@@ -21,8 +21,8 @@ export const alertsApi = {
   },
 
   // Start an AI investigation
-  investigateAlert: async (id: string): Promise<Alert> => {
-    const response = await axiosClient.post<Alert>(
+  investigateAlert: async (id: string): Promise<{ analysis: string }> => {
+    const response = await axiosClient.post<{ analysis: string }>(
       `/alerts/${id}/investigate`,
     );
     return response.data;
