@@ -162,7 +162,7 @@ export default function Notifications() {
         </button>
         {hasMore && <button type="button" onClick={() => void loadMore()} disabled={loadingMore}
                             className="rounded-md px-3 py-2 text-sm font-medium text-brand-purple hover:bg-accent">
-          {loadingMore ? "Loading?" : "Load older notifications"}
+          {loadingMore ? "Loading…" : "Load older notifications"}
         </button>}
       </footer>}
     </section>

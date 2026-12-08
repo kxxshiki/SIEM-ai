@@ -10,6 +10,7 @@ import Dashboard from "./Dashboard";
 import ThreatGraph from "./ThreatGraph";
 import UploadLogs from "./UploadLogs";
 import AppLayout from "@/components/layout/AppLayout";
+import type { Notice } from "@/context/NotificationContext";
 import Spam from "./Spam";
 import Notifications from "./Notifications";
 import AdminFeedback from "./AdminFeedback";
@@ -187,12 +188,12 @@ it("shows a queued admin upload and refreshes its processing status", async () =
 });
 
 it("streams notifications, highlights the linked row, and persists explicit read actions", async () => {
-  const critical = {
+  const critical: Notice = {
     id: 35, kind: "alert", category: "Security", title: "Critical alerts detected", severity: "critical",
     description: "Analysis detected a critical alert.", timestamp: "2026-12-07T10:00:00Z",
     to: "/alerts?alert=35", action: "View alert", read: false,
   };
-  const ordinary = { ...critical, id: 34, title: "Log analysis completed", kind: "upload", category: "System", severity: null };
+  const ordinary: Notice = { ...critical, id: 34, title: "Log analysis completed", kind: "upload", category: "System", severity: null };
   let items = [ordinary];
   const dismissed = new Set<number>();
   const snapshot = () => ({
@@ -231,7 +232,7 @@ it("streams notifications, highlights the linked row, and persists explicit read
     const newPopup = await screen.findByRole("complementary", { name: "New notification" });
     expect(within(newPopup).getByText(critical.title)).toBeVisible();
     await userEvent.click(screen.getByRole("button", { name: /Toggle menu/ }));
-    const navLink = screen.getByRole("link", { name: /Notifications/ });
+    const navLink = within(screen.getByRole("navigation")).getByRole("link", { name: /Notifications/ });
     expect(navLink).toHaveClass("font-semibold");
     expect(within(navLink).getByLabelText("2 unread notifications")).toBeVisible();
     await userEvent.click(within(newPopup).getByRole("link"));
