@@ -12,11 +12,12 @@ from fastapi import (
     BackgroundTasks,
     Depends,
     File,
+    Form,
     HTTPException,
     Query,
     UploadFile,
 )
-from sqlalchemy import delete, func, insert, or_, select
+from sqlalchemy import delete, func, insert, literal_column, or_, select, tuple_
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
@@ -44,6 +45,7 @@ logger = logging.getLogger("siem.upload")
 LOG_BATCH_SIZE = 10000
 INVESTIGATION_BATCH_SIZE = 500
 ALLOWED_EXTENSIONS = (".csv", ".json", ".jsonl", ".txt", ".log", ".syslog")
+MAX_UPLOAD_BATCH_BYTES = 256 * 1024 * 1024
 
 
 def _decode_file(content_bytes: bytes) -> str:
@@ -146,13 +148,15 @@ def _claim_upload(db: Session, user_id: int, upload: Upload, digest: str) -> boo
     return db.execute(_fingerprint_claim(fingerprint)).scalar_one_or_none() is not None
 
 
-def _fingerprint_claim(fingerprint):
+def _fingerprint_claim(fingerprint, retry_failed: bool = True):
+    if not retry_failed:
+        return fingerprint.on_conflict_do_nothing().returning(UploadFingerprint.upload_id)
     return fingerprint.on_conflict_do_update(
         index_elements=[UploadFingerprint.user_id, UploadFingerprint.format, UploadFingerprint.digest],
         set_={"upload_id": fingerprint.excluded.upload_id},
         where=select(Upload.id).where(
-            Upload.id == UploadFingerprint.upload_id, Upload.status == "failed"
-        ).correlate(UploadFingerprint).exists(),
+            Upload.id == literal_column("upload_fingerprints.upload_id"), Upload.status == "failed"
+        ).exists(),
     ).returning(UploadFingerprint.upload_id)
 
 
@@ -176,14 +180,15 @@ def queue_log_batch(
     files: Annotated[list[UploadFile], File()],
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
+    retry_failed: Annotated[bool, Form()] = True,
 ):
     """Accept up to 20 files in one request and process them in the background."""
     if not 1 <= len(files) <= MAX_FILES_PER_BATCH:
         raise HTTPException(400, f"Select between 1 and {MAX_FILES_PER_BATCH} files.")
-    return {"file_results": _queue_uploads(files, db, user, background_tasks)}
+    return {"file_results": _queue_uploads(files, db, user, background_tasks, retry_failed)}
 
 
-def _queue_uploads(files: list[UploadFile], db: Session, user: User, background_tasks: BackgroundTasks):
+def _queue_uploads(files: list[UploadFile], db: Session, user: User, background_tasks: BackgroundTasks, retry_failed: bool = True):
     started = time.perf_counter()
     staging_dir = Path(settings.UPLOAD_STAGING_DIR).resolve()
     cleanup_paths: set[str] = set()
@@ -191,6 +196,11 @@ def _queue_uploads(files: list[UploadFile], db: Session, user: User, background_
     results: list[dict[str, Any]] = []
     jobs = []
     owner = user.username
+    bytes_read = 0
+    fingerprint_results = []
+
+    if sum(file.size or 0 for file in files) > MAX_UPLOAD_BATCH_BYTES:
+        raise HTTPException(413, "Upload requests can contain up to 256 MiB.")
 
     try:
         staging_dir.mkdir(parents=True, exist_ok=True)
@@ -208,6 +218,9 @@ def _queue_uploads(files: list[UploadFile], db: Session, user: User, background_
                 path = staged.name
                 cleanup_paths.add(path)
                 while chunk := file.file.read(1024 * 1024):
+                    bytes_read += len(chunk)
+                    if bytes_read > MAX_UPLOAD_BATCH_BYTES:
+                        raise HTTPException(413, "Upload requests can contain up to 256 MiB.")
                     staged.write(chunk)
                     digest.update(chunk)
                     size += len(chunk)
@@ -217,6 +230,7 @@ def _queue_uploads(files: list[UploadFile], db: Session, user: User, background_
 
             result.update(status="duplicate", message="This exact file is already uploaded or being processed.")
             key = (PurePath(filename).suffix.lower(), digest.hexdigest())
+            fingerprint_results.append((key, result))
             if key not in candidates:
                 candidates[key] = (result, dict(username=owner, filename=filename, size_bytes=size,
                                                 status="queued", staging_path=path))
@@ -236,7 +250,7 @@ def _queue_uploads(files: list[UploadFile], db: Session, user: User, background_
                 dict(user_id=user.id, format=key[0], digest=key[1], upload_id=upload_id)
                 for (key, _), upload_id in zip(ordered, upload_ids)
             ])
-            accepted = set(db.scalars(_fingerprint_claim(claim)).all())
+            accepted = set(db.scalars(_fingerprint_claim(claim, retry_failed)).all())
             rejected = set(upload_ids) - accepted
             if rejected:
                 db.execute(delete(Upload).where(Upload.id.in_(rejected)))
@@ -245,6 +259,19 @@ def _queue_uploads(files: list[UploadFile], db: Session, user: User, background_
                     result.update(upload_id=upload_id, size_bytes=row["size_bytes"], status="queued",
                                   message="Processing continues in the background.")
                     jobs.append((upload_id, row["staging_path"], row["filename"], owner))
+            # A browser refresh may replay a request whose response was lost.
+            # Return the existing upload ID so the client can resume monitoring it.
+            duplicates = [(key, result) for key, result in fingerprint_results if result["status"] == "duplicate"]
+            if duplicates:
+                existing = {
+                    (format, digest): upload_id for format, digest, upload_id in db.execute(
+                        select(UploadFingerprint.format, UploadFingerprint.digest, UploadFingerprint.upload_id)
+                        .where(UploadFingerprint.user_id == user.id,
+                               tuple_(UploadFingerprint.format, UploadFingerprint.digest).in_({key for key, _ in duplicates}))
+                    )
+                }
+                for key, result in duplicates:
+                    result["upload_id"] = existing.get(key, 0)
             db.commit()
             logger.info("Staged upload batch files=%s queued=%s staging=%.3fs database=%.3fs",
                         len(files), len(jobs), staged_at - started, time.perf_counter() - staged_at)

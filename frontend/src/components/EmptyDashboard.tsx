@@ -7,7 +7,7 @@ export type EmptyState = "checking" | "empty" | "failed";
 
 export default function EmptyDashboard({ state, onRetry }: { state: EmptyState; onRetry?: () => void }) {
   return (
-    <div className="space-y-6">
+    <div className="w-full min-w-0 space-y-4">
       <div>
         <p className="text-[11px] font-semibold uppercase tracking-widest text-muted-foreground">Overview</p>
         <h1 className="text-2xl font-bold tracking-tight">Security Dashboard</h1>
@@ -28,7 +28,7 @@ export default function EmptyDashboard({ state, onRetry }: { state: EmptyState; 
         </div>
       )}
 
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5">
         {METRICS.map((label) => (
           <div key={label} className="rounded-lg border bg-card p-4">
             <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">{label}</p>

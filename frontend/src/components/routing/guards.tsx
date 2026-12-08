@@ -10,7 +10,7 @@ export function homeForRole(role: Role | undefined): string {
 
 export function FullPageMessage({ text }: { text: string }) {
   return (
-    <div className="flex min-h-screen items-center justify-center bg-background text-sm text-muted-foreground">
+    <div className="flex min-h-screen items-center justify-center bg-card text-sm text-muted-foreground">
       {text}
     </div>
   );

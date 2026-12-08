@@ -22,7 +22,7 @@ export default function PasswordChangeConfirm() {
 
   return (
     <main className="mx-auto flex min-h-[60vh] max-w-lg items-center px-4">
-      <section className="w-full space-y-4 rounded-2xl border bg-card/90 p-6 text-center shadow-xl backdrop-blur-md">
+      <section className="w-full space-y-4 rounded-2xl border bg-card p-6 text-center shadow-xl">
         <h1 className="text-2xl font-bold">{state.loading ? "Confirming password change" : state.error ? "Link not accepted" : "Password updated"}</h1>
         {state.loading ? <p role="status" className="text-sm text-muted-foreground">Please wait…</p> : state.error ? <p role="alert" className="text-sm text-red-600">{state.error}</p> : <p role="status" className="text-sm text-muted-foreground">{state.message}</p>}
         {!state.loading && <Link to="/login"><Button variant="gradient" className="w-full">Go to sign in</Button></Link>}

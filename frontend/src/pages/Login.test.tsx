@@ -4,7 +4,7 @@ import { AxiosError } from "axios";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const mocks = vi.hoisted(() => ({ begin: vi.fn(), verify: vi.fn(), resend: vi.fn(), loginWithToken: vi.fn() }));
+const mocks = vi.hoisted(() => ({ begin: vi.fn(), admin: vi.fn(), verify: vi.fn(), resend: vi.fn(), loginWithToken: vi.fn() }));
 
 vi.mock("@/context/AuthContext", () => ({
   useAuth: () => ({ loginWithToken: mocks.loginWithToken, logout: vi.fn(), user: null, loading: false }),
@@ -19,7 +19,7 @@ vi.mock("@/lib/api", () => ({
 }));
 vi.mock("@/lib/authApi", async () => {
   const actual = await vi.importActual<typeof import("@/lib/authApi")>("@/lib/authApi");
-  return { ...actual, beginEmailLogin: mocks.begin, verifyLoginEmailOtp: mocks.verify, resendLoginEmailOtp: mocks.resend };
+  return { ...actual, beginEmailLogin: mocks.begin, loginAdmin: mocks.admin, verifyLoginEmailOtp: mocks.verify, resendLoginEmailOtp: mocks.resend };
 });
 
 import Login from "./Login";
@@ -36,6 +36,7 @@ function renderLogin() {
       <Routes>
         <Route path="/login" element={<Login key="user-login" />} />
         <Route path="/admin/login" element={<Login key="admin-login" adminMode />} />
+        <Route path="/admin/dashboard" element={<h1>Admin dashboard</h1>} />
         <Route path="/verify" element={<p>verify page</p>} />
       </Routes>
     </MemoryRouter>
@@ -45,6 +46,7 @@ function renderLogin() {
 describe("Login page", () => {
   beforeEach(() => {
     mocks.begin.mockReset();
+    mocks.admin.mockReset();
     mocks.verify.mockReset();
     mocks.resend.mockReset();
     mocks.loginWithToken.mockReset();
@@ -100,8 +102,23 @@ describe("Login page", () => {
     await userEvent.type(screen.getByLabelText("Username"), "  alice  ");
     await userEvent.type(screen.getByLabelText("Password"), "secret-value");
     await userEvent.click(screen.getByRole("button", { name: "Sign in" }));
-    await waitFor(() => expect(mocks.begin).toHaveBeenCalledWith("alice", "secret-value", false));
+    await waitFor(() => expect(mocks.begin).toHaveBeenCalledWith("alice", "secret-value"));
     expect(await screen.findByText(/a\*\*\*@gmail.com/)).toBeInTheDocument();
+  });
+
+  it("signs admins in with a password and skips the email challenge", async () => {
+    const session = { username: "admin", role: "admin", access_token: "admin-token" };
+    mocks.admin.mockResolvedValue(session);
+    renderLogin();
+    await userEvent.click(screen.getByRole("link", { name: "Admin Login" }));
+    await userEvent.type(screen.getByLabelText("Username"), "admin");
+    await userEvent.type(screen.getByLabelText("Password"), "admin-password");
+    await userEvent.click(screen.getByRole("button", { name: "Sign in as admin" }));
+    expect(await screen.findByRole("heading", { name: "Admin dashboard" })).toBeVisible();
+    expect(mocks.admin).toHaveBeenCalledWith("admin", "admin-password");
+    expect(mocks.loginWithToken).toHaveBeenCalledWith(session);
+    expect(mocks.begin).not.toHaveBeenCalled();
+    expect(mocks.verify).not.toHaveBeenCalled();
   });
 
   it("shows a generic message for a 401", async () => {

@@ -3,6 +3,7 @@ import userEvent from "@testing-library/user-event";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { beforeEach, expect, it, vi } from "vitest";
 import { clearQueryCache } from "@/lib/queryCache";
+import { discardUploadQueue } from "@/lib/uploadQueue";
 import Alerts from "./Alerts";
 import Approvals from "./Approvals";
 import Dashboard from "./Dashboard";
@@ -37,6 +38,7 @@ vi.mock("@/lib/authApi", async (original) => ({
 beforeEach(() => {
   vi.resetAllMocks();
   clearQueryCache();
+  discardUploadQueue();
   mocks.role = "user";
   mocks.get.mockResolvedValue({ data: [] });
   mocks.listManagedUsers.mockResolvedValue([]);
@@ -63,27 +65,41 @@ it("separates a failed dashboard request from an empty dashboard and permits ret
 it("renders an empty Admin Dashboard for an administrator", async () => {
   mocks.role = "admin";
   mocks.get.mockImplementation(async (path: string) => ({
-    data: path === "/alerts" ? { alerts: [] } : {
-      has_data: false, total_logs: 0, total_alerts: 0, threat_trend: [], status_breakdown: [],
-      severity_breakdown: [], generated_at: "2026-01-01T12:00:00Z",
-    },
+    data: path === "/dashboard/command-overview" ? {
+      total_logs: 0, total_alerts: 0, pending_alerts: 0, confirmed_threats: 0,
+      trend: [], severity: [], threat_types: [], recent: [], users: [], mitre: [],
+      generated_at: "2026-01-01T12:00:00Z",
+    } : { threat_types: [], countries: [] },
   }));
   render(<MemoryRouter><Dashboard /></MemoryRouter>);
-  expect(await screen.findByRole("heading", { name: "Admin Dashboard" })).toBeVisible();
-  expect(await screen.findByText("No alert data available.")).toBeVisible();
-  await waitFor(() => expect(mocks.get).toHaveBeenCalledWith("/alerts", { params: { limit: 100 } }));
+  expect(await screen.findByRole("heading", { name: /global threat command dashboard/i })).toBeVisible();
+  expect((await screen.findAllByText("No data for these filters.")).length).toBeGreaterThan(0);
+  expect(mocks.get).toHaveBeenCalledWith("/dashboard/command-overview", expect.any(Object));
 });
 
-it("reports an unavailable graph without requesting visualization and recovers on refresh", async () => {
-  mocks.get.mockResolvedValueOnce({ data: { available: false, message: "Neo4j unavailable" } })
-    .mockResolvedValueOnce({ data: { available: true } })
-    .mockResolvedValueOnce({ data: { nodes: [{ id: "12", labels: ["Event"], properties: { event_type: "login_success" } }], edges: [] } });
+it("reports an unavailable graph and reconnects automatically", async () => {
+  let ready = false;
+  mocks.get.mockImplementation(async (path: string) => ({
+    data: path === "/graph/visualization"
+      ? { nodes: [{ id: "12", labels: ["Event"], properties: { event_type: "login_success" } }], edges: [] }
+      : { available: ready, checked: true, message: "Neo4j unavailable" },
+  }));
   render(<ThreatGraph />);
   expect(await screen.findByRole("status")).toHaveTextContent("Neo4j unavailable");
   expect(mocks.get).toHaveBeenCalledTimes(1);
-  await userEvent.click(screen.getByRole("button", { name: "Refresh" }));
-  expect(await screen.findByRole("img", { name: /interactive graph/i })).toBeVisible();
+  ready = true;
+  expect(await screen.findByRole("img", { name: /interactive graph/i }, { timeout: 6000 })).toBeVisible();
   expect(screen.getByRole("button", { name: /Event:/ })).toBeVisible();
+}, 9000);
+
+it("keeps Neo4j connected when loading visualization fails", async () => {
+  mocks.get.mockImplementation(async (path: string) => {
+    if (path === "/graph/visualization") throw new Error("Query failed");
+    return { data: { available: true, checked: true } };
+  });
+  render(<ThreatGraph />);
+  expect(await screen.findByRole("alert")).toBeVisible();
+  expect(screen.getByText("Connected")).toBeVisible();
 });
 
 it("sends 20 user files in one multipart request and shows the batch results", async () => {
@@ -108,6 +124,9 @@ it("keeps the regular user navigation focused on their portal features", async (
   render(<MemoryRouter><AppLayout /></MemoryRouter>);
   await userEvent.click(screen.getByRole("button", { name: "Toggle menu" }));
   expect(screen.getByRole("link", { name: "Upload Logs" })).toBeVisible();
+  expect(screen.getByRole("link", { name: "Upload Logs" }).compareDocumentPosition(
+    screen.getByRole("link", { name: "Security Alerts" }),
+  ) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   expect(screen.queryByRole("link", { name: "AI Assistant" })).not.toBeInTheDocument();
   expect(screen.queryByRole("link", { name: "User Management" })).not.toBeInTheDocument();
 });
@@ -154,16 +173,16 @@ it("shows a queued admin upload and refreshes its processing status", async () =
   }));
   mocks.post.mockImplementation(() => {
     accepted = true;
-    return Promise.resolve({ data: { upload_id: 24, filename: "access.log", size_bytes: 17, status: "queued" } });
+    return Promise.resolve({ data: { file_results: [{ upload_id: 24, filename: "access.log", size_bytes: 17, status: "queued" }] } });
   });
   const { container } = render(<UploadLogs />);
   await screen.findByText("No uploads yet");
   const file = new File(["Accepted publickey"], "access.log");
   fireEvent.change(container.querySelector("input[type=file]")!, { target: { files: [file] } });
   await userEvent.click(screen.getByRole("button", { name: "Upload" }));
-  expect(await screen.findByText("1 file(s) queued. Processing continues in the background.")).toBeVisible();
-  expect(mocks.post).toHaveBeenCalledWith("/logs/admin/upload", expect.any(FormData));
-  expect(await screen.findByText("completed", {}, { timeout: 3000 })).toBeVisible();
+  expect(mocks.post).toHaveBeenCalledWith("/logs/upload/batch", expect.any(FormData), expect.any(Object));
+  const progress = await screen.findByRole("region", { name: "Upload progress" });
+  expect(await within(progress).findByText("completed", {}, { timeout: 3000 })).toBeVisible();
 });
 
 it("filters notifications and remembers read state after opening a linked alert", async () => {

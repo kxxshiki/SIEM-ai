@@ -102,7 +102,7 @@ export default function CountrySelect({ value, onChange, onSelected, disabled }:
         aria-haspopup="listbox"
         aria-expanded={open}
         aria-label={`Country code: ${selected.name} ${selected.dial}`}
-        className="flex h-10 items-center gap-1.5 rounded-md border border-input bg-background px-2.5 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+        className="flex h-10 items-center gap-1.5 rounded-md border border-input bg-card px-2.5 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
       >
         <span aria-hidden="true" className="text-base leading-none">{selected.flag}</span>
         <span className="tabular-nums">{selected.dial}</span>

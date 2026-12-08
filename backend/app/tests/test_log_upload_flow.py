@@ -65,8 +65,18 @@ def test_user_uploads_20_files_in_one_request(client, monkeypatch, tmp_path):
     assert all(Path(path).read_bytes() == payloads[name] for _, path, name, _ in jobs)
 
     duplicate = client.post(endpoint, headers=headers, files=[files[0], files[0], ("files", ("empty.log", b""))])
-    assert [row["status"] for row in duplicate.json()["file_results"]] == ["duplicate", "duplicate", "failed"]
+    replayed = duplicate.json()["file_results"]
+    assert [row["status"] for row in replayed] == ["duplicate", "duplicate", "failed"]
+    assert replayed[0]["upload_id"] == replayed[1]["upload_id"] == results[0]["upload_id"]
     assert len(list(tmp_path.iterdir())) == 20
+
+    with SessionLocal() as db:
+        db.get(Upload, results[1]["upload_id"]).status = "failed"
+        db.commit()
+    resumed = client.post(endpoint, headers=headers, files=files[:2], data={"retry_failed": "false"})
+    assert [row["upload_id"] for row in resumed.json()["file_results"]] == [row["upload_id"] for row in results[:2]]
+    retried = client.post(endpoint, headers=headers, files=files[:2])
+    assert [row["status"] for row in retried.json()["file_results"]] == ["duplicate", "queued"]
 
 
 def test_admin_upload_acknowledges_before_processing_and_keeps_deduplication(client, monkeypatch, tmp_path):

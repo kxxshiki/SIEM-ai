@@ -27,7 +27,7 @@ export default function PhoneInput({
           value={iso}
           onChange={(e) => onIsoChange(e.target.value)}
           disabled={disabled}
-          className="h-10 w-[6.5rem] shrink-0 rounded-md border border-input bg-background px-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+          className="h-10 w-[6.5rem] shrink-0 rounded-md border border-input bg-card px-2 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
         >
           {COUNTRIES.map((c) => (
             <option key={c.iso} value={c.iso} title={c.name}>

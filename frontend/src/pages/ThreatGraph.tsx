@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { CHART_COLORS, chartPaint, radialChartGradient, severityColor } from "@/components/ui/chartTheme";
+import { useEffect, useId, useMemo, useState } from "react";
 import {
   Activity, AlertTriangle, Boxes, CircleHelp, Clock3,
   Filter, GitBranch, LayoutGrid, Loader2, Minus, Network, Plus, RefreshCw,
@@ -35,8 +36,8 @@ interface GraphPayload { nodes: GraphNode[]; edges: GraphEdge[] }
 type LayoutMode = "force" | "hierarchical";
 
 const NODE_COLORS: Record<string, string> = {
-  Alert: "#fb7185", Event: "#38bdf8", IP: "#2dd4bf", User: "#a78bfa",
-  Device: "#f59e0b", Host: "#f59e0b", MitreTechnique: "#c084fc", MitreTactic: "#f97316",
+  Alert: CHART_COLORS.red, Event: CHART_COLORS.blue, IP: CHART_COLORS.cyan, User: CHART_COLORS.purple,
+  Device: CHART_COLORS.green, Host: CHART_COLORS.green, MitreTechnique: CHART_COLORS.amber, MitreTactic: CHART_COLORS.orange,
 };
 const SEVERITIES = ["all", "critical", "high", "medium", "low"];
 
@@ -51,7 +52,12 @@ function nodeName(node: GraphNode): string {
   return displayValue(props.address ?? props.username ?? props.name ?? props.alert_type ?? props.event_type ?? props.technique_id ?? node.id);
 }
 function severityOf(node: GraphNode): string { return String(node.properties.severity ?? "").toLowerCase(); }
-function colorOf(node: GraphNode): string { return NODE_COLORS[primaryLabel(node)] ?? "#94a3b8"; }
+function colorOf(node: GraphNode): string {
+  const label = primaryLabel(node);
+  return label === "Alert" && severityOf(node)
+    ? severityColor(severityOf(node))
+    : NODE_COLORS[label] ?? CHART_COLORS.muted;
+}
 function dateOf(record: GraphNode | GraphEdge): string {
   const props = record.properties;
   const value = props.timestamp ?? props.created_at ?? props.updated_at;
@@ -124,6 +130,7 @@ function coordinatesFor(nodes: GraphNode[], layout: LayoutMode): Map<string, { x
 function GraphCanvas({ nodes, edges, selectedId, onSelect, layout, zoom }: {
   nodes: GraphNode[]; edges: GraphEdge[]; selectedId: string | null; onSelect: (node: GraphNode) => void; layout: LayoutMode; zoom: number;
 }) {
+  const id = useId().replace(/:/g, "");
   const positions = useMemo(() => coordinatesFor(nodes, layout), [nodes, layout]);
   const degree = useMemo(() => {
     const counts = new Map<string, number>();
@@ -136,17 +143,21 @@ function GraphCanvas({ nodes, edges, selectedId, onSelect, layout, zoom }: {
   if (nodes.length === 0) return <div className="grid h-full min-h-80 place-items-center text-sm text-muted-foreground">No graph nodes match these filters.</div>;
   const visibleEdges = edges.filter((edge) => positions.has(edge.source) && positions.has(edge.target));
   return <svg viewBox="0 0 1000 560" className="h-full min-h-[510px] w-full" role="img" aria-label="Interactive graph of security entities and relationships">
-    <defs><marker id="graphArrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="5" markerHeight="5" orient="auto"><path d="M 0 0 L 8 4 L 0 8 z" fill="currentColor" /></marker></defs>
+    <defs>{[...new Set(nodes.map(colorOf))].map((color) => radialChartGradient(id, color))}<marker id={id + "-arrow"} viewBox="0 0 8 8" refX="7" refY="4" markerWidth="5" markerHeight="5" orient="auto"><path d="M 0 0 L 8 4 L 0 8 z" fill="currentColor" /></marker></defs>
     <g transform={`translate(${500 - 500 * zoom} ${280 - 280 * zoom}) scale(${zoom})`}>
       {visibleEdges.map((edge) => {
         const source = positions.get(edge.source)!;
         const target = positions.get(edge.target)!;
-        const critical = [edge.source, edge.target].some((id) => {
+        const alert = [edge.source, edge.target].map((id) => {
           const node = nodes.find((item) => item.id === id);
-          return node && primaryLabel(node) === "Alert" && ["critical", "high"].includes(severityOf(node));
-        });
-        return <g key={edge.id} className={critical ? "text-rose-500" : "text-slate-500/50"}>
-          <line x1={source.x} y1={source.y} x2={target.x} y2={target.y} stroke="currentColor" strokeWidth={critical ? 1.8 : 0.8} opacity={critical ? 0.9 : 0.55} markerEnd="url(#graphArrow)" />
+          return node && primaryLabel(node) === "Alert" ? node : undefined;
+        }).find((node) => node && ["critical", "high"].includes(severityOf(node)));
+        const control = {
+          x: (source.x + target.x) / 2 - (target.y - source.y) * 0.12,
+          y: (source.y + target.y) / 2 + (target.x - source.x) * 0.12,
+        };
+        return <g key={edge.id} style={{ color: alert ? severityColor(severityOf(alert)) : CHART_COLORS.muted }}>
+          <path d={`M ${source.x} ${source.y} Q ${control.x} ${control.y} ${target.x} ${target.y}`} fill="none" stroke="currentColor" strokeWidth={alert ? 1.8 : 0.8} opacity={alert ? 0.9 : 0.45} markerEnd={`url(#${id}-arrow)`} />
           <title>{edge.type}</title>
         </g>;
       })}
@@ -156,7 +167,7 @@ function GraphCanvas({ nodes, edges, selectedId, onSelect, layout, zoom }: {
         const radiusSize = Math.min(22, 10 + Math.sqrt(degree.get(node.id) ?? 0) * 2.1);
         return <g key={node.id} role="button" tabIndex={0} aria-label={`${primaryLabel(node)}: ${nodeName(node)}`} onClick={() => onSelect(node)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") onSelect(node); }} className="cursor-pointer outline-none">
           <circle cx={pos.x} cy={pos.y} r={selectedId === node.id ? radiusSize + 5 : radiusSize + 3} fill={color} opacity="0.15" />
-          <circle cx={pos.x} cy={pos.y} r={radiusSize} fill={color} stroke={selectedId === node.id ? "white" : "rgba(255,255,255,.55)"} strokeWidth={selectedId === node.id ? 2 : 1} />
+          <circle cx={pos.x} cy={pos.y} r={radiusSize} {...chartPaint(id, color)} stroke={selectedId === node.id ? "hsl(var(--foreground))" : color} className="motion-safe:transition-[stroke,stroke-width]" strokeWidth={selectedId === node.id ? 2 : 1} />
           <text x={pos.x} y={pos.y + radiusSize + 16} fill="currentColor" className="fill-foreground" textAnchor="middle" fontSize="12">{nodeName(node).slice(0, 22)}</text>
           <title>{`${primaryLabel(node)} · ${nodeName(node)}`}</title>
         </g>;
@@ -166,6 +177,8 @@ function GraphCanvas({ nodes, edges, selectedId, onSelect, layout, zoom }: {
 }
 
 export default function ThreatGraph() {
+  const [connection, setConnection] = useState<{ available: boolean; checked: boolean; message: string } | null>(null);
+  const [connectionError, setConnectionError] = useState(false);
   const [health, setHealth] = useState<GraphHealth | null>(null);
   const [graph, setGraph] = useState<GraphPayload>({ nodes: [], edges: [] });
   const [loading, setLoading] = useState(true);
@@ -177,27 +190,70 @@ export default function ThreatGraph() {
   const [layout, setLayout] = useState<LayoutMode>("force");
   const [zoom, setZoom] = useState(1);
 
-  const loadGraph = useCallback(async () => {
-    setLoading(true);
-    setError("");
-    try {
-      const healthResponse = await api.get<GraphHealth>("/graph/health");
-      setHealth(healthResponse.data);
-      if (!healthResponse.data.available) {
-        setGraph({ nodes: [], edges: [] });
-        return;
+  const [refreshKey, setRefreshKey] = useState(0);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    let timer: number;
+    const check = async () => {
+      try {
+        const { data } = await api.get<{ available: boolean; checked: boolean; message: string }>("/graph/connection", {
+          signal: controller.signal, timeout: 5000,
+        });
+        if (controller.signal.aborted) return;
+        setConnection(data);
+        setConnectionError(false);
+      } catch {
+        if (controller.signal.aborted) return;
+        setConnectionError(true);
+      } finally {
+        if (!controller.signal.aborted) timer = window.setTimeout(check, 2500);
       }
-      const response = await api.get<GraphPayload>("/graph/visualization", { params: { limit: 300, edge_limit: 1200 } });
-      setGraph({ nodes: response.data.nodes ?? [], edges: response.data.edges ?? [] });
-    } catch (err) {
+    };
+    void check();
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [refreshKey]);
+
+  const connected = connection?.available === true && !connectionError;
+
+  useEffect(() => {
+    if (!connected) {
+      setLoading(false);
       setHealth(null);
       setGraph({ nodes: [], edges: [] });
-      setError(getErrorMessage(err, "Could not load the graph."));
-    } finally {
-      setLoading(false);
+      return;
     }
-  }, []);
-  useEffect(() => { void loadGraph(); }, [loadGraph]);
+    const controller = new AbortController();
+    let timer: number;
+    setLoading(true);
+    setError("");
+    const load = async () => {
+      const options = { signal: controller.signal, timeout: 15000 };
+      const healthRequest = api.get<GraphHealth>("/graph/health", options).then(({ data }) => {
+        if (!controller.signal.aborted) setHealth(data);
+      }).catch(() => undefined);
+      try {
+        const { data } = await api.get<GraphPayload>("/graph/visualization", { ...options, params: { limit: 300, edge_limit: 1200 } });
+        if (controller.signal.aborted) return;
+        setGraph({ nodes: data.nodes ?? [], edges: data.edges ?? [] });
+        setError("");
+      } catch (err) {
+        if (!controller.signal.aborted) setError(getErrorMessage(err, "Could not load the graph."));
+      } finally {
+        if (!controller.signal.aborted) setLoading(false);
+      }
+      await healthRequest;
+      if (!controller.signal.aborted) timer = window.setTimeout(load, 12000);
+    };
+    void load();
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [connected, refreshKey]);
 
   const relationshipTypes = useMemo(() => [...new Set(graph.edges.map((edge) => edge.type))].sort(), [graph.edges]);
   const filteredNodes = useMemo(() => graph.nodes.filter((node) => {
@@ -223,18 +279,19 @@ export default function ThreatGraph() {
   const correlationNodes = [...relationshipsByEntity.entries()].filter(([, related]) => related.size > 1).slice(0, 8);
   const recentNodes = [...events].sort((a, b) => timestampOf(b) - timestampOf(a)).slice(0, 8);
   const edgeNames = new Map(graph.nodes.map((node) => [node.id, nodeName(node)]));
-  const connected = health?.available === true;
+  const connectionLabel = connectionError ? "Status unavailable" : !connection?.checked ? "Checking connection…" : !connected ? "Disconnected" : health?.pending_syncs ? `Connected · syncing ${health.pending_syncs}` : "Connected";
 
   return <div className="space-y-4">
     <div className="flex flex-wrap items-end justify-between gap-3">
       <div><p className="text-[11px] font-semibold uppercase tracking-widest text-muted-foreground">Investigation</p><h1 className="text-2xl font-bold tracking-tight">Graph Visualization</h1></div>
       <div className="flex items-center gap-2">
-        <span className={cn("inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs", connected ? "border-emerald-500/25 bg-emerald-500/10 text-emerald-600 dark:text-emerald-300" : "border-amber-500/25 bg-amber-500/10 text-amber-700 dark:text-amber-300")}><span className={cn("h-1.5 w-1.5 rounded-full", connected ? "bg-emerald-500" : "bg-amber-500")} />{connected ? health?.pending_syncs ? `Syncing ${health.pending_syncs}` : "Connected · synced" : "Disconnected"}</span>
-        <Button variant="outline" size="sm" onClick={() => void loadGraph()} disabled={loading}><RefreshCw size={13} className={loading ? "animate-spin" : ""} />Refresh</Button>
+        <span className={cn("inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs", connected ? "border-emerald-500/25 bg-emerald-500/10 text-emerald-600 dark:text-emerald-300" : "border-amber-500/25 bg-amber-500/10 text-amber-700 dark:text-amber-300")}><span className={cn("h-1.5 w-1.5 rounded-full", connected ? "bg-emerald-500" : "bg-amber-500")} />{connectionLabel}</span>
+        <Button variant="outline" size="sm" onClick={() => setRefreshKey((value) => value + 1)}><RefreshCw size={13} className={loading ? "animate-spin" : ""} />Refresh</Button>
       </div>
     </div>
 
-    {error && <div role="alert" className="rounded-lg border border-red-500/25 bg-red-500/10 p-3 text-sm text-red-600 dark:text-red-300">{error}</div>}
+    {connected && error && <div role="alert" className="rounded-lg border border-red-500/25 bg-red-500/10 p-3 text-sm text-red-600 dark:text-red-300">{error}</div>}
+    {connection?.checked && !connection.available && !connectionError && <p role="status" className="text-sm text-muted-foreground">{connection.message} Checking again automatically.</p>}
     {!error && health && (!health.available || health.pending_syncs) && <div role="status" className="rounded-lg border border-amber-500/25 bg-amber-500/10 p-3 text-sm text-amber-700 dark:text-amber-200">{health.message}{health.sync_error ? ` Last sync error: ${health.sync_error}` : ""}</div>}
 
     <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-6">
@@ -249,24 +306,24 @@ export default function ThreatGraph() {
     <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_270px]">
       <Panel title="Main Neo4j interactive graph" subtitle={`${filteredNodes.length} nodes · ${filteredEdges.length} relationships`} action={<div className="flex items-center gap-1"><Button variant="outline" size="icon" aria-label="Zoom out" onClick={() => setZoom((value) => Math.max(0.55, value - 0.15))}><Minus size={13} /></Button><Button variant="outline" size="icon" aria-label="Zoom in" onClick={() => setZoom((value) => Math.min(1.8, value + 0.15))}><Plus size={13} /></Button></div>}>
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-1 rounded-lg border bg-background p-1">
+          <div className="flex items-center gap-1 rounded-lg border bg-card p-1">
             <button type="button" onClick={() => setLayout("force")} className={cn("rounded px-2 py-1 text-[10px]", layout === "force" ? "bg-primary/10 text-primary" : "text-muted-foreground")}>Radial</button>
             <button type="button" onClick={() => setLayout("hierarchical")} className={cn("rounded px-2 py-1 text-[10px]", layout === "hierarchical" ? "bg-primary/10 text-primary" : "text-muted-foreground")}>Hierarchical</button>
           </div>
           <span className="flex flex-wrap gap-2">{Object.entries(NODE_COLORS).filter(([label]) => labels.includes(label)).map(([label, color]) => <span key={label} className="flex items-center gap-1 text-[10px] text-muted-foreground"><span className="h-2 w-2 rounded-full" style={{ backgroundColor: color }} />{label}</span>)}</span>
         </div>
-        <div className="overflow-hidden rounded-lg border bg-background/70">
+        <div className="overflow-hidden rounded-lg border bg-card">
           {loading ? <div className="grid h-[520px] place-items-center text-sm text-muted-foreground"><span className="flex items-center gap-2"><Loader2 size={16} className="animate-spin" />Loading graph…</span></div> : <GraphCanvas nodes={filteredNodes} edges={filteredEdges} selectedId={selected?.id ?? null} onSelect={setSelected} layout={layout} zoom={zoom} />}
         </div>
       </Panel>
 
       <div className="space-y-4">
         <Panel title="Graph filters and search" subtitle="Filter live nodes and relationships">
-          <label className="relative block"><Search size={13} className="absolute left-2.5 top-2.5 text-muted-foreground" /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search entities / properties" className="h-9 w-full rounded-md border bg-background pl-8 pr-2 text-xs outline-none focus:ring-2 focus:ring-ring" /></label>
+          <label className="relative block"><Search size={13} className="absolute left-2.5 top-2.5 text-muted-foreground" /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search entities / properties" className="h-9 w-full rounded-md border bg-card pl-8 pr-2 text-xs outline-none focus:ring-2 focus:ring-ring" /></label>
           <label className="mt-3 block text-[10px] font-medium text-muted-foreground">Severity</label>
-          <select value={severityFilter} onChange={(event) => setSeverityFilter(event.target.value)} className="mt-1 h-8 w-full rounded-md border bg-background px-2 text-xs capitalize"><option value="all">All severities</option>{SEVERITIES.slice(1).map((value) => <option key={value} value={value}>{value}</option>)}</select>
+          <select value={severityFilter} onChange={(event) => setSeverityFilter(event.target.value)} className="mt-1 h-8 w-full rounded-md border bg-card px-2 text-xs capitalize"><option value="all">All severities</option>{SEVERITIES.slice(1).map((value) => <option key={value} value={value}>{value}</option>)}</select>
           <label className="mt-3 block text-[10px] font-medium text-muted-foreground">Relationship</label>
-          <select value={relationshipFilter} onChange={(event) => setRelationshipFilter(event.target.value)} className="mt-1 h-8 w-full rounded-md border bg-background px-2 text-xs"><option value="all">All relationships</option>{relationshipTypes.map((type) => <option key={type} value={type}>{type}</option>)}</select>
+          <select value={relationshipFilter} onChange={(event) => setRelationshipFilter(event.target.value)} className="mt-1 h-8 w-full rounded-md border bg-card px-2 text-xs"><option value="all">All relationships</option>{relationshipTypes.map((type) => <option key={type} value={type}>{type}</option>)}</select>
           <div className="mt-3 flex items-center gap-2 text-[10px] text-muted-foreground"><Filter size={12} />Displaying up to 120 matching nodes</div>
         </Panel>
 
@@ -283,13 +340,13 @@ export default function ThreatGraph() {
       <Panel title="Attack path analysis" subtitle="Critical and high severity alert nodes" action={<AlertTriangle size={14} className="text-rose-500" />}>
         {criticalNodes.length ? <div className="space-y-2">{criticalNodes.slice(0, 6).map((node) => {
           const related = graph.edges.filter((edge) => edge.source === node.id || edge.target === node.id).slice(0, 2);
-          return <div key={node.id} className="rounded-md border bg-background/60 p-2.5"><div className="flex items-center justify-between gap-2"><span className="truncate text-xs font-medium">{nodeName(node)}</span><span className="text-[10px] uppercase text-rose-500">{severityOf(node)}</span></div><p className="mt-1 truncate text-[10px] text-muted-foreground">{related.map((edge) => `${edgeNames.get(edge.source) ?? edge.source} → ${edgeNames.get(edge.target) ?? edge.target}`).join(" · ") || "No linked path"}</p></div>;
+          return <div key={node.id} className="rounded-md border bg-card p-2.5"><div className="flex items-center justify-between gap-2"><span className="truncate text-xs font-medium">{nodeName(node)}</span><span className="text-[10px] uppercase text-rose-500">{severityOf(node)}</span></div><p className="mt-1 truncate text-[10px] text-muted-foreground">{related.map((edge) => `${edgeNames.get(edge.source) ?? edge.source} → ${edgeNames.get(edge.target) ?? edge.target}`).join(" · ") || "No linked path"}</p></div>;
         })}</div> : <p className="py-5 text-center text-xs text-muted-foreground">No critical or high severity alert paths in this graph.</p>}
       </Panel>
       <Panel title="Threat correlation" subtitle="Entities connected to multiple graph records" action={<GitBranch size={14} className="text-violet-500" />}>
         {correlationNodes.length ? <div className="space-y-2">{correlationNodes.map(([id, related]) => {
           const node = graph.nodes.find((item) => item.id === id)!;
-          return <div key={id} className="flex items-center justify-between gap-3 rounded-md border bg-background/60 px-3 py-2"><div className="min-w-0"><p className="truncate text-xs font-medium">{nodeName(node)}</p><p className="text-[10px] text-muted-foreground">{primaryLabel(node)}</p></div><span className="shrink-0 rounded-full bg-primary/10 px-2 py-1 text-[10px] text-primary">{related.size} links</span></div>;
+          return <div key={id} className="flex items-center justify-between gap-3 rounded-md border bg-card px-3 py-2"><div className="min-w-0"><p className="truncate text-xs font-medium">{nodeName(node)}</p><p className="text-[10px] text-muted-foreground">{primaryLabel(node)}</p></div><span className="shrink-0 rounded-full bg-primary/10 px-2 py-1 text-[10px] text-primary">{related.size} links</span></div>;
         })}</div> : <p className="py-5 text-center text-xs text-muted-foreground">No shared entity clusters found.</p>}
       </Panel>
       <Panel title="Recent graph activity" subtitle="Latest event nodes from Neo4j" action={<Clock3 size={14} className="text-sky-500" />}>

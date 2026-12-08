@@ -82,15 +82,15 @@ export default function SpamAlertNotice({ count, onReview }: { count: number; on
       aria-labelledby="spam-notice-title"
       aria-describedby="spam-notice-description"
       onCancel={(event) => event.preventDefault()}
-      className="w-[calc(100%-2rem)] max-w-xl overflow-visible bg-transparent p-0 text-center text-white backdrop:bg-slate-950/85 backdrop:backdrop-blur-md"
+      className="w-[calc(100%-2rem)] max-w-xl overflow-visible bg-transparent p-0 text-center text-white backdrop:bg-black/70"
     >
       <div className="relative mx-auto mb-6 grid size-24 place-items-center rounded-full border-4 border-amber-400 text-amber-300 shadow-[0_0_46px_rgba(251,191,36,0.35)]">
         <span aria-hidden="true" className="absolute -inset-2 rounded-full border border-amber-400/70 motion-safe:animate-pulse" />
         <ShieldAlert size={48} aria-hidden="true" />
       </div>
-      <div className="rounded-2xl border border-amber-400/30 bg-[#121321] px-6 py-8 shadow-2xl sm:px-10">
+      <div className="rounded-2xl border border-amber-400/30 bg-card px-6 py-8 shadow-2xl sm:px-10">
         <h2 id="spam-notice-title" className="text-3xl font-bold tracking-tight">Spam detected</h2>
-        <p id="spam-notice-description" className="mt-3 text-slate-300">
+        <p id="spam-notice-description" className="mt-3 text-muted-foreground">
           {count === 1 ? "A new spam alert is ready to review." : `${count} spam alerts are ready to review.`}
         </p>
         <button type="button" onClick={onReview} autoFocus

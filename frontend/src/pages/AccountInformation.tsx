@@ -39,18 +39,18 @@ export default function AccountInformation() {
     <section className="mx-auto max-w-xl space-y-5">
       <Link to="/settings" className="inline-flex items-center gap-2 text-sm text-muted-foreground hover:text-foreground"><ArrowLeft size={16} /> Account preferences</Link>
       <header><h1 className="text-2xl font-bold">Your information and permissions</h1><p className="mt-1 text-sm text-muted-foreground">Account details and access are managed securely by SIEM.</p></header>
-      <div className="divide-y rounded-2xl border bg-card/85 px-5 shadow-lg backdrop-blur-md">
+      <div className="divide-y rounded-2xl border bg-card px-5 shadow-lg">
         <div className="flex items-center gap-3 py-4"><Mail size={18} className="text-primary" /><div><p className="text-xs text-muted-foreground">Registered email</p><p className="font-medium">{user?.email ?? "Not available"}</p></div></div>
         <div className="flex items-center gap-3 py-4"><Shield size={18} className="text-primary" /><div><p className="text-xs text-muted-foreground">Access role</p><p className="font-medium capitalize">{user?.role ?? "Not available"}</p></div></div>
       </div>
-      <form onSubmit={(event) => void submit(event)} className="space-y-3 rounded-2xl border bg-card/85 p-5 shadow-lg">
+      <form onSubmit={(event) => void submit(event)} className="space-y-3 rounded-2xl border bg-card p-5 shadow-lg">
         <h2 className="font-semibold">Change username</h2>
         <label className="block space-y-1 text-sm">New username<Input value={username} onChange={(event) => setUsername(event.target.value)} minLength={3} maxLength={32} required /></label>
         <label className="block space-y-1 text-sm">Confirm with current password<Input type="password" autoComplete="current-password" value={password} onChange={(event) => setPassword(event.target.value)} required /></label>
         {error && <p role="alert" className="text-sm text-red-500">{error}</p>}{message && <p role="status" className="text-sm text-emerald-500">{message}</p>}
         <Button type="submit" disabled={busy}>{busy ? "Updating…" : "Update username"}</Button>
       </form>
-      <form onSubmit={(event) => void submitPassword(event)} className="space-y-3 rounded-2xl border bg-card/85 p-5 shadow-lg">
+      <form onSubmit={(event) => void submitPassword(event)} className="space-y-3 rounded-2xl border bg-card p-5 shadow-lg">
         <h2 className="font-semibold">Change password</h2>
         <label className="block space-y-1 text-sm">Current password<Input type="password" autoComplete="current-password" value={currentPassword} onChange={(event) => setCurrentPassword(event.target.value)} required /></label>
         <label className="block space-y-1 text-sm">New password<Input type="password" autoComplete="new-password" minLength={12} maxLength={128} value={newPassword} onChange={(event) => setNewPassword(event.target.value)} required /></label>

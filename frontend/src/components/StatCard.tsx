@@ -11,7 +11,7 @@ interface StatCardProps {
 
 export default function StatCard({ title, value, icon: Icon, hint, danger }: StatCardProps) {
   return (
-    <div className="gradient-border rounded-xl bg-card p-5 shadow-sm">
+    <div className="rounded-2xl border border-border bg-card p-5 shadow-sm">
       <div className="flex items-start justify-between">
         <div>
           <p className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">{title}</p>

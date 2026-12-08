@@ -39,7 +39,7 @@ export default function PasswordSecurity() {
         <h1 className="text-2xl font-bold">Password and security</h1>
         <p className="mt-1 text-sm text-muted-foreground">We’ll send a one-use confirmation link to your registered email before changing your password.</p>
       </header>
-      <form onSubmit={(event) => void submit(event)} className="space-y-4 rounded-2xl border bg-card/85 p-5 shadow-lg backdrop-blur-md">
+      <form onSubmit={(event) => void submit(event)} className="space-y-4 rounded-2xl border bg-card p-5 shadow-lg">
         <label className="block space-y-1.5 text-sm font-medium">Registered email
           <Input type="email" autoComplete="email" value={email} onChange={(event) => setEmail(event.target.value)} required placeholder={user?.email ?? "you@example.com"} />
         </label>

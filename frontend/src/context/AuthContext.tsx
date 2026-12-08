@@ -2,6 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import axios from "axios";
 import { api, AUTH_REQUEST_TIMEOUT_MS, TOKEN_KEY } from "@/lib/api";
 import { clearQueryCache } from "@/lib/queryCache";
+import { discardUploadQueue } from "@/lib/uploadQueue";
 import type { LoginResponse, User } from "@/types";
 
 const USER_KEY = "siem_user"; // username and role only; the server still checks every request
@@ -106,6 +107,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const dismissWelcome = useCallback(() => setShowWelcome(false), []);
 
   const logout = useCallback(() => {
+    discardUploadQueue();
     sessionRevision.current += 1;
     setLoading(false);
     const token = localStorage.getItem(TOKEN_KEY);

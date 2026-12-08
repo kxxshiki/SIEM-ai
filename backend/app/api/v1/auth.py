@@ -177,13 +177,13 @@ def register(payload: RegisterRequest, request: Request, db: Session = Depends(g
 
 
 # ---------- login ----------
-def _authenticate(
+def _authenticate_password(
     request: Request,
     form_data: OAuth2PasswordRequestForm = Depends(),
     db: Session = Depends(get_db),
     *,
     portal_role: UserRole = UserRole.user,
-):
+) -> User:
     ident = form_data.username.strip()
     ip = _ip(request)
     user = _find_user(db, ident)
@@ -266,7 +266,7 @@ def _authenticate(
             },
         )
 
-    # Serialize OTP issuance and verification for this user across workers.
+    # Lock the user before issuing a login challenge or creating a session.
     previous_hash = user.hashed_password
     user = _lock_login_user(db, user.id)
     if not user or user.role != portal_role or user.status != UserStatus.active.value:
@@ -277,18 +277,23 @@ def _authenticate(
             raise HTTPException(401, "Incorrect username or password")
     if new_hash:
         user.hashed_password = new_hash
+    return user
+
+
+def _begin_user_login_otp(db: Session, user: User) -> LoginChallenge:
+    portal = UserRole.user.value
     if not user.email:
         raise HTTPException(503, "Email authentication is not configured for this account")
 
     latest = _latest_login_otp(db, user)
     now = vs.utcnow()
     if latest and latest.consumed_at is None and latest.expires_at > now:
-        result = _login_otp_response(user, portal_role.value, latest, "Use the verification code already sent")
+        result = _login_otp_response(user, portal, latest, "Use the verification code already sent")
         db.commit()
         return result
     if latest and latest.attempts >= settings.OTP_MAX_ATTEMPTS:
         _check_resend_cooldown(latest)
-    return _issue_login_otp(db, user, portal_role.value)
+    return _issue_login_otp(db, user, portal)
 
 
 def _latest_login_otp(db: Session, user: User) -> AuthChallenge | None:
@@ -330,17 +335,20 @@ def login(
     db: Session = Depends(get_db),
 ):
     """Start user sign-in. Submit the emailed OTP at /login/verify for a bearer token."""
-    return _authenticate(request, form_data, db)
+    user = _authenticate_password(request, form_data, db)
+    return _begin_user_login_otp(db, user)
 
 
-@router.post("/admin/login", response_model=LoginChallenge, responses=LOGIN_RATE_RESPONSE)
+@router.post("/admin/login", response_model=Token, responses=LOGIN_RATE_RESPONSE)
 def admin_login(
     request: Request,
+    response: Response,
     form_data: OAuth2PasswordRequestForm = Depends(),
     db: Session = Depends(get_db),
 ):
-    """Start admin sign-in. Submit the emailed OTP at /admin/login/verify for a bearer token."""
-    return _authenticate(request, form_data, db, portal_role=UserRole.admin)
+    """Create an administrator session after validating portal credentials."""
+    user = _authenticate_password(request, form_data, db, portal_role=UserRole.admin)
+    return _finish_login(user, request, response, db)
 
 
 def _login_challenge_user(token: str, portal: UserRole, db: Session) -> tuple[User, int]:

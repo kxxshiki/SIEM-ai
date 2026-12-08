@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState, type DragEvent } from "react";
 import { useCallback } from "react";
 import { Link, useLocation } from "react-router-dom";
-import axios from "axios";
+import { enqueueUploads, forgetUploadResults, reconcileUploadResults, useUploadQueue } from "@/lib/uploadQueue";
+import UploadTransferList from "@/components/logs/UploadTransferList";
 import { CheckCircle2, FileText, Loader2, RefreshCw, ServerCrash, Trash2, UploadCloud, XCircle } from "lucide-react";
 import { api, getErrorMessage } from "@/lib/api";
-import type { UploadHistoryItem, UploadResult } from "@/types";
+import type { UploadHistoryItem } from "@/types";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { cn } from "@/lib/utils";
@@ -12,8 +13,8 @@ import { clearQueryCache } from "@/lib/queryCache";
 import { useAuth } from "@/context/AuthContext";
 import AdminLogManagement from "@/components/logs/AdminLogManagement";
 
-const ALLOWED = [".log", ".txt", ".csv", ".json"];
-const MAX_UPLOAD_BATCH = 20;
+const ALLOWED = [".log", ".txt", ".csv", ".json", ".jsonl", ".syslog"];
+
 
 export default function UploadLogs() {
   const { user } = useAuth();
@@ -25,10 +26,8 @@ function UserUploadLogs() {
   const inputRef = useRef<HTMLInputElement>(null);
   const [files, setFiles] = useState<File[]>([]);
   const [dragging, setDragging] = useState(false);
-  const [uploading, setUploading] = useState(false);
-  const [elapsed, setElapsed] = useState(0);
-  const [uploadProgress, setUploadProgress] = useState(0);
-  const [results, setResults] = useState<UploadResult[]>([]);
+  const transfers = useUploadQueue();
+  const uploading = transfers.some((item) => item.state === "uploading" || item.state === "queued");
   const [error, setError] = useState("");
   const [failureAlert, setFailureAlert] = useState("");
   const [uploadHistory, setUploadHistory] = useState<UploadHistoryItem[]>([]);
@@ -49,17 +48,7 @@ function UserUploadLogs() {
     try {
       const response = await api.get<UploadHistoryItem[]>("/logs/uploads");
       setUploadHistory(response.data);
-      setResults((current) => current.map((result) => {
-        const saved = response.data.find((item) => item.id === result.upload_id);
-        return saved ? {
-          ...result,
-          status: saved.status,
-          message: saved.error_message || result.message,
-          logs_parsed: saved.logs_parsed,
-          logs_failed: saved.logs_failed,
-          alerts_created: saved.alerts_created,
-        } : result;
-      }));
+      reconcileUploadResults(response.data);
       setHistoryError("");
     } catch (err) {
       setHistoryError(getErrorMessage(err, "Could not load uploaded files."));
@@ -75,12 +64,11 @@ function UserUploadLogs() {
     return () => window.clearInterval(timer);
   }, [uploadHistory, loadUploadHistory]);
 
+  const hasReceived = transfers.some((item) => item.result?.upload_id);
+  const latestReceipt = transfers.filter((item) => item.result?.upload_id).at(-1)?.id;
   useEffect(() => {
-    if (!uploading) return;
-    setElapsed(0);
-    const id = window.setInterval(() => setElapsed((seconds) => seconds + 1), 1000);
-    return () => window.clearInterval(id);
-  }, [uploading]);
+    if (hasReceived) void loadUploadHistory(false);
+  }, [hasReceived, latestReceipt, loadUploadHistory]);
 
   const addFiles = (selectedFiles: FileList | File[] | null) => {
     if (!selectedFiles?.length) return;
@@ -97,7 +85,7 @@ function UserUploadLogs() {
       }
       return next;
     });
-    setResults([]);
+
     setFailureAlert("");
     setError(rejected.length ? `Unsupported file type: ${rejected.join(", ")}. Use ${ALLOWED.join(", ")}.` : "");
   };
@@ -110,60 +98,27 @@ function UserUploadLogs() {
 
   const upload = async () => {
     if (!files.length || uploading) return;
-    setUploading(true);
     setError("");
     setFailureAlert("");
-    setResults([]);
-    setUploadProgress(0);
-    const succeeded: UploadResult[] = [];
-    const failedFiles: File[] = [];
-    const failureMessages: string[] = [];
-    const serverFailureMessages: string[] = [];
-    const queue = [...files];
     try {
-      for (let start = 0; start < queue.length; start += MAX_UPLOAD_BATCH) {
-        const batch = queue.slice(start, start + MAX_UPLOAD_BATCH);
-        const formData = new FormData();
-        for (const file of batch) formData.append("files", file);
-        try {
-          const { data } = await api.post<{ file_results: UploadResult[] }>("/logs/upload/batch", formData);
-          data.file_results.forEach((result, index) => {
-            if (result.status !== "failed") {
-              succeeded.push(result);
-              return;
-            }
-            failedFiles.push(batch[index]);
-            failureMessages.push(`${result.filename}: ${result.message}`);
-          });
-          setResults([...succeeded]);
-        } catch (err) {
-          const message = getErrorMessage(err, "Upload failed.");
-          failedFiles.push(...batch);
-          if (!axios.isAxiosError(err) || !err.response || err.response.status >= 500) {
-            serverFailureMessages.push(message);
-          } else {
-            failureMessages.push(message);
-          }
-        } finally {
-          setUploadProgress((count) => count + batch.length);
-        }
-      }
-      if (succeeded.length) {
-        clearQueryCache();
-        void loadUploadHistory(false);
-      }
-      setFiles(failedFiles);
+      await enqueueUploads(files);
+      setFiles([]);
       if (inputRef.current) inputRef.current.value = "";
-      if (serverFailureMessages.length) {
-        setFailureAlert(serverFailureMessages.join("\n"));
-      } else if (failureMessages.length) {
-        setError(`Some files could not be uploaded. ${failureMessages.join(" ")}`);
-      }
-    } finally {
-      setUploading(false);
+    } catch (err) {
+      setFailureAlert(getErrorMessage(err, "Could not queue the selected files."));
     }
   };
 
+  const historyById = new Map(uploadHistory.map((item) => [item.id, item]));
+  const results = transfers.flatMap(({ result }) => {
+    if (!result) return [];
+    const saved = historyById.get(result.upload_id);
+    if (!saved || result.status === "duplicate") return [result];
+    return [{
+      ...result, status: saved.status, message: saved.error_message || result.message,
+      logs_parsed: saved.logs_parsed, logs_failed: saved.logs_failed, alerts_created: saved.alerts_created,
+    }];
+  });
   const total = (field: "logs_parsed" | "logs_failed" | "alerts_created") =>
     results.reduce((sum, result) => sum + result[field], 0);
   const duplicateResults = results.filter((result) => result.status === "duplicate");
@@ -174,15 +129,13 @@ function UserUploadLogs() {
     setDeletingUploadId(item.id);
     setHistoryError("");
     const previousHistory = uploadHistory;
-    const previousResults = results;
     setUploadHistory((current) => current.filter((upload) => upload.id !== item.id));
-    setResults((current) => current.filter((result) => result.upload_id !== item.id));
     try {
       await api.delete(`/logs/uploads/${item.id}`);
+      forgetUploadResults(new Set([item.id]));
       clearQueryCache();
     } catch (err) {
       setUploadHistory(previousHistory);
-      setResults(previousResults);
       setHistoryError(getErrorMessage(err, `Could not delete ${filename}.`));
     } finally {
       setDeletingUploadId(null);
@@ -194,10 +147,8 @@ function UserUploadLogs() {
     if (deletableUploads.length === 0 || deletingAll) return;
     setDeletingAll(true);
     setHistoryError("");
-    const previousResults = results;
     const deletingIds = new Set(deletableUploads.map((item) => item.id));
     setUploadHistory((current) => current.filter((item) => !deletingIds.has(item.id)));
-    setResults((current) => current.filter((result) => !deletingIds.has(result.upload_id)));
 
     const outcomes = await Promise.allSettled(deletableUploads.map(async (item) => {
       await api.delete(`/logs/uploads/${item.id}`);
@@ -210,17 +161,14 @@ function UserUploadLogs() {
         failures.push(deletableUploads[index].filename || "An uploaded file");
       }
     });
-    if (deletableUploads.length > failedIds.size) clearQueryCache();
+    const removedIds = new Set([...deletingIds].filter((id) => !failedIds.has(id)));
+    if (removedIds.size) { forgetUploadResults(removedIds); clearQueryCache(); }
     if (failures.length > 0) {
       const failedUploads = deletableUploads.filter((item) => failedIds.has(item.id));
       setUploadHistory((current) => {
         const currentIds = new Set(current.map((item) => item.id));
         return [...failedUploads.filter((item) => !currentIds.has(item.id)), ...current];
       });
-      setResults((current) => [
-        ...previousResults.filter((result) => failedIds.has(result.upload_id)),
-        ...current,
-      ]);
       setHistoryError(`Could not start deletion for ${failures.length} file(s): ${failures.join(", ")}.`);
     }
     setDeletingAll(false);
@@ -240,13 +188,13 @@ function UserUploadLogs() {
       </div>
 
       <div className="grid w-full gap-5">
-        <Card className="overflow-hidden border-primary/25 bg-card/95 shadow-xl">
-          <CardHeader className="flex flex-row items-center justify-between gap-4 border-b border-border/70 px-5 py-4">
+        <Card className="overflow-hidden border-primary/25 bg-card shadow-xl">
+          <CardHeader className="flex flex-row items-center justify-between gap-4 border-b border-border px-5 py-4">
             <div>
               <CardTitle className="text-base">Upload log file</CardTitle>
               <CardDescription>Choose a supported log file to begin processing.</CardDescription>
             </div>
-            <span className="shrink-0 rounded-lg border border-border bg-background px-3 py-2 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">CSV · LOG · TXT · JSON</span>
+            <span className="shrink-0 rounded-lg border border-border bg-card px-3 py-2 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">CSV · LOG · TXT · JSON</span>
           </CardHeader>
           <CardContent className="p-4 sm:p-5">
         <div
@@ -256,7 +204,7 @@ function UserUploadLogs() {
           onClick={() => { if (!uploading) inputRef.current?.click(); }}
           className={cn(
             "flex min-h-32 cursor-pointer items-center gap-4 rounded-xl border border-dashed px-5 py-6 text-left transition-colors sm:px-7",
-            dragging ? "border-primary bg-primary/10" : "border-primary/40 bg-primary/[0.035] hover:border-primary/70 hover:bg-primary/[0.07]",
+            dragging ? "border-primary bg-primary/10" : "border-border bg-card hover:border-primary/70 hover:bg-accent",
             uploading && "pointer-events-none opacity-60"
           )}
         >
@@ -288,7 +236,7 @@ function UserUploadLogs() {
               <h2 className="text-sm font-semibold">Selected files</h2>
               <span className="text-xs text-muted-foreground">{files.length} file{files.length === 1 ? "" : "s"}</span>
             </div>
-            <ul className="divide-y divide-border rounded-xl border border-border bg-card/80">
+            <ul className="divide-y divide-border rounded-2xl border border-border bg-card">
               {files.map((file, index) => (
                 <li key={`${file.name}-${file.size}-${file.lastModified}`} className="flex min-w-0 items-center gap-3 px-4 py-3">
                   <FileText size={17} className="shrink-0 text-primary" />
@@ -312,15 +260,16 @@ function UserUploadLogs() {
           </div>
         )}
 
-        <div className="flex flex-wrap items-center justify-end gap-4 border-t border-border/70 pt-4">
+        <div className="flex flex-wrap items-center justify-end gap-4 border-t border-border pt-4">
           <Button variant="gradient" onClick={() => void upload()} disabled={!files.length || uploading}>
-            {uploading ? <><Loader2 size={16} className="animate-spin" />Uploading {uploadProgress}/{files.length}…</> : <><UploadCloud size={16} />Upload</>}
+            {uploading ? <><Loader2 size={16} className="animate-spin" />Uploading files…</> : <><UploadCloud size={16} />Upload</>}
           </Button>
-          {uploading && <span role="status" className="font-mono text-sm text-muted-foreground">{elapsed}s — transferring files</span>}
         </div>
 
+        <UploadTransferList transfers={transfers} history={uploadHistory} />
+
         {results.length > 0 && (
-          <Card className="gradient-border">
+          <Card>
             <CardHeader>
               <CardTitle className={cn("flex items-center gap-2", results.some((result) => result.status === "failed") ? "text-red-400" : results.some((result) => result.status === "queued" || result.status === "processing") ? "text-primary" : "text-green-500")}>
                 {results.some((result) => result.status === "queued" || result.status === "processing") ? <Loader2 size={18} className="animate-spin" /> : results.some((result) => result.status === "failed") ? <XCircle size={18} /> : <CheckCircle2 size={18} />}
@@ -335,7 +284,7 @@ function UserUploadLogs() {
                   { label: "Failed lines", value: total("logs_failed") },
                   { label: "Alerts created", value: total("alerts_created") },
                 ].map((stat) => (
-                  <div key={stat.label} className="rounded-lg border bg-muted/40 p-3">
+                  <div key={stat.label} className="rounded-lg border bg-card p-3">
                     <p className="text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">{stat.label}</p>
                     <p className="mt-1 text-2xl font-bold">{stat.value.toLocaleString()}</p>
                   </div>
@@ -343,7 +292,7 @@ function UserUploadLogs() {
               </div>
               {results.some((result) => result.status === "queued" || result.status === "processing") && <p role="status" className="text-sm text-muted-foreground">Analysis is running on the server. You can continue to Alerts; results will appear as processing completes.</p>}
               {results.some((result) => result.status === "failed") && <p role="alert" className="text-sm text-red-400">{results.filter((result) => result.status === "failed").map((result) => result.message).join(" ")}</p>}
-              {duplicateResults.map((result, index) => <p key={`${result.filename}-${index}`} role="status" className="text-sm text-muted-foreground">{result.filename} · {result.message}</p>)}
+
               <Link to="/alerts"><Button variant="outline">View alerts</Button></Link>
             </CardContent>
           </Card>
@@ -352,8 +301,8 @@ function UserUploadLogs() {
           </CardContent>
         </Card>
 
-        <Card id="uploaded-files" className="scroll-mt-16 overflow-hidden border-border bg-card/95">
-          <CardHeader className="flex flex-row items-center justify-between gap-4 border-b border-border/70 px-5 py-4">
+        <Card id="uploaded-files" className="scroll-mt-16 overflow-hidden border-border bg-card">
+          <CardHeader className="flex flex-row items-center justify-between gap-4 border-b border-border px-5 py-4">
             <div>
               <CardTitle className="text-base">Uploaded files</CardTitle>
               <CardDescription>Your upload history is saved and stays available while you review alerts.</CardDescription>
@@ -414,7 +363,7 @@ function UserUploadLogs() {
         </Card>
       </div>
       {deleteAllConfirmOpen && (
-        <div className="fixed inset-0 z-[90] grid place-items-center bg-black/65 p-5 backdrop-blur-sm" onMouseDown={(event) => { if (event.target === event.currentTarget) setDeleteAllConfirmOpen(false); }}>
+        <div className="fixed inset-0 z-[90] grid place-items-center bg-black/65 p-5" onMouseDown={(event) => { if (event.target === event.currentTarget) setDeleteAllConfirmOpen(false); }}>
           <section role="alertdialog" aria-modal="true" aria-labelledby="delete-all-title" aria-describedby="delete-all-description" className="w-full max-w-md rounded-2xl border border-rose-500/30 bg-card p-6 text-card-foreground shadow-2xl">
             <div className="mb-4 flex h-11 w-11 items-center justify-center rounded-xl border border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-300"><Trash2 size={20} /></div>
             <h2 id="delete-all-title" className="text-lg font-semibold">Delete all uploaded files?</h2>
@@ -437,15 +386,14 @@ function UserUploadLogs() {
         </div>
       )}
       {failureAlert && (
-        <div className="fixed inset-0 z-[100] grid place-items-center bg-black/65 p-5 backdrop-blur-sm" onClick={() => setFailureAlert("")}>
+        <div className="fixed inset-0 z-[100] grid place-items-center bg-black/65 p-5" onClick={() => setFailureAlert("")}>
           <button
             type="button"
             role="alert"
             aria-label="Server error. Click to dismiss."
             onClick={() => setFailureAlert("")}
-            className="group relative w-full max-w-lg cursor-pointer overflow-hidden rounded-2xl border border-rose-400/60 bg-[#100b18]/95 p-6 text-left text-white shadow-[0_0_45px_rgba(168,85,247,0.35)] outline-none transition hover:scale-[1.02] focus-visible:ring-2 focus-visible:ring-purple-400"
+            className="group relative w-full max-w-lg cursor-pointer overflow-hidden rounded-2xl border border-rose-400/60 bg-card p-6 text-left text-white shadow-[0_0_45px_rgba(168,85,247,0.35)] outline-none transition hover:scale-[1.02] focus-visible:ring-2 focus-visible:ring-purple-400"
           >
-            <span className="pointer-events-none absolute inset-0 animate-pulse bg-gradient-to-br from-rose-500/10 via-transparent to-purple-500/20" />
             <span className="relative flex items-start gap-4">
               <span className="flex h-12 w-12 shrink-0 animate-pulse items-center justify-center rounded-xl border border-rose-400/40 bg-rose-500/15 text-rose-300 shadow-[0_0_24px_rgba(244,63,94,0.3)]">
                 <ServerCrash size={25} />

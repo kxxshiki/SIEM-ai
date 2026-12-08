@@ -44,7 +44,7 @@ export default function Feedback() {
       </header>
 
       <div className="grid items-start gap-5 lg:grid-cols-[minmax(0,2fr)_minmax(260px,0.9fr)]">
-        <form onSubmit={(event) => void submit(event)} className="space-y-6 rounded-2xl border border-border bg-card/90 p-5 shadow-xl sm:p-7">
+        <form onSubmit={(event) => void submit(event)} className="space-y-6 rounded-2xl border border-border bg-card p-5 shadow-xl sm:p-7">
           <section className="space-y-3">
             <h2 className="text-xs font-bold uppercase tracking-wider text-muted-foreground">User details</h2>
             <div className="grid gap-4 sm:grid-cols-2">
@@ -85,7 +85,7 @@ export default function Feedback() {
           <label className="block space-y-2 text-sm font-medium" htmlFor="feedback-reason">
             <span className="text-xs font-bold uppercase tracking-wider text-muted-foreground">Main reason</span>
             <span className="block text-sm font-normal text-foreground">Tell us more about your feedback</span>
-            <textarea id="feedback-reason" value={reason} onChange={(event) => setReason(event.target.value)} placeholder="Describe what happened or what would make the product better…" maxLength={4000} required rows={4} className="w-full resize-y rounded-md border border-input bg-background px-3 py-2 text-sm placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" />
+            <textarea id="feedback-reason" value={reason} onChange={(event) => setReason(event.target.value)} placeholder="Describe what happened or what would make the product better…" maxLength={4000} required rows={4} className="w-full resize-y rounded-md border border-input bg-card px-3 py-2 text-sm placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring" />
             <span className="block text-right text-xs font-normal text-muted-foreground">{reason.length}/4000</span>
           </label>
 
@@ -97,7 +97,7 @@ export default function Feedback() {
           </div>
         </form>
 
-        <aside className="rounded-2xl border border-border bg-card/90 p-5 shadow-xl">
+        <aside className="rounded-2xl border border-border bg-card p-5 shadow-xl">
           <h2 className="mb-4 text-base font-semibold">Suggested resources &amp; contact</h2>
           <div className="space-y-4">
             <a href="https://fastapi.tiangolo.com/" target="_blank" rel="noreferrer" className="flex gap-3 rounded-lg p-2 transition hover:bg-accent">
@@ -121,7 +121,7 @@ export default function Feedback() {
       </div>
 
       {submitted && (
-        <div className="fixed inset-0 z-[100] grid place-items-center bg-slate-950/75 p-5 backdrop-blur-md">
+        <div className="fixed inset-0 z-[100] grid place-items-center bg-black/70 p-5">
           <section
             role="dialog"
             aria-modal="true"
@@ -132,10 +132,10 @@ export default function Feedback() {
             <div className="mx-auto mb-4 flex h-20 w-20 items-center justify-center rounded-full border-[5px] border-emerald-400 text-emerald-400 shadow-[0_0_30px_rgba(52,211,153,0.18)]">
               <CheckCircle2 size={42} strokeWidth={2.5} aria-hidden="true" />
             </div>
-            <div className="rounded-2xl border border-slate-700/70 bg-slate-900/95 px-6 py-5 shadow-2xl">
+            <div className="rounded-2xl border border-border bg-card px-6 py-5 shadow-2xl">
               <p className="text-[10px] font-bold uppercase tracking-[0.2em] text-emerald-300">SIEM AI · Success</p>
-              <h2 id="feedback-success-title" className="mt-2 text-xl font-bold text-slate-100">Feedback submitted</h2>
-              <p id="feedback-success-description" className="mt-2 text-sm leading-relaxed text-slate-300">
+              <h2 id="feedback-success-title" className="mt-2 text-xl font-bold text-foreground">Feedback submitted</h2>
+              <p id="feedback-success-description" className="mt-2 text-sm leading-relaxed text-muted-foreground">
                 Thank you for sharing your feedback. Your response was submitted successfully.
               </p>
               <Button type="button" onClick={() => setSubmitted(false)} className="mt-4 min-w-20 bg-emerald-400 text-slate-950 hover:bg-emerald-300">

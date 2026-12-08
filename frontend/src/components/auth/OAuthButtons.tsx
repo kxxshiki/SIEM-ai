@@ -54,7 +54,7 @@ export default function OAuthButtons() {
     <div className="mt-5">
       <div className="relative mb-4 text-center text-xs text-muted-foreground">
         <span className="absolute inset-x-0 top-1/2 border-t" aria-hidden="true" />
-        <span className="relative bg-background px-2">or continue with</span>
+        <span className="relative bg-card px-2">or continue with</span>
       </div>
 
       {message && (

@@ -6,6 +6,7 @@ interface Props {
   children: ReactNode;
   footer?: ReactNode;
   compact?: boolean;
+  registration?: boolean;
 }
 
 export default function AuthShell({
@@ -14,31 +15,45 @@ export default function AuthShell({
   children,
   footer,
   compact = false,
+  registration = false,
 }: Props) {
   return (
     <div className="auth-page relative min-h-screen overflow-hidden">
-      <main className={compact
+      <main className={registration
+        ? "relative z-10 mx-auto grid min-h-screen min-h-[100svh] w-full items-center px-4 py-8 lg:w-4/5 lg:max-w-[1176px] lg:grid-cols-[minmax(0,1fr)_400px] lg:gap-8 lg:px-0"
+        : compact
         ? "relative z-10 mx-auto grid min-h-screen w-full max-w-md items-center px-3 py-8 sm:px-6"
         : "relative z-10 mx-auto grid min-h-screen w-full max-w-6xl items-center gap-12 px-6 py-16 lg:grid-cols-2"}>
-        {!compact && <section className="hidden lg:block">
+        {!compact && <section className={registration ? "hidden w-fit justify-self-center lg:block" : "hidden lg:block"}>
           <p className="font-serif text-sm font-semibold uppercase tracking-[0.2em] text-brand-purple">
             Threat Radar
           </p>
 
-          <p className="mt-3 font-display text-5xl leading-tight text-foreground xl:text-6xl">
-            Hackers move different.
-          </p>
+          {registration ? (
+            <p className="mt-3 font-display text-[clamp(2.75rem,3.6vw,3.5rem)] leading-none text-foreground">
+              Hackers move<br />
+              different.<br />
+              <span className="text-brand-purple">So do we.</span>
+            </p>
+          ) : (
+            <>
+              <p className="mt-3 font-display text-5xl leading-tight text-foreground xl:text-6xl">
+                Hackers move different.
+              </p>
+              <p className="font-display text-5xl leading-tight text-brand-purple xl:text-6xl">
+                So do we.
+              </p>
+            </>
+          )}
 
-          <p className="font-display text-5xl leading-tight text-brand-purple xl:text-6xl">
-            So do we.
-          </p>
-
-          <p className="mt-6 font-serif text-base uppercase tracking-[0.12em] text-muted-foreground">
+          <p className={`mt-6 text-base uppercase tracking-[0.12em] text-muted-foreground ${registration ? "" : "font-serif"}`}>
             Your digital world, guarded 24/7.
           </p>
         </section>}
 
-        <section className={`w-full max-w-md justify-self-center rounded-2xl border border-border/50 bg-background/70 shadow-xl backdrop-blur-md ${compact ? "p-4 sm:p-6" : "p-6 lg:justify-self-end"}`}>
+        <section className={`w-full justify-self-center rounded-2xl border shadow-xl ${registration
+          ? "max-w-[400px] border-border bg-card p-5 sm:p-6"
+          : `max-w-md border-border bg-card ${compact ? "p-4 sm:p-6" : "p-6 lg:justify-self-end"}`}`}>
           <p className="font-serif text-sm font-semibold uppercase tracking-wider">
             SentinelSIEM
           </p>

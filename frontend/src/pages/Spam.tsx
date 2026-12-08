@@ -32,7 +32,7 @@ const sectionDescriptions: Record<string, string> = {
 
 function EmptyState({ section }: { section: string }) {
   return (
-    <Card className="border-border/80 bg-card/70 shadow-none backdrop-blur-md">
+    <Card className="border-border bg-card shadow-none">
       <CardContent className="flex min-h-72 flex-col items-center justify-center p-8 text-center">
         <div className="mb-4 rounded-2xl bg-primary/10 p-4 text-primary"><Inbox size={25} aria-hidden="true" /></div>
         <h2 className="text-lg font-semibold">{section === "spam-alerts" ? "No open spam alerts" : "No spam data yet"}</h2>
@@ -52,7 +52,7 @@ function OverviewSections({ alertCount }: { alertCount: number }) {
     <div className="grid auto-rows-fr gap-4 sm:grid-cols-2 xl:grid-cols-3">
       {sections.filter((section) => section.id !== "overview").map(({ id, label, icon: Icon }) => (
         <NavLink key={id} to={`/spam/${id}`} className="block rounded-2xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
-          <Card className="flex h-full flex-col border-border/80 bg-card/70 shadow-lg shadow-primary/5 backdrop-blur-md hover:bg-card/90">
+          <Card className="flex h-full flex-col border-border bg-card shadow-lg shadow-primary/5 hover:bg-accent">
             <CardHeader className="flex-row items-center gap-3 space-y-0 pb-3">
               <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-primary/15 text-brand-purple"><Icon size={19} aria-hidden="true" /></span>
               <CardTitle className="min-w-0 flex-1 text-base leading-snug">{label}</CardTitle>
@@ -90,7 +90,7 @@ export default function Spam() {
         <h1 className="mt-2 text-2xl font-bold tracking-tight sm:text-3xl">{title}</h1>
       </header>
       <div className="grid items-start gap-4 lg:grid-cols-[15rem_minmax(0,1fr)] lg:gap-5">
-        <aside className="rounded-2xl border border-border/80 bg-card/70 p-2 shadow-lg shadow-primary/5 backdrop-blur-md sm:p-3 lg:sticky lg:top-20">
+        <aside className="rounded-2xl border border-border bg-card p-2 shadow-lg shadow-primary/5 sm:p-3 lg:sticky lg:top-20">
           <nav className="grid grid-cols-2 gap-1 sm:grid-cols-3 lg:grid-cols-1" aria-label="Spam sections">
             {sections.map(({ id, label, icon: Icon }) => (
               <NavLink
@@ -98,7 +98,7 @@ export default function Spam() {
                 to={`/spam/${id}`}
                 className={({ isActive }) => cn(
                   "flex min-h-11 items-center gap-2 rounded-lg border border-transparent px-2.5 py-2 text-sm font-medium leading-snug transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring lg:gap-3 lg:px-3 lg:text-base",
-                  isActive ? "border-primary/25 bg-primary/15 text-brand-purple" : "text-foreground/80 hover:bg-accent/70 hover:text-foreground"
+                  isActive ? "border-primary/25 bg-primary/15 text-brand-purple" : "text-foreground/80 hover:bg-accent hover:text-foreground"
                 )}
               >
                 <Icon size={18} aria-hidden="true" className="shrink-0" /><span>{label}</span>
@@ -111,7 +111,7 @@ export default function Spam() {
             <ul aria-label="Open spam alerts" className="space-y-4">
               {spam.alerts.map((alert) => (
                 <li key={alert.id}>
-                  <Card className={cn("border-border/80 bg-card/70 backdrop-blur-md", String(alert.id) === selectedAlert && "border-amber-400/70 ring-1 ring-amber-400/30")}>
+                  <Card className={cn("border-border bg-card", String(alert.id) === selectedAlert && "border-amber-400/70 ring-1 ring-amber-400/30")}>
                     <CardHeader className="flex-row items-start gap-3 space-y-0 pb-3">
                       <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-amber-500/15 text-amber-300"><ShieldAlert size={19} aria-hidden="true" /></span>
                       <div className="min-w-0 flex-1">
@@ -122,7 +122,7 @@ export default function Spam() {
                     </CardHeader>
                     <CardContent className="space-y-3 text-sm">
                       {alert.description && <p className="break-words leading-relaxed">{alert.description}</p>}
-                      <p className="flex flex-wrap gap-x-4 gap-y-1 border-t border-border/80 pt-3 text-muted-foreground">
+                      <p className="flex flex-wrap gap-x-4 gap-y-1 border-t border-border pt-3 text-muted-foreground">
                         <time dateTime={alert.created_at}>{formatDateTime(alert.created_at)}</time>
                         {alert.ip_address && <span>Source IP {alert.ip_address}</span>}
                         <span>{alert.status.replace(/_/g, " ")}</span>
@@ -133,7 +133,7 @@ export default function Spam() {
               ))}
             </ul>
           ) : section === "spam-alerts" && (spam?.loading || spam?.error) ? (
-            <Card className="bg-card/70 backdrop-blur-md"><p className="p-5 text-sm text-muted-foreground" role={spam.error ? "alert" : "status"}>{spam.error ? "Could not load spam alerts." : "Loading spam alerts…"}</p></Card>
+            <Card className="bg-card"><p className="p-5 text-sm text-muted-foreground" role={spam.error ? "alert" : "status"}>{spam.error ? "Could not load spam alerts." : "Loading spam alerts…"}</p></Card>
           ) : <EmptyState section={section} />}
         </section>
       </div>

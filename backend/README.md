@@ -17,29 +17,33 @@ The migration only adds an outbox table; it does not alter or delete Neo4j or Po
 
 ## Starting the application
 
-Run from the repository root in PowerShell. The script expects the project Python
-environment under `venv` and frontend dependencies under `frontend/node_modules`.
-
-For a single existing Neo4j Desktop 2 instance, install the optional Desktop CLI
-once after installing the frontend dependencies:
+For an existing Neo4j Desktop 2 instance on Windows, register its background task
+once from the repository root in Windows PowerShell. Use the home of the existing
+instance and the Java runtime bundled for that instance:
 
 ```powershell
-npm.cmd install --prefix frontend/node_modules/.siem-tools --no-audit --no-fund --no-package-lock @neo4j-labs/cli
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\start-siem.ps1
+.\neo4j-autostart.ps1 -Neo4jHome '<existing DBMS directory>' -JavaHome '<existing Java home>'
 ```
 
-The script can start Desktop in the background and ask its experimental Labs CLI
-to start the existing instance. With multiple Desktop instances, pass
-`-Neo4jDbmsId <existing-id>`. Use `-Neo4jDesktopExe` if Desktop is installed
-outside its default location. Desktop owns its DBMS credentials. The backend
-uses the existing `DATABASE_URL`, `NEO4J_URI`, `NEO4J_USER`,
-`NEO4J_PASSWORD`, and `NEO4J_DATABASE` from `backend/.env`.
+The task runs the existing database with its existing configuration under your
+Windows account at sign-in. If Bolt is unavailable, the backend can also request
+the task on startup. Task Scheduler ignores concurrent start requests while
+the task is running. The task uses absolute paths. If the repository, DBMS, or
+Java moves, update the task action to match. Keep the Desktop UI from independently
+starting the same instance while the task owns it.
 
-For a separately licensed Neo4j installation that already has a Windows
-service, use `-Neo4jServiceName <existing-service-name>`. Standalone Enterprise
-licensing and service registration are administrator tasks. The script never
-accepts license terms or creates a database. The Desktop path retains the
-existing instance for manual Desktop verification.
+For daily backend work, start from `backend` with the Python environment activated:
+
+```powershell
+python -m uvicorn app.main:app --reload
+```
+
+To launch the backend and frontend together, use `start-siem.ps1` from the
+repository root. It recognizes the scheduled task and also accepts
+`-Neo4jServiceName <existing-service-name>` for a standalone Windows service.
+Backend graph readiness is based on an authenticated query against
+`NEO4J_DATABASE`. The graph health endpoint reports connectivity and the
+PostgreSQL projection backlog separately.
 
 Open http://localhost:5173. The backend listens on port 8000. Graph Visualization
 shows Bolt state and the projection backlog for records visible to that account.

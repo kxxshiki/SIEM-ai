@@ -23,6 +23,19 @@ from app.services import graph_sync_worker
 router = APIRouter(prefix="/graph", tags=["Graph"])
 
 
+@router.get("/connection")
+def graph_connection(_: User = Depends(get_current_user)):
+    """Return the worker's authenticated connection observation without a network probe."""
+    status = graph_client.status(probe=False)
+    last_success = status["last_success_at"]
+    return {
+        "available": status["available"],
+        "checked": status["checked"],
+        "message": status["message"] if status["checked"] else "Checking Neo4j connectivity.",
+        "last_success_at": datetime.fromtimestamp(last_success, timezone.utc).isoformat() if last_success else None,
+    }
+
+
 @router.get("/health", response_model=GraphHealthResponse)
 def graph_health(
     db: Session = Depends(get_db),
@@ -41,18 +54,17 @@ def graph_health(
         logs = logs.filter(LogEntry.upload_id.in_(scope.upload_ids))
         alerts = alerts.filter(Alert.upload_id.in_(scope.upload_ids))
 
-    pending_jobs = jobs.filter(GraphSyncOutbox.status != "synced").count()
+    count = func.count(GraphSyncOutbox.id)
+    pending_jobs, retrying, tracked_logs, tracked_alerts = jobs.with_entities(
+        count.filter(GraphSyncOutbox.status != "synced"),
+        count.filter(GraphSyncOutbox.status == "retry"),
+        count.filter(GraphSyncOutbox.alert_id.is_(None)),
+        count.filter(GraphSyncOutbox.alert_id.isnot(None)),
+    ).one()
     total_logs = logs.count()
     total_alerts = alerts.count()
-    tracked_logs = jobs.filter(
-        GraphSyncOutbox.alert_id.is_(None)
-    ).count()
-    tracked_alerts = jobs.filter(
-        GraphSyncOutbox.alert_id.isnot(None)
-    ).count()
     untracked = max(0, total_logs - tracked_logs) + max(0, total_alerts - tracked_alerts)
     pending = pending_jobs + untracked
-    retrying = jobs.filter(GraphSyncOutbox.status == "retry").count()
     last_error_row = None
     if scope.unrestricted:
         last_error_row = jobs.with_entities(GraphSyncOutbox.last_error).filter(
@@ -125,6 +137,18 @@ def graph_visualization(
             status_code=503,
             detail="Neo4j is unavailable. Check /graph/health.",
         )
+
+    # Recent PostgreSQL records may be ahead of the projection. Include
+    # already-synced IDs so an active backlog doesn't hide the available graph.
+    projected_logs = logs_query.join(
+        GraphSyncOutbox,
+        (GraphSyncOutbox.log_id == LogEntry.id) & GraphSyncOutbox.alert_id.is_(None),
+    ).filter(GraphSyncOutbox.status == "synced").order_by(LogEntry.id.desc()).limit(limit).all()
+    projected_alerts = alerts_query.join(
+        GraphSyncOutbox, GraphSyncOutbox.alert_id == Alert.id,
+    ).filter(GraphSyncOutbox.status == "synced").order_by(Alert.id.desc()).limit(limit).all()
+    log_ids = list(dict.fromkeys([*log_ids, *(row[0] for row in projected_logs)]))
+    alert_ids = list(dict.fromkeys([*alert_ids, *(row[0] for row in projected_alerts)]))
 
     node_query = """
     MATCH (e:Event)

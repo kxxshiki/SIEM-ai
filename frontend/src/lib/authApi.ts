@@ -168,20 +168,27 @@ export function toProblem(
 }
 
 // ---------- registration and verification ----------
-export async function beginEmailLogin(username: string, password: string, admin = false): Promise<LoginChallenge> {
+async function submitPassword<T>(path: string, username: string, password: string): Promise<T> {
   const body = new URLSearchParams();
   body.set("username", username);
   body.set("password", password);
-  const res = await client.post<LoginChallenge>(admin ? "/auth/admin/login" : "/auth/login", body, {
+  const res = await client.post<T>(path, body, {
     timeout: AUTH_REQUEST_TIMEOUT_MS,
     withCredentials: true,
   });
   return res.data;
 }
 
-export async function verifyLoginEmailOtp(challenge: LoginChallenge, code: string, admin = false): Promise<LoginResponse> {
-  const path = admin ? "/auth/admin/login/verify" : "/auth/login/verify";
-  const res = await client.post<LoginResponse>(path, { code }, {
+export function beginEmailLogin(username: string, password: string): Promise<LoginChallenge> {
+  return submitPassword("/auth/login", username, password);
+}
+
+export function loginAdmin(username: string, password: string): Promise<LoginResponse> {
+  return submitPassword("/auth/admin/login", username, password);
+}
+
+export async function verifyLoginEmailOtp(challenge: LoginChallenge, code: string): Promise<LoginResponse> {
+  const res = await client.post<LoginResponse>("/auth/login/verify", { code }, {
     headers: { "X-Login-Challenge": challenge.challenge_token },
     withCredentials: true,
   });

@@ -226,7 +226,7 @@ export default function Register() {
 
   return (
     <AuthShell
-      compact
+      registration
       title="Create your account"
       subtitle="Create your account to get started."
       footer={
@@ -250,11 +250,15 @@ export default function Register() {
         </div>
       )}
 
-      <form onSubmit={handleSubmit} noValidate className="space-y-4">
+      <form
+        onSubmit={handleSubmit}
+        noValidate
+        className="space-y-4 [&_input]:rounded-xl [&_input]:border-border [&_input]:bg-card"
+      >
         <div className="space-y-1.5">
           <Label htmlFor={IDS.email}>Email address</Label>
 
-          <div className="flex gap-2">
+          <div className="flex items-center gap-2">
             <Input
               id={IDS.email}
               type="email"

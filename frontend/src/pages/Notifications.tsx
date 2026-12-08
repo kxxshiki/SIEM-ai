@@ -119,14 +119,14 @@ function NotificationFeed({ storageKey }: { storageKey: string }) {
   }
 
   return (
-    <section aria-labelledby="notifications-title" className="mx-auto max-w-4xl rounded-2xl border border-border/80 bg-card/70 text-foreground shadow-xl shadow-primary/10 backdrop-blur-md">
+    <section aria-labelledby="notifications-title" className="mx-auto max-w-4xl rounded-2xl border border-border bg-card text-foreground shadow-xl shadow-primary/10">
       <header className="flex flex-wrap items-center justify-between gap-3 px-5 pt-5 sm:px-6">
         <h1 id="notifications-title" className="flex items-center gap-2.5 text-xl font-semibold">
           <Bell size={21} aria-hidden="true" className="text-brand-purple" /> Notifications
         </h1>
         {unread.length > 0 && <span className="rounded-full bg-red-500/15 px-2.5 py-1 text-xs font-semibold text-red-300">{unread.length} unread</span>}
       </header>
-      <div className="relative mx-5 mt-3 flex flex-wrap items-center justify-between gap-2 border-b border-border/80 sm:mx-6">
+      <div className="relative mx-5 mt-3 flex flex-wrap items-center justify-between gap-2 border-b border-border sm:mx-6">
         <div aria-label="Notification category" className="flex flex-wrap gap-x-4">
           {tabs.map((name) => (
             <button key={name} type="button" aria-pressed={tab === name} onClick={() => setTab(name)}
@@ -137,13 +137,13 @@ function NotificationFeed({ storageKey }: { storageKey: string }) {
           ))}
         </div>
         <button type="button" aria-label="Filter by severity" aria-expanded={showFilter} onClick={() => setShowFilter((open) => !open)}
-                className={cn("rounded-md p-2 hover:bg-accent/70", severity ? "text-brand-purple" : "text-muted-foreground")}>
+                className={cn("rounded-md p-2 hover:bg-accent", severity ? "text-brand-purple" : "text-muted-foreground")}>
           <Filter size={17} aria-hidden="true" />
         </button>
         {showFilter && (
-          <label className="absolute right-0 top-full z-10 mt-2 grid gap-2 rounded-lg border border-border bg-card/95 p-3 text-xs shadow-lg backdrop-blur-md">
+          <label className="absolute right-0 top-full z-10 mt-2 grid gap-2 rounded-lg border border-border bg-card p-3 text-xs shadow-lg">
             Severity
-            <select className="rounded-md border border-border bg-background/80 px-3 py-2 text-sm" value={severity}
+            <select className="rounded-md border border-border bg-card px-3 py-2 text-sm" value={severity}
                     onChange={(event) => { setSeverity(event.target.value); setShowFilter(false); }}>
               <option value="">All severities</option>
               {["critical", "high", "medium", "low"].map((value) => <option key={value} value={value}>{value[0].toUpperCase() + value.slice(1)}</option>)}
@@ -186,9 +186,9 @@ function NotificationFeed({ storageKey }: { storageKey: string }) {
         })}
       </ul>
 
-      {notices.length > 0 && <footer className="mx-5 flex justify-center border-t border-border/80 py-3 sm:mx-6">
+      {notices.length > 0 && <footer className="mx-5 flex justify-center border-t border-border py-3 sm:mx-6">
         <button type="button" onClick={() => markRead(unread.map((notice) => notice.id))} disabled={!unread.length}
-                className="rounded-md px-3 py-2 text-sm font-medium text-foreground hover:bg-accent/70 disabled:text-muted-foreground disabled:hover:bg-transparent">
+                className="rounded-md px-3 py-2 text-sm font-medium text-foreground hover:bg-accent disabled:text-muted-foreground disabled:hover:bg-transparent">
           Mark all as read
         </button>
       </footer>}

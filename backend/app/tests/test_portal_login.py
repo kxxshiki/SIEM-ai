@@ -28,10 +28,11 @@ def _assert_token_role(client, response, username, role):
     assert me.json()["role"] == role.value
 
 
-def test_admin_login_returns_admin_token(client):
-    make_user("staff-admin", role=UserRole.admin)
-    response = login_portal(client, "staff-admin", GOOD_PW, "admin")
+def test_admin_password_login_returns_admin_token_without_sending_otp(client, outbox):
+    admin = make_user("staff-admin", role=UserRole.admin)
+    response = client.post(f"{API}/admin/login", data={"username": admin.username, "password": GOOD_PW})
     _assert_token_role(client, response, "staff-admin", UserRole.admin)
+    assert outbox.emails_to(admin.email) == []
 
 
 def test_admin_login_rejects_invalid_credentials(client):

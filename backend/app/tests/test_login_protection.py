@@ -60,7 +60,7 @@ def test_repeated_successful_sign_ins(client, outbox, role):
     user = make_user("repeated", role=role)
     for _ in range(12):
         assert login_portal(client, user.username, GOOD_PW, role.value).status_code == 200
-    assert len(outbox.emails_to(user.email)) == 12
+    assert len(outbox.emails_to(user.email)) == (0 if role == UserRole.admin else 12)
     with SessionLocal() as db:
         assert _failures(db) == 0
         assert not db.scalar(select(LoginLimit.key).where(LoginLimit.key.like("auth:account:%")))
@@ -169,7 +169,7 @@ def test_distributed_attack_does_not_lock_admin_across_sources(outbox):
         assert _failures(db) == 10
 
 
-def test_spray_recovery_on_same_source_still_requires_password_and_otp(client, outbox, clock):
+def test_admin_spray_recovery_on_same_source_still_requires_password(client, outbox, clock):
     user = make_user("target", role=UserRole.admin)
     for index in range(10):
         assert _begin(client, f"spray-{index}").status_code == 401
@@ -185,11 +185,9 @@ def test_spray_recovery_on_same_source_still_requires_password_and_otp(client, o
     assert recovery.json() == {"portal": "admin"}
     assert client.post(endpoint, json=proof).status_code == 400
     assert _begin(client, user.username, WRONG, "admin/").status_code == 401
-    pending = _begin(client, user.username, GOOD_PW, "admin/")
-    assert pending.status_code == 200 and "access_token" not in pending.json()
-    code = outbox.login_code(user.email)
-    assert _verify(client, pending, wrong_code(code), "admin/").status_code == 400
-    assert _verify(client, pending, code, "admin/").status_code == 200
+    result = _begin(client, user.username, GOOD_PW, "admin/")
+    assert result.status_code == 200 and result.json()["access_token"]
+    assert len(outbox.emails_to(user.email)) == 1  # Recovery email only.
     assert get_user(user.username).hashed_password == user.hashed_password
     assert _begin(client, "fresh-target").status_code == 429
     with SessionLocal() as db:
@@ -277,9 +275,13 @@ def test_swagger_openapi_flow(client, outbox, portal, role):
     assert "SwaggerUIBundle" in client.get("/docs").text
     schema = client.get("/openapi.json").json()
     assert schema["components"]["securitySchemes"]["HTTPBearer"]["scheme"] == "bearer"
-    assert schema["paths"][f"{API}/{portal}login/verify"]["post"]["parameters"][0]["name"] == "X-Login-Challenge"
     pending = _begin(client, user.username, GOOD_PW, portal)
-    challenge = pending.json()["challenge_token"]
-    assert client.get(f"{API}/me", headers=bearer(challenge)).status_code == 401
-    token = _verify(client, pending, outbox.login_code(user.email), portal).json()["access_token"]
+    if role == UserRole.admin:
+        assert schema["paths"][f"{API}/admin/login"]["post"]["responses"]["200"]["content"]["application/json"]["schema"]["$ref"].endswith("/Token")
+        token = pending.json()["access_token"]
+    else:
+        assert schema["paths"][f"{API}/login/verify"]["post"]["parameters"][0]["name"] == "X-Login-Challenge"
+        challenge = pending.json()["challenge_token"]
+        assert client.get(f"{API}/me", headers=bearer(challenge)).status_code == 401
+        token = _verify(client, pending, outbox.login_code(user.email)).json()["access_token"]
     assert client.get(f"{API}/me", headers=bearer(token)).json()["role"] == role.value

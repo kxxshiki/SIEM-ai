@@ -7,7 +7,7 @@ import PasswordField from "@/components/auth/PasswordField";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { beginEmailLogin, resendLoginEmailOtp, toProblem, verifyLoginEmailOtp, type LoginChallenge } from "@/lib/authApi";
+import { beginEmailLogin, loginAdmin, resendLoginEmailOtp, toProblem, verifyLoginEmailOtp, type LoginChallenge } from "@/lib/authApi";
 import { prefetchApp } from "@/lib/prefetch";
 import { ShieldCheck } from "lucide-react";
 
@@ -20,7 +20,6 @@ export default function Login({ adminMode = false }: { adminMode?: boolean }) {
   const navigate = useNavigate();
   const location = useLocation();
   const notice = (location.state as { notice?: string } | null)?.notice ?? "";
-  const portalRole = adminMode ? "admin" : "user";
 
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
@@ -63,7 +62,12 @@ export default function Login({ adminMode = false }: { adminMode?: boolean }) {
     busy.current = true;
     setSubmitting(true);
     try {
-      const pending = await beginEmailLogin(name, password, adminMode);
+      if (adminMode) {
+        loginWithToken(await loginAdmin(name, password));
+        navigate("/admin/dashboard", { replace: true });
+        return;
+      }
+      const pending = await beginEmailLogin(name, password);
       setChallenge(pending);
       setPassword("");
       // On regular sign in, <PublicOnly> in App.tsx redirects to the dashboard.
@@ -88,9 +92,9 @@ export default function Login({ adminMode = false }: { adminMode?: boolean }) {
     setSubmitting(true);
     setError("");
     try {
-      const result = await verifyLoginEmailOtp(challenge, code, adminMode);
+      const result = await verifyLoginEmailOtp(challenge, code);
       loginWithToken(result);
-      navigate(adminMode ? "/admin/dashboard" : "/", { replace: true });
+      navigate("/", { replace: true });
     } catch (err) {
       setError(toProblem(err, "Code verification failed.").message);
     } finally {

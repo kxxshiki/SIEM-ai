@@ -1,6 +1,8 @@
+import { AreaPlot } from "@/components/ui/ChartPlot";
+import { chartHeat, CHART_AXIS, CHART_GRID, CHART_COLORS, chartArea, chartGradients, useChartTheme } from "@/components/ui/chartTheme";
 import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { ArrowLeft, ArrowRight, Clock3, Eye, MessageSquare, Search, Star } from "lucide-react";
-import { Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
+import { Area, CartesianGrid, ResponsiveContainer, XAxis, YAxis } from "recharts";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { api, getErrorMessage } from "@/lib/api";
@@ -45,8 +47,8 @@ interface FeedbackPage {
 const pageSize = 25;
 const statusTone = { pending: "bg-amber-500/15 text-amber-300", in_progress: "bg-sky-500/15 text-sky-300", resolved: "bg-emerald-500/15 text-emerald-300" };
 const priorityTone = { low: "bg-muted text-muted-foreground", medium: "bg-amber-500/15 text-amber-300", high: "bg-rose-500/15 text-rose-300" };
-const panelClass = "min-w-0 rounded-2xl border border-border/80 bg-card/70 p-5 shadow-lg shadow-primary/5 backdrop-blur-md";
-const fieldClass = "h-10 w-full rounded-lg border border-input bg-background/70 px-3 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
+const panelClass = "min-w-0 rounded-2xl border border-border bg-card p-5 shadow-lg shadow-primary/5";
+const fieldClass = "h-10 w-full rounded-lg border border-input bg-card px-3 text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring";
 
 function Panel({ title, children }: { title: string; children: ReactNode }) {
   return <section className={panelClass}><h2 className="mb-4 text-base font-semibold">{title}</h2>{children}</section>;
@@ -57,6 +59,7 @@ function StatusBadge({ status }: { status: Status }) {
 }
 
 export default function AdminFeedback() {
+  const chart = useChartTheme();
   const [status, setStatus] = useState<Status | "">("");
   const [category, setCategory] = useState("");
   const [draftSearch, setDraftSearch] = useState("");
@@ -120,7 +123,7 @@ export default function AdminFeedback() {
             ["In progress", data && (data.counts.in_progress ?? 0)],
             ["Resolved", data && (data.counts.resolved ?? 0)],
             ["Average rating", data?.average_rating == null ? undefined : `${data.average_rating.toFixed(1)} / 5`],
-          ].map(([label, value]) => <div key={label} className="rounded-xl border border-border/70 bg-background/35 p-3">
+          ].map(([label, value]) => <div key={label} className="rounded-2xl border border-border bg-card p-3">
             <dt className="text-sm text-muted-foreground">{label}</dt><dd className="mt-1 text-xl font-semibold tabular-nums">{value ?? "—"}</dd>
           </div>)}
         </dl>
@@ -158,7 +161,7 @@ export default function AdminFeedback() {
               {data?.categories.map(({ name, count }) => <li key={name}>
                 <span className="mb-1 flex justify-between gap-2 text-xs"><span>{name}</span><span className="text-muted-foreground">{count}</span></span>
                 <div aria-hidden="true" className="h-1.5 overflow-hidden rounded-full bg-muted">
-                  <div className="h-full rounded-full bg-brand-purple" style={{ width: `${100 * count / (total || 1)}%` }} />
+                  <div className="h-full rounded-full motion-safe:transition-[width]" style={{ ...chartHeat(CHART_COLORS.purple), width: `${100 * count / (total || 1)}%` }} />
                 </div>
               </li>)}
               {!data?.categories.length && <li className="text-sm text-muted-foreground">No submissions yet.</li>}
@@ -168,12 +171,11 @@ export default function AdminFeedback() {
             <h3 className="mb-3 text-sm font-medium">Average rating · Last 14 days</h3>
             {data?.rating_trend.length ? <div className="h-36" role="img" aria-label="Daily average feedback rating, out of five">
               <ResponsiveContainer width="100%" height="100%">
-                <LineChart data={data.rating_trend} margin={{ top: 8, right: 10, left: -26, bottom: 0 }}>
-                  <XAxis dataKey="date" tickFormatter={(date: string) => date.slice(5)} tick={{ fill: "currentColor", fontSize: 10 }} />
-                  <YAxis domain={[1, 5]} allowDecimals={false} tick={{ fill: "currentColor", fontSize: 10 }} />
-                  <Tooltip contentStyle={{ background: "hsl(var(--card))", border: "1px solid hsl(var(--border))" }} />
-                  <Line type="monotone" dataKey="value" name="Average rating" stroke="hsl(var(--brand-purple))" strokeWidth={2} dot />
-                </LineChart>
+                <AreaPlot data={data.rating_trend} margin={{ top: 8, right: 10, left: -26, bottom: 0 }}>{chartGradients(chart.id + "-ratings", [CHART_COLORS.green])}
+                  <CartesianGrid {...CHART_GRID} vertical={false} /><XAxis dataKey="date" tickFormatter={(date: string) => date.slice(5)} tick={{ ...CHART_AXIS, fontSize: 10 }} />
+                  <YAxis domain={[1, 5]} allowDecimals={false} tick={{ ...CHART_AXIS, fontSize: 10 }} axisLine={false} tickLine={false} />
+                  <Area dataKey="value" name="Average rating" {...chartArea(chart.id + "-ratings", CHART_COLORS.green)} {...chart.animation} />
+                </AreaPlot>
               </ResponsiveContainer>
             </div> : <p className="text-sm text-muted-foreground">No recent ratings.</p>}
           </div>
@@ -234,7 +236,7 @@ export default function AdminFeedback() {
             )}</tr>
           </thead>
           <tbody className="divide-y divide-border/70">
-            {data?.records.map((record) => <tr key={record.id} className="hover:bg-accent/30">
+            {data?.records.map((record) => <tr key={record.id} className="hover:bg-accent">
               <td className="py-3 pr-4 text-muted-foreground">#{record.id}</td>
               <td className="py-3 pr-4"><p className="font-medium">{record.username}</p><p className="text-xs text-muted-foreground">{record.email}</p></td>
               <td className="py-3 pr-4">{record.category}</td>
@@ -252,7 +254,7 @@ export default function AdminFeedback() {
           </tbody>
         </table>
       </div>
-      {data && pageCount > 1 && <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-border/70 pt-4">
+      {data && pageCount > 1 && <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-border pt-4">
         <p className="text-sm text-muted-foreground">Page {page + 1} of {pageCount} · {data.total} records</p>
         <div className="flex gap-2">
           <Button variant="outline" size="sm" disabled={page === 0} onClick={() => setPage((value) => value - 1)}><ArrowLeft size={14} /> Previous</Button>

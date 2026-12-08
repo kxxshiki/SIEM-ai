@@ -11,12 +11,13 @@ import VerifyEmailLink from "@/pages/VerifyEmailLink";
 import ForgotPassword from "@/pages/ForgotPassword";
 import ResetPassword from "@/pages/ResetPassword";
 import OAuthCallback from "@/pages/OAuthCallback";
+import { preloadReports } from "@/lib/prefetch";
 
 // Loaded on demand and prefetched from the login page
 const Dashboard = lazy(() => import("@/pages/Dashboard"));
 const Alerts = lazy(() => import("@/pages/Alerts"));
 const UploadLogs = lazy(() => import("@/pages/UploadLogs"));
-const Reports = lazy(() => import("@/pages/Reports"));
+const Reports = lazy(preloadReports);
 const ThreatGraph = lazy(() => import("@/pages/ThreatGraph"));
 const Approvals = lazy(() => import("@/pages/Approvals"));
 const AdminSecurityAlerts = lazy(() => import("@/pages/AdminSecurityAlerts"));
@@ -63,7 +64,23 @@ export default function App() {
                 <Route path="/upload" element={<UploadLogs />} />
                 <Route path="/sources" element={<UploadLogs />} />
                 <Route path="/alerts" element={<Alerts />} />
-                <Route path="/reports" element={<Reports />} />
+                <Route path="/reports" element={
+                  <Suspense fallback={
+                    <div className="w-full min-w-0 space-y-5" aria-busy="true">
+                      <div>
+                        <p className="text-[11px] font-semibold uppercase tracking-[0.2em] text-muted-foreground">Security intelligence</p>
+                        <h1 className="mt-1 text-2xl font-bold tracking-tight">Security Reports</h1>
+                        <p role="status" className="mt-1 text-sm text-muted-foreground">Loading report controls…</p>
+                      </div>
+                      <div aria-hidden="true" className="h-24 rounded-2xl border bg-card" />
+                      <div aria-hidden="true" className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-6">
+                        {Array.from({ length: 6 }, (_, index) => <div key={index} className="h-24 rounded-2xl border bg-card" />)}
+                      </div>
+                    </div>
+                  }>
+                    <Reports />
+                  </Suspense>
+                } />
                 <Route path="/threat-graph" element={<ThreatGraph />} />
               </Route>
 

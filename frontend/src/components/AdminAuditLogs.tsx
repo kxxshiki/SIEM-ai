@@ -29,10 +29,10 @@ const actions: Record<string, [label: string, module: string, status: string]> =
 const statusStyles: Record<string, string> = {
   Success: "bg-emerald-500/15 text-emerald-300",
   Failed: "bg-red-500/15 text-red-300",
-  Recorded: "bg-white/10 text-zinc-300",
+  Recorded: "bg-white/10 text-muted-foreground",
 };
-const field = "h-10 rounded-lg border border-white/15 bg-[#242326] px-3 text-sm text-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary";
-const panel = "min-w-0 rounded-2xl border border-white/15 bg-gradient-to-br from-[#252426] to-[#1a191c] p-5 shadow-xl";
+const field = "h-10 rounded-lg border border-border bg-card px-3 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary";
+const panel = "min-w-0 rounded-2xl border border-border bg-card p-5 shadow-xl";
 
 function localDate(timestamp: string | null) {
   if (!timestamp) return "";
@@ -67,57 +67,57 @@ export default function AdminAuditLogs({ events, hasError }: { events?: AdminAud
 
   return (
     <section aria-labelledby="admin-audit-title" className="space-y-5">
-      <header className="flex flex-wrap items-end justify-between gap-4">
+      <header className="grid gap-4 min-[1440px]:grid-cols-[minmax(15rem,1fr)_minmax(36rem,2fr)] min-[1440px]:items-end">
         <h2 id="admin-audit-title" className="text-2xl font-bold tracking-tight">Security &amp; Admin Audit Logs</h2>
-        <div className="grid w-full gap-2 sm:grid-cols-2 lg:w-auto lg:grid-cols-[minmax(10rem,1fr)_auto_auto_auto]">
+        <div className="grid min-w-0 gap-2 sm:grid-cols-2 lg:grid-cols-[minmax(10rem,1.3fr)_repeat(3,minmax(0,1fr))] [&_input]:min-w-0 [&_select]:min-w-0">
           <label className="relative self-end">
-            <Search aria-hidden="true" className="pointer-events-none absolute left-3 top-3 size-4 text-zinc-400" />
+            <Search aria-hidden="true" className="pointer-events-none absolute left-3 top-3 size-4 text-muted-foreground" />
             <input aria-label="Search logs" placeholder="Search logs…" className={`${field} w-full pl-9`}
                    value={search} onChange={(event) => setSearch(event.target.value)} />
           </label>
-          <label className="grid gap-1 text-xs text-zinc-400">Filter by Module
+          <label className="grid gap-1 text-xs text-muted-foreground">Filter by Module
             <select className={field} value={module} onChange={(event) => setModule(event.target.value)}>
               <option value="">All modules</option>
               {modules.map((name) => <option key={name}>{name}</option>)}
             </select>
           </label>
-          <label className="grid gap-1 text-xs text-zinc-400">Filter by Status
+          <label className="grid gap-1 text-xs text-muted-foreground">Filter by Status
             <select className={field} value={status} onChange={(event) => setStatus(event.target.value)}>
               <option value="">All statuses</option>
               {Object.keys(statusStyles).map((name) => <option key={name}>{name}</option>)}
             </select>
           </label>
-          <label className="grid gap-1 text-xs text-zinc-400">
+          <label className="grid gap-1 text-xs text-muted-foreground">
             <span className="flex items-center gap-1.5"><CalendarDays aria-hidden="true" className="size-3.5" /> Date</span>
             <input type="date" className={field} value={date} onChange={(event) => setDate(event.target.value)} />
           </label>
         </div>
       </header>
 
-      <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(17rem,0.36fr)]">
+      <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(20rem,0.42fr)]">
         <div className={panel}>
           <h3 id="audit-table-title" className="mb-4 text-lg font-semibold">Audit Log</h3>
           <div className="overflow-x-auto">
             <table aria-labelledby="audit-table-title" className="w-full min-w-[37rem] text-left text-sm">
-              <thead className="border-b border-white/20 text-zinc-200">
+              <thead className="border-b border-border bg-card text-foreground">
                 <tr>{["Timestamp", "Admin/User", "Action", "Module", "Target", "Status"].map((heading) =>
                   <th scope="col" key={heading} className="py-3 pr-4 font-semibold">{heading}</th>,
                 )}</tr>
               </thead>
               <tbody>
                 {filtered.map((event) => (
-                  <tr key={event.id} className="border-b border-white/10 last:border-0 hover:bg-white/[0.04]">
-                    <td className="whitespace-nowrap py-3 pr-4 text-zinc-400"><time dateTime={event.timestamp ?? undefined}>{formatDateTime(event.timestamp)}</time></td>
-                    <td className="break-all py-3 pr-4 font-medium">{event.user}</td>
+                  <tr key={event.id} className="border-b border-border last:border-0 hover:bg-accent">
+                    <td className="whitespace-nowrap py-3 pr-4 text-muted-foreground"><time dateTime={event.timestamp ?? undefined}>{formatDateTime(event.timestamp)}</time></td>
+                    <td className="max-w-52 py-3 pr-4 font-medium [overflow-wrap:anywhere]">{event.user}</td>
                     <td className="py-3 pr-4">{event.label}</td>
-                    <td className="py-3 pr-4 text-zinc-300">{event.module}</td>
-                    <td className="max-w-52 break-all py-3 pr-4 text-zinc-300">{event.target || "—"}</td>
+                    <td className="py-3 pr-4 text-muted-foreground">{event.module}</td>
+                    <td className="max-w-52 py-3 pr-4 text-muted-foreground [overflow-wrap:anywhere]">{event.target || "—"}</td>
                     <td className="py-3"><span className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs ${statusStyles[event.status]}`}>
                       <span aria-hidden="true" className="size-1.5 rounded-full bg-current" />{event.status}
                     </span></td>
                   </tr>
                 ))}
-                {!filtered.length && <tr><td colSpan={6} className="py-10 text-center text-zinc-400">{empty}</td></tr>}
+                {!filtered.length && <tr><td colSpan={6} className="py-10 text-center text-muted-foreground">{empty}</td></tr>}
               </tbody>
             </table>
           </div>
@@ -126,20 +126,22 @@ export default function AdminAuditLogs({ events, hasError }: { events?: AdminAud
         <aside aria-labelledby="audit-trail-title" className={panel}>
           <h3 id="audit-trail-title" className="mb-5 text-lg font-semibold">Authentication Audit Trail</h3>
           {authentication.length ? (
-            <ol className="ml-2 space-y-5 border-l border-white/20">
+            <ol className="relative space-y-4 before:absolute before:bottom-3 before:left-[7px] before:top-3 before:w-px before:bg-border">
               {authentication.map((event) => (
-                <li key={event.id} className="relative pl-5 text-sm">
-                  <span aria-hidden="true" className={`absolute -left-[5px] top-1.5 size-2.5 rounded-full ring-4 ring-[#222124] ${event.status === "Failed" ? "bg-red-400" : event.status === "Success" ? "bg-emerald-400" : "bg-zinc-400"}`} />
-                  <time dateTime={event.timestamp ?? undefined} className="text-xs text-zinc-400">{formatDateTime(event.timestamp)}</time>
-                  <p className="mt-1 font-medium">{event.label}</p>
-                  <div className="mt-1 flex flex-wrap items-center gap-2">
-                    <span className="break-all text-xs text-zinc-400">{event.user}</span>
-                    <span className={`rounded-full px-2 py-0.5 text-xs ${statusStyles[event.status]}`}>{event.status}</span>
+                <li key={event.id} className="relative grid grid-cols-[15px_minmax(0,1fr)] items-start gap-3 text-sm">
+                  <span aria-hidden="true" className={`mt-1.5 size-2.5 justify-self-center rounded-full ring-4 ring-card ${event.status === "Failed" ? "bg-red-400" : event.status === "Success" ? "bg-emerald-400" : "bg-zinc-400"}`} />
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex flex-wrap items-start justify-between gap-x-2 gap-y-1">
+                      <time dateTime={event.timestamp ?? undefined} className="text-xs leading-5 text-muted-foreground">{formatDateTime(event.timestamp)}</time>
+                      <span className={`shrink-0 rounded-full px-2 py-0.5 text-xs ${statusStyles[event.status]}`}>{event.status}</span>
+                    </div>
+                    <p className="font-medium leading-snug">{event.label}</p>
+                    <p className="text-xs text-muted-foreground [overflow-wrap:anywhere]">{event.user}</p>
                   </div>
                 </li>
               ))}
             </ol>
-          ) : <p className="text-sm text-zinc-400">{filtered.length ? "No authentication activity matches these filters." : empty}</p>}
+          ) : <p className="text-sm text-muted-foreground">{filtered.length ? "No authentication activity matches these filters." : empty}</p>}
         </aside>
       </div>
     </section>

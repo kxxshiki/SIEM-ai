@@ -60,7 +60,7 @@ export default function PasswordRequirements({
           id={panelId}
           aria-label="Password requirements"
           className={cn("mt-2 space-y-1.5 rounded-md border p-3 text-xs",
-            popover ? "absolute inset-x-0 top-full z-20 bg-card shadow-xl" : "bg-card/80")}
+            popover ? "absolute inset-x-0 top-full z-20 bg-card shadow-xl" : "bg-card")}
         >
           {results.map((r) => (
             <li

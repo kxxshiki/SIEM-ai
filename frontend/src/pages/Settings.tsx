@@ -15,9 +15,9 @@ export default function SettingsPage() {
         <p className="text-xs font-semibold uppercase tracking-[0.22em] text-muted-foreground">Account preference</p>
         <h1 className="mt-2 text-2xl font-bold tracking-tight sm:text-3xl">Secure your world, one tap at a time</h1>
       </header>
-      <div className="overflow-hidden rounded-2xl border border-border/80 bg-card/80 shadow-xl shadow-primary/10 backdrop-blur-md">
+      <div className="overflow-hidden rounded-2xl border border-border bg-card shadow-xl shadow-primary/10">
         {items.slice(0, 3).map(({ to, title, text, icon: Icon }, index) => (
-          <Link key={to} to={to} className={`group flex items-center gap-4 px-4 py-4 transition-colors hover:bg-accent/70 sm:px-5 ${index ? "border-t border-border/70" : ""}`}>
+          <Link key={to} to={to} className={`group flex items-center gap-4 px-4 py-4 transition-colors hover:bg-accent sm:px-5 ${index ? "border-t border-border" : ""}`}>
             <Icon size={22} className="shrink-0 text-primary" aria-hidden="true" />
             <span className="min-w-0 flex-1">
               <span className="block font-semibold">{title}</span>
@@ -28,7 +28,7 @@ export default function SettingsPage() {
         ))}
       </div>
       {items.slice(3).map(({ to, title, text, icon: Icon }) => (
-        <Link key={to} to={to} className="group flex items-center gap-4 rounded-2xl border border-border/80 bg-card/80 px-4 py-4 shadow-lg shadow-primary/10 backdrop-blur-md transition-colors hover:bg-accent/70 sm:px-5">
+        <Link key={to} to={to} className="group flex items-center gap-4 rounded-2xl border border-border bg-card px-4 py-4 shadow-lg shadow-primary/10 transition-colors hover:bg-accent sm:px-5">
           <Icon size={22} className="shrink-0 text-primary" aria-hidden="true" />
           <span className="min-w-0 flex-1">
             <span className="block font-semibold">{title}</span>

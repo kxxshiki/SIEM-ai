@@ -1,6 +1,8 @@
+import { AreaPlot, BarPlot, CHART_ACTIVE_BAR } from "@/components/ui/ChartPlot";
+import { CHART_AXIS, CHART_GRID, CHART_COLORS, CHART_PALETTE, CHART_LEGEND, CHART_TOOLTIP, CHART_STATUS, chartArea, chartGradients, chartPaint, useChartTheme } from "@/components/ui/chartTheme";
 import { useState, type ReactNode } from "react";
 import {
-  Area, AreaChart, Bar, BarChart, CartesianGrid, Cell, Line, LineChart, Pie, PieChart,
+  Area, Bar, CartesianGrid, Cell, Pie, PieChart,
   Legend, ResponsiveContainer, Tooltip, XAxis, YAxis,
 } from "recharts";
 import { Activity, AlertTriangle, Bell, RefreshCw, ShieldAlert, ShieldCheck } from "lucide-react";
@@ -16,25 +18,8 @@ import { Select } from "@/components/ui/select";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { useAuth } from "@/context/AuthContext";
 import AdminDashboard from "@/pages/AdminDashboard";
+import AdminCommandDashboard from "@/pages/AdminCommandDashboard";
 
-const PALETTE = ["#3b82f6", "#8b5cf6", "#06b6d4", "#22c55e", "#eab308", "#f97316", "#ef4444", "#ec4899"];
-const STATUS_COLORS: Record<string, string> = {
-  NEW: "#3b82f6",
-  UNDER_INVESTIGATION: "#f59e0b",
-  CONFIRMED_THREAT: "#ef4444",
-  FALSE_POSITIVE: "#64748b",
-  RESOLVED: "#22c55e",
-};
-
-const AXIS = { fill: "#94a3b8", fontSize: 11 };
-const GRID = "rgba(148,163,184,0.2)";
-const TOOLTIP_STYLE = {
-  background: "hsl(var(--card))",
-  border: "1px solid hsl(var(--border))",
-  borderRadius: 8,
-  color: "hsl(var(--foreground))",
-  fontSize: 12,
-};
 
 function ChartCard({
   title, subtitle, empty, className, children,
@@ -66,10 +51,13 @@ function ChartCard({
 
 export default function Dashboard() {
   const { user } = useAuth();
-  if (user?.role === "admin" || user?.role === "analyst") {
-    return <AdminDashboard role={user.role} />;
-  }
+  if (user?.role === "admin") return <AdminCommandDashboard />;
+  if (user?.role === "analyst") return <AdminDashboard role="analyst" />;
+  return <UserDashboard />;
+}
 
+function UserDashboard() {
+  const chart = useChartTheme();
   const [rangeDays, setRangeDays] = useState(7);
   const { data, error, refresh, mutate } = useCachedQuery<DashboardSummary>(
     `dashboard-summary-${rangeDays}`,
@@ -102,7 +90,7 @@ export default function Dashboard() {
   }));
 
   return (
-    <div className="space-y-6">
+    <div className="w-full min-w-0 space-y-4">
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <p className="text-[11px] font-semibold uppercase tracking-widest text-muted-foreground">Overview</p>
@@ -132,7 +120,7 @@ export default function Dashboard() {
         </div>
       ) : null}
 
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5">
         <StatCard title="Logs uploaded" value={data.total_logs} icon={Activity} />
         <StatCard title="Active alerts" value={data.active_alerts} icon={Bell} />
         <StatCard title="Threats today" value={data.threats_today} icon={AlertTriangle} hint="UTC day" />
@@ -154,26 +142,27 @@ export default function Dashboard() {
           empty={data.threat_trend.every((d) => d.count === 0)}
         >
           <ResponsiveContainer width="100%" height="100%">
-            <LineChart data={data.threat_trend}>
-              <CartesianGrid stroke={GRID} strokeDasharray="3 3" vertical={false} />
-              <XAxis dataKey="date" tick={AXIS} interval="preserveStartEnd" tickFormatter={(d: string) => d.slice(5)} />
-              <YAxis tick={AXIS} allowDecimals={false} />
-              <Tooltip contentStyle={TOOLTIP_STYLE} />
-              <Line type="monotone" dataKey="count" name="Alerts" stroke="#3b82f6" strokeWidth={2.5} dot={{ r: 3 }} />
-            </LineChart>
+            <AreaPlot data={data.threat_trend}>{chartGradients(chart.id + "-threat", [CHART_COLORS.blue])}
+              <CartesianGrid {...CHART_GRID} vertical={false} />
+              <XAxis dataKey="date" tick={CHART_AXIS} interval="preserveStartEnd" tickFormatter={(d: string) => d.slice(5)} axisLine={false} tickLine={false} />
+              <YAxis tick={CHART_AXIS} allowDecimals={false} axisLine={false} tickLine={false} />
+              <Area dataKey="count" name="Alerts" {...chartArea(chart.id + "-threat", CHART_COLORS.blue)} {...chart.animation} />
+            </AreaPlot>
           </ResponsiveContainer>
         </ChartCard>
 
         <ChartCard title="Attack types" subtitle="Share of all alerts" empty={data.attack_types.length === 0}>
           <ResponsiveContainer width="100%" height="100%">
-            <PieChart>
-              <Pie data={data.attack_types} dataKey="count" nameKey="name" innerRadius={45} outerRadius={80} paddingAngle={2}>
+            <PieChart>{chartGradients(chart.id + "-types", CHART_PALETTE, "radial")}
+              <Pie data={data.attack_types} dataKey="count" nameKey="name" innerRadius={45} outerRadius={80} paddingAngle={2} {...chart.animation}>
                 {data.attack_types.map((_, i) => (
-                  <Cell key={i} fill={PALETTE[i % PALETTE.length]} />
+                  <Cell key={i} {...chartPaint(chart.id + "-types", CHART_PALETTE[i % CHART_PALETTE.length])} />
                 ))}
               </Pie>
-              <Tooltip contentStyle={TOOLTIP_STYLE} />
-              <Legend wrapperStyle={{ color: "#cbd5e1", fontSize: 12 }} />
+              <Tooltip {...CHART_TOOLTIP} />
+              <Legend {...CHART_LEGEND} payload={data.attack_types.map((item, index) => ({
+                value: item.name, type: "circle", color: CHART_PALETTE[index % CHART_PALETTE.length],
+              }))} />
             </PieChart>
           </ResponsiveContainer>
         </ChartCard>
@@ -186,35 +175,28 @@ export default function Dashboard() {
           empty={data.log_volume.every((d) => d.count === 0)}
         >
           <ResponsiveContainer width="100%" height="100%">
-            <AreaChart data={data.log_volume}>
-              <defs>
-                <linearGradient id="logGrad" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stopColor="#8b5cf6" stopOpacity={0.5} />
-                  <stop offset="100%" stopColor="#8b5cf6" stopOpacity={0} />
-                </linearGradient>
-              </defs>
-              <CartesianGrid stroke={GRID} strokeDasharray="3 3" vertical={false} />
-              <XAxis dataKey="date" tick={AXIS} interval="preserveStartEnd" tickFormatter={(d: string) => d.slice(5)} />
-              <YAxis tick={AXIS} allowDecimals={false} />
-              <Tooltip contentStyle={TOOLTIP_STYLE} />
-              <Area type="monotone" dataKey="count" name="Logs" stroke="#8b5cf6" strokeWidth={2} fill="url(#logGrad)" />
-            </AreaChart>
+            <AreaPlot data={data.log_volume}>{chartGradients(chart.id + "-logs", [CHART_COLORS.cyan])}
+
+              <CartesianGrid {...CHART_GRID} vertical={false} />
+              <XAxis dataKey="date" tick={CHART_AXIS} interval="preserveStartEnd" tickFormatter={(d: string) => d.slice(5)} axisLine={false} tickLine={false} />
+              <YAxis tick={CHART_AXIS} allowDecimals={false} axisLine={false} tickLine={false} />
+              <Area dataKey="count" name="Logs" {...chartArea(chart.id + "-logs", CHART_COLORS.cyan)} {...chart.animation} />
+            </AreaPlot>
           </ResponsiveContainer>
         </ChartCard>
 
         <ChartCard title="Alert status" subtitle="Where alerts are in their lifecycle" empty={statusData.length === 0}>
           <ResponsiveContainer width="100%" height="100%">
-            <BarChart data={statusData}>
-              <CartesianGrid stroke={GRID} strokeDasharray="3 3" vertical={false} />
-              <XAxis dataKey="name" tick={AXIS} interval={0} />
-              <YAxis tick={AXIS} allowDecimals={false} />
-              <Tooltip contentStyle={TOOLTIP_STYLE} cursor={{ fill: "rgba(148,163,184,0.1)" }} />
-              <Bar dataKey="count" name="Alerts" radius={[4, 4, 0, 0]}>
+            <BarPlot data={statusData}>{chartGradients(chart.id + "-status", Object.values(CHART_STATUS), "bar")}
+              <CartesianGrid {...CHART_GRID} vertical={false} />
+              <XAxis dataKey="name" tick={CHART_AXIS} interval={0} axisLine={false} tickLine={false} />
+              <YAxis tick={CHART_AXIS} allowDecimals={false} axisLine={false} tickLine={false} />
+              <Bar activeBar={CHART_ACTIVE_BAR} dataKey="count" name="Alerts" radius={[4, 4, 0, 0]} {...chart.animation}>
                 {statusData.map((s) => (
-                  <Cell key={s.key} fill={STATUS_COLORS[s.key] ?? "#3b82f6"} />
+                  <Cell key={s.key} {...chartPaint(chart.id + "-status", CHART_STATUS[s.key] ?? CHART_COLORS.blue)} />
                 ))}
               </Bar>
-            </BarChart>
+            </BarPlot>
           </ResponsiveContainer>
         </ChartCard>
       </div>

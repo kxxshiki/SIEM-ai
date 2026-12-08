@@ -1,10 +1,13 @@
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { AreaPlot, BarPlot, CHART_ACTIVE_BAR } from "@/components/ui/ChartPlot";
+import { CHART_AXIS, CHART_GRID, CHART_COLORS, CHART_PALETTE, CHART_LEGEND, CHART_TOOLTIP, CHART_SEVERITY, CHART_STATUS, chartArea, chartGradients, chartPaint, severityColor, useChartTheme } from "@/components/ui/chartTheme";
+import { useRef, useState, type ReactNode } from "react";
 import {
-  Area, AreaChart, Bar, BarChart, CartesianGrid, Cell, Legend, Line, LineChart,
+  Area, Bar, CartesianGrid, Cell, Legend,
   Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis,
 } from "recharts";
 import { Activity, AlertTriangle, Download, FileText, RefreshCw, ShieldCheck } from "lucide-react";
 import { api, getErrorMessage } from "@/lib/api";
+import { useCachedQuery } from "@/lib/queryCache";
 import { statusLabel } from "@/components/StatusBadge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -26,28 +29,17 @@ interface LogResponse { total: number; logs: ReportLog[] }
 interface ReportData {
   summary: DashboardSummary;
   alerts: Alert[];
-  alertTotal: number;
   logs: ReportLog[];
-  logTotal: number;
   uploads: UploadHistoryItem[];
   generatedAt: string;
-  rangeDays: number;
 }
 
-const PALETTE = ["#8b5cf6", "#22d3ee", "#34d399", "#fbbf24", "#fb7185", "#60a5fa", "#f97316", "#a3e635"];
-const SEVERITY_COLORS: Record<string, string> = {
-  critical: "#fb7185", high: "#f97316", medium: "#fbbf24", low: "#34d399",
-};
-const STATUS_COLORS: Record<string, string> = {
-  NEW: "#60a5fa", UNDER_INVESTIGATION: "#fbbf24", CONFIRMED_THREAT: "#fb7185",
-  FALSE_POSITIVE: "#94a3b8", RESOLVED: "#34d399",
-};
-const AXIS = { fill: "#a1a1b5", fontSize: 11 };
-const GRID = "rgba(148,163,184,0.16)";
-const TOOLTIP = {
-  background: "hsl(var(--card))", border: "1px solid hsl(var(--border))",
-  borderRadius: 8, color: "hsl(var(--foreground))", fontSize: 12,
-};
+const CHART_RANGES = {
+  7: { offset: 0, label: "Last 7 days" },
+  30: { offset: 7, label: "Days 8–30" },
+  90: { offset: 30, label: "Days 31–90" },
+} as const;
+type ChartRange = keyof typeof CHART_RANGES;
 
 function dateText(value: string): string {
   const date = new Date(value);
@@ -60,14 +52,14 @@ function csvCell(value: unknown): string {
   return `"${text.replace(/"/g, '""')}"`;
 }
 
-function downloadReportCsv(report: ReportData, rangeDays: number) {
+function downloadReportCsv(report: ReportData, rangeLabel: string) {
   const shownAlerts = report.alerts.slice(0, 10);
   const shownLogs = report.logs.slice(0, 10);
   const shownUploads = report.uploads.slice(0, 5);
   const rows: unknown[][] = [
     ["SIEM AI Security Report"],
     ["Generated at", dateText(report.generatedAt)],
-    ["Chart range", `${report.rangeDays} days`],
+    ["Chart range", rangeLabel],
     ["Executive summary"],
     ["Metric", "Value"],
     ["Logs uploaded", report.summary.total_logs],
@@ -98,7 +90,7 @@ function downloadReportCsv(report: ReportData, rangeDays: number) {
     ["Filename", "Uploaded at", "Logs parsed", "Alerts created"],
     ...shownUploads.map((upload) => [upload.filename, upload.created_at, upload.logs_parsed, upload.alerts_created]),
     [], ["Compliance status"], ["Status", "Details"], ["Not configured", "No compliance framework or checks are connected to this project."],
-    [], ["Data note", `Recent incidents and system logs show up to 10 rows each. Alert and log totals are exact backend totals; trend charts reflect the selected ${report.rangeDays}-day range.`],
+    [], ["Data note", "Recent incidents and system logs show up to 10 rows each. Alert and log totals are exact backend totals. Charts reflect the selected period."],
   ];
   const csv = `\uFEFF${rows.map((row) => row.map(csvCell).join(",")).join("\r\n")}`;
   const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
@@ -114,7 +106,7 @@ function downloadReportCsv(report: ReportData, rangeDays: number) {
 
 function ChartPanel({ title, subtitle, children, empty }: { title: string; subtitle: string; children: ReactNode; empty: boolean }) {
   return (
-    <Card className="border-border/80 bg-card/95">
+    <Card className="border-border bg-card">
       <CardHeader className="pb-2">
         <CardTitle className="text-sm">{title}</CardTitle>
         <CardDescription>{subtitle}</CardDescription>
@@ -125,144 +117,145 @@ function ChartPanel({ title, subtitle, children, empty }: { title: string; subti
 }
 
 export default function Reports() {
-  const [rangeDays, setRangeDays] = useState(7);
-  const [report, setReport] = useState<ReportData | null>(null);
-  const [loading, setLoading] = useState(true);
+  const chart = useChartTheme();
+  const [rangeDays, setRangeDays] = useState<ChartRange>(7);
   const [refreshing, setRefreshing] = useState(false);
-  const [error, setError] = useState("");
+  const forceSummary = useRef(false);
+  const range = CHART_RANGES[rangeDays];
 
-  const loadReport = useCallback(async (force = false) => {
-    setRefreshing(force);
-    setLoading(true);
+  const overview = useCachedQuery(`report-summary-${rangeDays}`, async () => {
+    const force = forceSummary.current;
+    forceSummary.current = false;
+    const response = await api.get<DashboardSummary>("/dashboard/summary", {
+      params: { days: rangeDays - range.offset, chart_offset: range.offset, refresh: force || undefined },
+    });
+    return { range: rangeDays, summary: response.data };
+  }, { pollMs: 30000 });
+  const incidents = useCachedQuery("report-incidents", () => api.get<AlertResponse>("/alerts", { params: { limit: 10 } }).then((r) => r.data), { pollMs: 30000 });
+  const logs = useCachedQuery("report-logs", () => api.get<LogResponse>("/logs", { params: { limit: 10 } }).then((r) => r.data), { pollMs: 30000 });
+  const uploads = useCachedQuery("report-uploads", () => api.get<UploadHistoryItem[]>("/logs/uploads").then((r) => r.data), { pollMs: 30000 });
+
+  async function refreshReport() {
+    setRefreshing(true);
+    forceSummary.current = true;
     try {
-      const [summaryRes, alertsRes, logsRes, uploadsRes] = await Promise.all([
-        api.get<DashboardSummary>("/dashboard/summary", { params: { days: rangeDays, refresh: force || undefined } }),
-        api.get<AlertResponse>("/alerts", { params: { limit: 500 } }),
-        api.get<LogResponse>("/logs", { params: { limit: 500 } }),
-        api.get<UploadHistoryItem[]>("/logs/uploads"),
-      ]);
-      setReport({
-        summary: summaryRes.data,
-        alerts: alertsRes.data.alerts,
-        alertTotal: alertsRes.data.total,
-        logs: logsRes.data.logs,
-        logTotal: logsRes.data.total,
-        uploads: uploadsRes.data,
-        generatedAt: summaryRes.data.generated_at,
-        rangeDays,
-      });
-      setError("");
-    } catch (err) {
-      setError(getErrorMessage(err, "Could not load report data from the backend."));
+      await Promise.all([overview.refresh(), incidents.refresh(), logs.refresh(), uploads.refresh()]);
     } finally {
-      setLoading(false);
       setRefreshing(false);
     }
-  }, [rangeDays]);
+  }
 
-  useEffect(() => {
-    void loadReport();
-    const timer = window.setInterval(() => {
-      if (!document.hidden) void loadReport();
-    }, 30000);
-    return () => window.clearInterval(timer);
-  }, [loadReport]);
-
-  const severityData = report?.summary.severity_breakdown.map((item) => ({
-    ...item, color: SEVERITY_COLORS[item.name.toLowerCase()] ?? "#8b5cf6",
+  const summary = overview.data?.summary;
+  const chartSummary = overview.data?.range === rangeDays ? summary : undefined;
+  const error = overview.error ? getErrorMessage(overview.error, "Could not load report data from the backend.") : "";
+  const recentAlerts = incidents.data?.alerts ?? [];
+  const recentLogs = logs.data?.logs ?? [];
+  const recentUploads = uploads.data?.slice(0, 5) ?? [];
+  const report: ReportData | undefined = chartSummary && incidents.data && logs.data && uploads.data ? {
+    summary: chartSummary,
+    alerts: recentAlerts,
+    logs: recentLogs,
+    uploads: uploads.data,
+    generatedAt: chartSummary.generated_at,
+  } : undefined;
+  const severityData = chartSummary?.severity_breakdown.map((item) => ({
+    ...item, color: severityColor(item.name.toLowerCase()),
   })) ?? [];
-  const statusData = report?.summary.status_breakdown.map((item) => ({
+  const statusData = chartSummary?.status_breakdown.map((item) => ({
     ...item, label: statusLabel(item.name),
   })) ?? [];
-  const activeAlerts = report?.summary.active_alerts ?? 0;
-
-  if (loading && !report) {
-    return <main className="mx-auto max-w-[1400px] space-y-5"><div><p className="text-[11px] font-semibold uppercase tracking-widest text-muted-foreground">Security intelligence</p><h1 className="text-2xl font-bold">Reports</h1></div><Card className="p-10 text-center text-muted-foreground"><Activity className="mx-auto mb-3 animate-pulse text-primary" />Loading live report data…</Card></main>;
-  }
-
-  if (!report) {
-    return <main className="mx-auto max-w-[1400px] space-y-5"><div><p className="text-[11px] font-semibold uppercase tracking-widest text-muted-foreground">Security intelligence</p><h1 className="text-2xl font-bold">Reports</h1></div><div role="alert" className="rounded-lg border border-red-500/30 bg-red-500/10 p-4 text-sm text-red-400">{error || "No report data is available."}<Button className="ml-3" size="sm" variant="outline" onClick={() => void loadReport(true)}>Retry</Button></div></main>;
-  }
-
   const metrics = [
-    { label: "Logs uploaded", value: report.summary.total_logs, icon: FileText, color: "text-cyan-300" },
-    { label: "Total alerts", value: report.summary.total_alerts, icon: AlertTriangle, color: "text-amber-300" },
-    { label: "Active alerts", value: activeAlerts, icon: Activity, color: "text-purple-300" },
-    { label: "Threats today", value: report.summary.threats_today, icon: AlertTriangle, color: "text-orange-300" },
-    { label: "Critical open", value: report.summary.critical_open_alerts, icon: ShieldCheck, color: "text-rose-300" },
-    { label: "Confirmed threats", value: report.summary.confirmed_threats, icon: ShieldCheck, color: "text-emerald-300" },
+    { label: "Logs uploaded", value: summary?.total_logs, icon: FileText, color: "text-cyan-300" },
+    { label: "Total alerts", value: summary?.total_alerts, icon: AlertTriangle, color: "text-amber-300" },
+    { label: "Active alerts", value: summary?.active_alerts, icon: Activity, color: "text-purple-300" },
+    { label: "Threats today", value: summary?.threats_today, icon: AlertTriangle, color: "text-orange-300" },
+    { label: "Critical open", value: summary?.critical_open_alerts, icon: ShieldCheck, color: "text-rose-300" },
+    { label: "Confirmed threats", value: summary?.confirmed_threats, icon: ShieldCheck, color: "text-emerald-300" },
   ];
-  const recentAlerts = report.alerts.slice(0, 10);
-  const recentLogs = report.logs.slice(0, 10);
-  const recentUploads = report.uploads.slice(0, 5);
 
   return (
-    <main className="mx-auto max-w-[1400px] space-y-5">
+    <div className="w-full min-w-0 space-y-5">
       <header className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <p className="text-[11px] font-semibold uppercase tracking-[0.2em] text-muted-foreground">Security intelligence</p>
           <h1 className="mt-1 text-2xl font-bold tracking-tight">Security Reports</h1>
-          <p className="mt-1 text-sm text-muted-foreground">Live report generated {dateText(report.generatedAt)}</p>
+          <p className="mt-1 text-sm text-muted-foreground">{summary ? `Live report generated ${dateText(summary.generated_at)}` : "Live security summary and activity"}</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <label className="flex items-center gap-2 text-xs font-medium text-foreground">Chart range
-            <Select aria-label="Report chart range" value={String(rangeDays)} className="w-auto" onChange={(event) => setRangeDays(Number(event.target.value))}>
-              <option value="7">7 days</option><option value="30">30 days</option><option value="90">90 days</option>
+            <Select aria-label="Report chart range" value={String(rangeDays)} className="w-auto" onChange={(event) => setRangeDays(Number(event.target.value) as ChartRange)}>
+              {Object.entries(CHART_RANGES).map(([value, { label }]) => <option key={value} value={value}>{label}</option>)}
             </Select>
           </label>
-          <Button variant="outline" size="sm" onClick={() => void loadReport(true)} disabled={refreshing}><RefreshCw size={14} className={refreshing ? "animate-spin" : ""} />Refresh</Button>
-          <Button variant="gradient" size="sm" onClick={() => downloadReportCsv(report, report.rangeDays)}><Download size={14} />Export CSV</Button>
+          <Button variant="outline" size="sm" onClick={() => void refreshReport()} disabled={refreshing}><RefreshCw size={14} className={refreshing ? "animate-spin" : ""} />Refresh</Button>
+          <Button variant="gradient" size="sm" disabled={!report} onClick={() => report && downloadReportCsv(report, range.label)}><Download size={14} />Export CSV</Button>
         </div>
       </header>
 
-      {error && <div role="alert" className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-2 text-sm text-amber-200">Could not refresh report data. Showing the last successful report. {error}</div>}
+      {error && <div role="alert" className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-2 text-sm text-amber-200">Could not load the selected report data. {error}</div>}
 
-      <Card className="border-primary/25 bg-card/95">
+      <Card className="border-primary/25 bg-card">
         <CardHeader className="pb-2"><CardTitle className="text-sm">Executive summary</CardTitle></CardHeader>
-        <CardContent><p className="text-sm leading-relaxed text-muted-foreground">
-          The backend has processed <strong className="text-foreground">{report.summary.total_logs.toLocaleString()} logs</strong> and recorded <strong className="text-foreground">{report.summary.total_alerts.toLocaleString()} alerts</strong>. <strong className="text-foreground">{activeAlerts.toLocaleString()}</strong> alerts are active, including <strong className="text-foreground">{report.summary.critical_open_alerts.toLocaleString()} critical open</strong>; <strong className="text-foreground">{report.summary.confirmed_threats.toLocaleString()}</strong> are confirmed threats. Trend charts cover {report.rangeDays} days.
-        </p></CardContent>
+        <CardContent>
+          {summary ? <p className="text-sm leading-relaxed text-muted-foreground">
+            The backend has processed <strong className="text-foreground">{summary.total_logs.toLocaleString()} logs</strong> and recorded <strong className="text-foreground">{summary.total_alerts.toLocaleString()} alerts</strong>. <strong className="text-foreground">{summary.active_alerts.toLocaleString()}</strong> alerts are active, including <strong className="text-foreground">{summary.critical_open_alerts.toLocaleString()} critical open</strong>. <strong className="text-foreground">{summary.confirmed_threats.toLocaleString()}</strong> threats are confirmed.
+          </p> : <p role="status" className="text-sm text-muted-foreground">{error ? "Summary unavailable." : "Loading executive summary…"}</p>}
+        </CardContent>
       </Card>
 
       <section aria-label="Key security metrics" className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-6">
         {metrics.map(({ label, value, icon: Icon, color }) => (
-          <Card key={label} className="border-border/80 bg-card/95 p-4">
+          <Card key={label} className="border-border bg-card p-4">
             <div className="flex items-center justify-between"><span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">{label}</span><Icon size={17} className={color} /></div>
-            <p className="mt-3 text-3xl font-bold tabular-nums">{value.toLocaleString()}</p>
+            <p className="mt-3 text-3xl font-bold tabular-nums">{value?.toLocaleString() ?? "—"}</p>
           </Card>
         ))}
       </section>
 
-      <section aria-label="Report charts" className="grid gap-4 xl:grid-cols-2">
-        <ChartPanel title="Threat trend" subtitle={`Alerts created per day · ${report.rangeDays} days`} empty={!report.summary.threat_trend.some((point) => point.count > 0)}>
-          <ResponsiveContainer width="100%" height="100%"><LineChart data={report.summary.threat_trend}><CartesianGrid stroke={GRID} vertical={false} /><XAxis dataKey="date" tick={AXIS} interval="preserveStartEnd" tickFormatter={(date: string) => date.slice(5)} /><YAxis tick={AXIS} allowDecimals={false} /><Tooltip contentStyle={TOOLTIP} /><Line dataKey="count" name="Alerts" stroke="#8b5cf6" strokeWidth={2.5} dot={{ r: 3 }} /></LineChart></ResponsiveContainer>
+      {chartSummary ? <section aria-label="Report charts" className="grid gap-4 xl:grid-cols-2">
+        <ChartPanel title="Threat trend" subtitle={`Alerts created per day · ${range.label}`} empty={!chartSummary.threat_trend.some((point) => point.count > 0)}>
+          <ResponsiveContainer width="100%" height="100%"><AreaPlot data={chartSummary.threat_trend}>{chartGradients(chart.id + "-trend", [CHART_COLORS.purple])}<CartesianGrid {...CHART_GRID} vertical={false} /><XAxis dataKey="date" tick={CHART_AXIS} interval="preserveStartEnd" tickFormatter={(date: string) => date.slice(5)} axisLine={false} tickLine={false} /><YAxis tick={CHART_AXIS} allowDecimals={false} axisLine={false} tickLine={false} /><Area dataKey="count" name="Alerts" {...chartArea(chart.id + "-trend", CHART_COLORS.purple)} {...chart.animation} /></AreaPlot></ResponsiveContainer>
         </ChartPanel>
         <ChartPanel title="Alert severity" subtitle="Severity breakdown across visible alerts" empty={!severityData.length}>
-          <ResponsiveContainer width="100%" height="100%"><BarChart data={severityData}><CartesianGrid stroke={GRID} vertical={false} /><XAxis dataKey="name" tick={AXIS} tickFormatter={(name: string) => name.charAt(0).toUpperCase() + name.slice(1)} /><YAxis tick={AXIS} allowDecimals={false} /><Tooltip contentStyle={TOOLTIP} /><Bar dataKey="count" name="Alerts" radius={[4, 4, 0, 0]}>{severityData.map((item) => <Cell key={item.name} fill={item.color} />)}</Bar></BarChart></ResponsiveContainer>
+          <ResponsiveContainer width="100%" height="100%"><BarPlot data={severityData}>{chartGradients(chart.id + "-severity", Object.values(CHART_SEVERITY), "bar")}<CartesianGrid {...CHART_GRID} vertical={false} /><XAxis dataKey="name" tick={CHART_AXIS} tickFormatter={(name: string) => name.charAt(0).toUpperCase() + name.slice(1)} axisLine={false} tickLine={false} /><YAxis tick={CHART_AXIS} allowDecimals={false} axisLine={false} tickLine={false} /><Bar activeBar={CHART_ACTIVE_BAR} dataKey="count" name="Alerts" radius={[4, 4, 0, 0]} {...chart.animation}>{severityData.map((item) => <Cell key={item.name} {...chartPaint(chart.id + "-severity", item.color)} />)}</Bar></BarPlot></ResponsiveContainer>
         </ChartPanel>
-        <ChartPanel title="Log volume" subtitle={`Logs ingested per day · ${report.rangeDays} days`} empty={!report.summary.log_volume.some((point) => point.count > 0)}>
-          <ResponsiveContainer width="100%" height="100%"><AreaChart data={report.summary.log_volume}><defs><linearGradient id="reportLogGradient" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stopColor="#06b6d4" stopOpacity={0.45} /><stop offset="100%" stopColor="#06b6d4" stopOpacity={0} /></linearGradient></defs><CartesianGrid stroke={GRID} vertical={false} /><XAxis dataKey="date" tick={AXIS} interval="preserveStartEnd" tickFormatter={(date: string) => date.slice(5)} /><YAxis tick={AXIS} allowDecimals={false} /><Tooltip contentStyle={TOOLTIP} /><Area dataKey="count" name="Logs" stroke="#06b6d4" strokeWidth={2} fill="url(#reportLogGradient)" /></AreaChart></ResponsiveContainer>
+        <ChartPanel title="Log volume" subtitle={`Logs ingested per day · ${range.label}`} empty={!chartSummary.log_volume.some((point) => point.count > 0)}>
+          <ResponsiveContainer width="100%" height="100%"><AreaPlot data={chartSummary.log_volume}>{chartGradients(chart.id + "-logs", [CHART_COLORS.cyan])}<CartesianGrid {...CHART_GRID} vertical={false} /><XAxis dataKey="date" tick={CHART_AXIS} interval="preserveStartEnd" tickFormatter={(date: string) => date.slice(5)} axisLine={false} tickLine={false} /><YAxis tick={CHART_AXIS} allowDecimals={false} axisLine={false} tickLine={false} /><Area dataKey="count" name="Logs" {...chartArea(chart.id + "-logs", CHART_COLORS.cyan)} {...chart.animation} /></AreaPlot></ResponsiveContainer>
         </ChartPanel>
         <ChartPanel title="Alert status" subtitle="Current lifecycle status from the backend" empty={!statusData.length}>
-          <ResponsiveContainer width="100%" height="100%"><PieChart><Pie data={statusData} dataKey="count" nameKey="label" innerRadius={52} outerRadius={82} paddingAngle={2}>{statusData.map((item) => <Cell key={item.name} fill={STATUS_COLORS[item.name] ?? "#8b5cf6"} />)}</Pie><Tooltip contentStyle={TOOLTIP} /><Legend wrapperStyle={{ color: "#cbd5e1", fontSize: 11 }} /></PieChart></ResponsiveContainer>
+          <ResponsiveContainer width="100%" height="100%"><PieChart>{chartGradients(chart.id + "-statuses", Object.values(CHART_STATUS), "radial")}<Pie data={statusData} dataKey="count" nameKey="label" innerRadius={52} outerRadius={82} paddingAngle={2} {...chart.animation}>{statusData.map((item) => <Cell key={item.name} {...chartPaint(chart.id + "-statuses", CHART_STATUS[item.name] ?? CHART_COLORS.blue)} />)}</Pie><Tooltip {...CHART_TOOLTIP} /><Legend {...CHART_LEGEND} payload={statusData.map((item) => ({
+            value: item.label, type: "circle", color: CHART_STATUS[item.name] ?? CHART_COLORS.blue,
+          }))} /></PieChart></ResponsiveContainer>
         </ChartPanel>
-        <ChartPanel title="Attack types" subtitle="Most common alert categories" empty={!report.summary.attack_types.length}>
-          <ResponsiveContainer width="100%" height="100%"><BarChart data={report.summary.attack_types}><CartesianGrid stroke={GRID} vertical={false} /><XAxis dataKey="name" tick={AXIS} interval={0} angle={-15} textAnchor="end" height={55} /><YAxis tick={AXIS} allowDecimals={false} /><Tooltip contentStyle={TOOLTIP} /><Bar dataKey="count" name="Alerts" radius={[4, 4, 0, 0]}>{report.summary.attack_types.map((item, index) => <Cell key={item.name} fill={PALETTE[index % PALETTE.length]} />)}</Bar></BarChart></ResponsiveContainer>
+        <ChartPanel title="Attack types" subtitle="Most common alert categories" empty={!chartSummary.attack_types.length}>
+          <ResponsiveContainer width="100%" height="100%"><BarPlot data={chartSummary.attack_types}>{chartGradients(chart.id + "-types", CHART_PALETTE, "bar")}<CartesianGrid {...CHART_GRID} vertical={false} /><XAxis dataKey="name" tick={CHART_AXIS} interval={0} angle={-15} textAnchor="end" height={55} axisLine={false} tickLine={false} /><YAxis tick={CHART_AXIS} allowDecimals={false} axisLine={false} tickLine={false} /><Bar activeBar={CHART_ACTIVE_BAR} dataKey="count" name="Alerts" radius={[4, 4, 0, 0]} {...chart.animation}>{chartSummary.attack_types.map((item, index) => <Cell key={item.name} {...chartPaint(chart.id + "-types", CHART_PALETTE[index % CHART_PALETTE.length])} />)}</Bar></BarPlot></ResponsiveContainer>
         </ChartPanel>
         <ChartPanel title="Remediation activity" subtitle="Alerts by current resolution status" empty={!statusData.length}>
-          <ResponsiveContainer width="100%" height="100%"><BarChart data={statusData} layout="vertical" margin={{ left: 18 }}><CartesianGrid stroke={GRID} horizontal={false} /><XAxis type="number" tick={AXIS} allowDecimals={false} /><YAxis type="category" dataKey="label" width={125} tick={AXIS} /><Tooltip contentStyle={TOOLTIP} /><Bar dataKey="count" name="Alerts" radius={[0, 4, 4, 0]}>{statusData.map((item) => <Cell key={item.name} fill={STATUS_COLORS[item.name] ?? "#8b5cf6"} />)}</Bar></BarChart></ResponsiveContainer>
+          <ResponsiveContainer width="100%" height="100%"><BarPlot data={statusData} layout="vertical" margin={{ left: 18 }}>{chartGradients(chart.id + "-workflow", Object.values(CHART_STATUS), "horizontal")}<CartesianGrid {...CHART_GRID} horizontal={false} /><XAxis type="number" tick={CHART_AXIS} allowDecimals={false} axisLine={false} tickLine={false} /><YAxis type="category" dataKey="label" width={125} tick={CHART_AXIS} axisLine={false} tickLine={false} /><Bar activeBar={CHART_ACTIVE_BAR} dataKey="count" name="Alerts" radius={[0, 4, 4, 0]} {...chart.animation}>{statusData.map((item) => <Cell key={item.name} {...chartPaint(chart.id + "-workflow", CHART_STATUS[item.name] ?? CHART_COLORS.blue)} />)}</Bar></BarPlot></ResponsiveContainer>
         </ChartPanel>
-      </section>
+      </section> : <section aria-label="Report charts" aria-busy={!error} className="grid gap-4 xl:grid-cols-2">
+        <p role="status" className="sr-only">{error ? "Charts are unavailable for the selected period." : "Loading charts for the selected period…"}</p>
+        {["Threat trend", "Alert severity", "Log volume", "Alert status", "Attack types", "Remediation activity"].map((title) => (
+          <Card key={title} className="min-w-0 border-border bg-card">
+            <CardHeader className="min-h-16 pb-2"><CardTitle className="text-sm">{title}</CardTitle></CardHeader>
+            <CardContent>
+              <div className="grid h-[230px] place-items-center text-sm text-muted-foreground">
+                {error ? "Chart unavailable." : <div aria-hidden="true" className="h-full w-full rounded-lg bg-muted/30" />}
+              </div>
+            </CardContent>
+          </Card>
+        ))}
+      </section>}
 
       <section className="grid gap-4 xl:grid-cols-2">
-        <Card className="border-border/80 bg-card/95">
+        <Card className="border-border bg-card">
           <CardHeader className="pb-2"><CardTitle className="text-sm">Threat intelligence summary</CardTitle><CardDescription>Observed alert types from uploaded logs</CardDescription></CardHeader>
           <CardContent>
-            {report.summary.attack_types.length ? <ul className="divide-y divide-border/70">{report.summary.attack_types.slice(0, 6).map((item, index) => <li key={item.name} className="flex items-center gap-3 py-2.5"><span className="flex h-7 w-7 items-center justify-center rounded-lg bg-primary/10 text-xs font-bold text-primary">{index + 1}</span><span className="min-w-0 flex-1 truncate text-sm">{item.name}</span><span className="text-sm font-semibold tabular-nums">{item.count.toLocaleString()}</span></li>)}</ul> : <p className="py-8 text-center text-sm text-muted-foreground">No alert types observed yet.</p>}
-            <p className="mt-3 border-t border-border/70 pt-3 text-xs text-muted-foreground">Counts come from detections in your uploaded logs. No external threat feed is configured.</p>
+            {chartSummary?.attack_types.length ? <ul className="divide-y divide-border/70">{chartSummary.attack_types.slice(0, 6).map((item, index) => <li key={item.name} className="flex items-center gap-3 py-2.5"><span className="flex h-7 w-7 items-center justify-center rounded-lg bg-primary/10 text-xs font-bold text-primary">{index + 1}</span><span className="min-w-0 flex-1 truncate text-sm">{item.name}</span><span className="text-sm font-semibold tabular-nums">{item.count.toLocaleString()}</span></li>)}</ul> : <p className="py-8 text-center text-sm text-muted-foreground">No alert types available for the selected period.</p>}
+            <p className="mt-3 border-t border-border pt-3 text-xs text-muted-foreground">Counts come from detections in your uploaded logs. No external threat feed is configured.</p>
           </CardContent>
         </Card>
-        <Card className="border-border/80 bg-card/95">
+        <Card className="border-border bg-card">
           <CardHeader className="pb-2"><CardTitle className="text-sm">Compliance status</CardTitle><CardDescription>Policy and framework checks</CardDescription></CardHeader>
           <CardContent>
             <div className="flex min-h-28 items-center gap-4 rounded-xl border border-amber-500/20 bg-amber-500/5 p-4">
@@ -273,23 +266,23 @@ export default function Reports() {
         </Card>
       </section>
 
-      <Card className="overflow-hidden border-border/80 bg-card/95">
-        <CardHeader className="border-b border-border/70 pb-3"><CardTitle className="text-sm">Recent incidents</CardTitle><CardDescription>Latest {recentAlerts.length} of {report.alertTotal.toLocaleString()} alerts visible to your account.</CardDescription></CardHeader>
-        <CardContent className="overflow-x-auto p-0"><table className="w-full min-w-[850px] text-left text-xs"><thead className="bg-muted/40 text-[10px] uppercase tracking-wider text-muted-foreground"><tr>{["ID", "Created", "Uploaded file", "Incident", "Severity", "Risk", "Status"].map((label) => <th key={label} className="px-4 py-3 font-semibold">{label}</th>)}</tr></thead><tbody className="divide-y divide-border/70">{recentAlerts.length ? recentAlerts.map((alert) => <tr key={alert.id} className="hover:bg-accent/30"><td className="px-4 py-3 font-mono">{alert.id}</td><td className="whitespace-nowrap px-4 py-3 text-muted-foreground">{dateText(alert.created_at)}</td><td className="max-w-40 truncate px-4 py-3" title={alert.source_filename || ""}>{alert.source_filename || "—"}</td><td className="max-w-56 truncate px-4 py-3">{alert.rule_name || alert.alert_type}</td><td className="px-4 py-3 capitalize">{alert.severity}</td><td className="px-4 py-3 tabular-nums">{Number(alert.risk_score).toFixed(1)}</td><td className="px-4 py-3">{statusLabel(alert.status)}</td></tr>) : <tr><td colSpan={7} className="px-4 py-10 text-center text-muted-foreground">No incidents in this report.</td></tr>}</tbody></table></CardContent>
+      <Card className="overflow-hidden border-border bg-card">
+        <CardHeader className="border-b border-border pb-3"><CardTitle className="text-sm">Recent incidents</CardTitle><CardDescription>{incidents.data ? `Latest ${recentAlerts.length} of ${incidents.data.total.toLocaleString()} alerts visible to your account.` : "Latest alerts visible to your account."}</CardDescription></CardHeader>
+        <CardContent className="overflow-x-auto p-0"><table className="w-full min-w-[850px] text-left text-xs"><thead className="bg-card text-[10px] uppercase tracking-wider text-muted-foreground"><tr>{["ID", "Created", "Uploaded file", "Incident", "Severity", "Risk", "Status"].map((label) => <th key={label} className="px-4 py-3 font-semibold">{label}</th>)}</tr></thead><tbody className="divide-y divide-border/70">{recentAlerts.length ? recentAlerts.map((alert) => <tr key={alert.id} className="hover:bg-accent"><td className="px-4 py-3 font-mono">{alert.id}</td><td className="whitespace-nowrap px-4 py-3 text-muted-foreground">{dateText(alert.created_at)}</td><td className="max-w-40 truncate px-4 py-3" title={alert.source_filename || ""}>{alert.source_filename || "—"}</td><td className="max-w-56 truncate px-4 py-3">{alert.rule_name || alert.alert_type}</td><td className="px-4 py-3 capitalize">{alert.severity}</td><td className="px-4 py-3 tabular-nums">{Number(alert.risk_score).toFixed(1)}</td><td className="px-4 py-3">{statusLabel(alert.status)}</td></tr>) : <tr><td colSpan={7} className="px-4 py-10 text-center text-muted-foreground">{incidents.error ? "Incidents unavailable." : incidents.data ? "No incidents in this report." : "Loading incidents…"}</td></tr>}</tbody></table></CardContent>
       </Card>
 
       <div className="grid gap-4 xl:grid-cols-2">
-        <Card className="overflow-hidden border-border/80 bg-card/95">
-          <CardHeader className="border-b border-border/70 pb-3"><CardTitle className="text-sm">System logs</CardTitle><CardDescription>Latest {recentLogs.length} of {report.logTotal.toLocaleString()} logs visible to your account.</CardDescription></CardHeader>
-          <CardContent className="overflow-x-auto p-0"><table className="w-full min-w-[650px] text-left text-xs"><thead className="bg-muted/40 text-[10px] uppercase tracking-wider text-muted-foreground"><tr>{["Timestamp", "File", "Source", "Event", "Severity", "IP"].map((label) => <th key={label} className="px-3 py-3 font-semibold">{label}</th>)}</tr></thead><tbody className="divide-y divide-border/70">{recentLogs.length ? recentLogs.map((log) => <tr key={log.id} className="hover:bg-accent/30"><td className="whitespace-nowrap px-3 py-2.5 text-muted-foreground">{dateText(log.timestamp)}</td><td className="max-w-28 truncate px-3 py-2.5" title={log.source_file || ""}>{log.source_file || "—"}</td><td className="px-3 py-2.5">{log.source || "—"}</td><td className="px-3 py-2.5">{log.event_type || "—"}</td><td className="px-3 py-2.5">{log.severity || "—"}</td><td className="px-3 py-2.5 font-mono">{log.ip_address || "—"}</td></tr>) : <tr><td colSpan={6} className="px-3 py-10 text-center text-muted-foreground">No logs found.</td></tr>}</tbody></table></CardContent>
+        <Card className="overflow-hidden border-border bg-card">
+          <CardHeader className="border-b border-border pb-3"><CardTitle className="text-sm">System logs</CardTitle><CardDescription>{logs.data ? `Latest ${recentLogs.length} of ${logs.data.total.toLocaleString()} logs visible to your account.` : "Latest logs visible to your account."}</CardDescription></CardHeader>
+          <CardContent className="overflow-x-auto p-0"><table className="w-full min-w-[650px] text-left text-xs"><thead className="bg-card text-[10px] uppercase tracking-wider text-muted-foreground"><tr>{["Timestamp", "File", "Source", "Event", "Severity", "IP"].map((label) => <th key={label} className="px-3 py-3 font-semibold">{label}</th>)}</tr></thead><tbody className="divide-y divide-border/70">{recentLogs.length ? recentLogs.map((log) => <tr key={log.id} className="hover:bg-accent"><td className="whitespace-nowrap px-3 py-2.5 text-muted-foreground">{dateText(log.timestamp)}</td><td className="max-w-28 truncate px-3 py-2.5" title={log.source_file || ""}>{log.source_file || "—"}</td><td className="px-3 py-2.5">{log.source || "—"}</td><td className="px-3 py-2.5">{log.event_type || "—"}</td><td className="px-3 py-2.5">{log.severity || "—"}</td><td className="px-3 py-2.5 font-mono">{log.ip_address || "—"}</td></tr>) : <tr><td colSpan={6} className="px-3 py-10 text-center text-muted-foreground">{logs.error ? "System logs unavailable." : logs.data ? "No logs found." : "Loading system logs…"}</td></tr>}</tbody></table></CardContent>
         </Card>
-        <Card className="overflow-hidden border-border/80 bg-card/95">
-          <CardHeader className="border-b border-border/70 pb-3"><CardTitle className="text-sm">Recent uploads</CardTitle><CardDescription>Latest {recentUploads.length} of {report.uploads.length} upload records.</CardDescription></CardHeader>
-          <CardContent className="p-0">{recentUploads.length ? <ul className="divide-y divide-border/70">{recentUploads.map((upload) => <li key={upload.id} className="flex items-center gap-3 px-4 py-3"><FileText size={16} className="shrink-0 text-primary" /><span className="min-w-0 flex-1"><span className="block truncate text-sm">{upload.filename || "uploaded-log"}</span><span className="text-xs text-muted-foreground">{dateText(upload.created_at)}</span></span><span className="text-xs text-muted-foreground">{upload.logs_parsed.toLocaleString()} logs</span><span className="text-xs text-primary">{upload.alerts_created.toLocaleString()} alerts · {upload.status}</span></li>)}</ul> : <p className="p-8 text-center text-sm text-muted-foreground">No uploaded files found.</p>}</CardContent>
+        <Card className="overflow-hidden border-border bg-card">
+          <CardHeader className="border-b border-border pb-3"><CardTitle className="text-sm">Recent uploads</CardTitle><CardDescription>{uploads.data ? `Latest ${recentUploads.length} of ${uploads.data.length} upload records.` : "Latest upload records."}</CardDescription></CardHeader>
+          <CardContent className="p-0">{recentUploads.length ? <ul className="divide-y divide-border/70">{recentUploads.map((upload) => <li key={upload.id} className="flex items-center gap-3 px-4 py-3"><FileText size={16} className="shrink-0 text-primary" /><span className="min-w-0 flex-1"><span className="block truncate text-sm">{upload.filename || "uploaded-log"}</span><span className="text-xs text-muted-foreground">{dateText(upload.created_at)}</span></span><span className="text-xs text-muted-foreground">{upload.logs_parsed.toLocaleString()} logs</span><span className="text-xs text-primary">{upload.alerts_created.toLocaleString()} alerts · {upload.status}</span></li>)}</ul> : <p className="p-8 text-center text-sm text-muted-foreground">{uploads.error ? "Uploads unavailable." : uploads.data ? "No uploaded files found." : "Loading uploads…"}</p>}</CardContent>
         </Card>
       </div>
 
       <p className="text-xs text-muted-foreground">Report data comes from your authenticated backend scope. Alert and log totals are backend totals; tables show the latest 10 rows. Threat feeds, compliance mappings, and scheduled delivery are not configured in this project.</p>
-    </main>
+    </div>
   );
 }

@@ -43,10 +43,10 @@ export default function AccountSessions() {
       <Link to="/settings" className="inline-flex items-center gap-2 text-sm text-muted-foreground hover:text-foreground"><ArrowLeft size={16} /> Account preferences</Link>
       <header><h1 className="text-2xl font-bold">Manage accounts</h1><p className="mt-1 text-sm text-muted-foreground">These are the browsers and devices currently signed in to your account.</p></header>
       {error && <p role="alert" className="rounded-md border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm text-red-600">{error}</p>}
-      {sessions.length === 0 && !error && <p className="rounded-xl border bg-card/80 p-5 text-sm text-muted-foreground">No active sign-in sessions were found.</p>}
+      {sessions.length === 0 && !error && <p className="rounded-2xl border bg-card p-5 text-sm text-muted-foreground">No active sign-in sessions were found.</p>}
       <ul className="space-y-3">
         {sessions.map((session) => (
-          <li key={session.id} className="flex flex-wrap items-center gap-3 rounded-xl border bg-card/85 p-4 shadow-sm backdrop-blur-md">
+          <li key={session.id} className="flex flex-wrap items-center gap-3 rounded-2xl border bg-card p-4 shadow-sm">
             {session.user_agent && /Android|iPhone|iPad/i.test(session.user_agent) ? <Smartphone className="text-primary" /> : <Monitor className="text-primary" />}
             <div className="min-w-0 flex-1">
               <p className="font-semibold">{deviceName(session.user_agent)}{session.current && <span className="ml-2 text-xs font-medium text-primary">This device</span>}</p>

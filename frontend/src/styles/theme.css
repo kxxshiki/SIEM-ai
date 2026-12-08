@@ -1,4 +1,4 @@
-/* SentinelSIEM theme tokens. Loaded AFTER index.css so these values win. */
+/* Shared SIEM palette. The card color comes from the Account Preferences surface. */
 :root {
   color-scheme: dark;
   --background: 0 0% 0%;
@@ -19,50 +19,14 @@
   --input: 230 25% 22%;
   --ring: 256 95% 70%;
   --brand-purple: 268 90% 68%;
-  --field: 225 40% 8%;
-}
-
-.dark {
-  --background: 0 0% 0%;
-  --foreground: 0 0% 98%;
-  --card: 255 25% 5%;
-  --card-foreground: 0 0% 98%;
-  --primary: 256 90% 58%;
-  --primary-foreground: 0 0% 100%;
-  --secondary: 255 20% 12%;
-  --secondary-foreground: 0 0% 98%;
-  --muted: 255 20% 10%;
-  --muted-foreground: 255 12% 66%;
-  --accent: 255 30% 14%;
-  --accent-foreground: 0 0% 98%;
-  --destructive: 0 72% 52%;
-  --destructive-foreground: 0 0% 100%;
-  --border: 255 18% 16%;
-  --input: 230 25% 22%;
-  --ring: 256 95% 70%;
-  --brand-purple: 268 90% 68%;
-  --field: 225 40% 8%;
-}
-
-/* Sign-in and sign-up pages: dark navy fields like the reference design */
-.auth-page input,
-.auth-page select {
-  background-color: hsl(var(--field));
-  border-color: hsl(var(--input));
-}
-.auth-page input:focus-visible,
-.auth-page select:focus-visible {
-  border-color: hsl(var(--ring));
-}
-.auth-page label {
-  font-family: Poppins, Inter, ui-sans-serif, system-ui, sans-serif;
-  font-weight: 600;
+  --radius: 0.75rem;
+  --panel-radius: 1rem;
 }
 
 .recharts-default-tooltip {
-  color: #f8fafc !important;
-  background-color: #0c1522 !important;
-  border-color: #475569 !important;
+  color: hsl(var(--foreground)) !important;
+  background-color: hsl(var(--card)) !important;
+  border-color: hsl(var(--border)) !important;
 }
 
 .recharts-tooltip-label,
@@ -70,10 +34,10 @@
 .recharts-tooltip-item-name,
 .recharts-tooltip-item-separator,
 .recharts-tooltip-item-value {
-  color: #f8fafc !important;
+  color: hsl(var(--foreground)) !important;
 }
 
 .recharts-cartesian-axis-tick-value,
 .recharts-pie-label-text {
-  fill: #e2e8f0 !important;
+  fill: hsl(var(--muted-foreground)) !important;
 }

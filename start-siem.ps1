@@ -51,11 +51,16 @@ if (-not $Neo4jCli) {
 $desktopConfigured = $StartNeo4jDesktop -or $Neo4jDbmsId -or (
     $Neo4jCli -and (Test-Path -LiteralPath $Neo4jDesktopExe -PathType Leaf)
 )
+$neo4jTask = Get-ScheduledTask -TaskName 'SIEM-ai Neo4j Desktop DBMS' -ErrorAction SilentlyContinue
 
 if (-not (Test-TcpPort '127.0.0.1' 7687)) {
     if ($Neo4jServiceName) {
         $neo4jService = Get-Service -Name $Neo4jServiceName
         if ($neo4jService.Status -ne 'Running') { Start-Service -Name $neo4jService.Name }
+    } elseif ($neo4jTask) {
+        if ($neo4jTask.State -ne 'Running') {
+            Start-ScheduledTask -TaskName $neo4jTask.TaskName
+        }
     } elseif ($desktopConfigured) {
         if (-not $Neo4jDesktopExe -or -not (Test-Path -LiteralPath $Neo4jDesktopExe -PathType Leaf)) {
             throw 'Set NEO4J_DESKTOP_EXE to the installed Neo4j Desktop executable.'
@@ -83,7 +88,7 @@ if (-not (Test-TcpPort '127.0.0.1' 7687)) {
         if ($LASTEXITCODE -ne 0) { throw "Neo4j Desktop could not start the configured DBMS (exit $LASTEXITCODE)." }
     }
 
-    if ($Neo4jServiceName -or $desktopConfigured) {
+    if ($Neo4jServiceName -or $neo4jTask -or $desktopConfigured) {
         $neo4jDeadline = (Get-Date).AddSeconds(60)
         while (-not (Test-TcpPort '127.0.0.1' 7687)) {
             if ((Get-Date) -ge $neo4jDeadline) { throw 'The configured Neo4j instance did not open Bolt.' }

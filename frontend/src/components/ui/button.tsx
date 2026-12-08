@@ -10,9 +10,9 @@ const buttonVariants = cva(
         default: "bg-purple-600 text-white shadow-lg shadow-purple-600/20 hover:bg-purple-500",
         gradient: "bg-gradient-to-r from-purple-600 to-indigo-600 text-white shadow-[0_0_15px_rgba(168,85,247,0.3)] hover:from-purple-500 hover:to-indigo-500",
         destructive: "bg-rose-500/10 text-rose-400 border border-rose-500/20 hover:bg-rose-500/20",
-        outline: "border border-[#1e1e2d] bg-[#121218] text-gray-200 hover:border-purple-500/40 hover:text-white hover:bg-[#181822]",
-        secondary: "bg-[#181822] text-gray-300 border border-[#232333] hover:text-white hover:bg-[#20202d]",
-        ghost: "text-gray-400 hover:text-white hover:bg-[#181822]",
+        outline: "border border-border bg-card text-foreground hover:border-purple-500/40 hover:text-white hover:bg-accent",
+        secondary: "bg-secondary text-secondary-foreground border border-border hover:text-white hover:bg-accent",
+        ghost: "text-muted-foreground hover:text-white hover:bg-accent",
       },
       size: {
         default: "h-9 px-4 py-2",

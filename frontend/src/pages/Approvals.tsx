@@ -12,7 +12,7 @@ import {
 const badge = (status: string) => status === "active" ? "bg-emerald-500/15 text-emerald-400"
   : status === "awaiting_approval" ? "bg-amber-500/15 text-amber-300"
     : status === "rejected" || status === "disabled" ? "bg-red-500/15 text-red-300"
-      : "bg-slate-500/15 text-slate-300";
+      : "bg-slate-500/15 text-muted-foreground";
 
 export default function Approvals() {
   const { data: pending, error, refresh: refreshPending } = useCachedQuery<PendingUser[]>("pending-users", listPendingUsers, { pollMs: 15000 });
@@ -88,22 +88,22 @@ export default function Approvals() {
     </header>
 
     {message && <div role="alert" className="rounded-md border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm text-red-500">{message}</div>}
-    {showAdminForm && <form onSubmit={(event) => void submitAdmin(event)} className="grid gap-3 rounded-xl border bg-card p-4 sm:grid-cols-2">
+    {showAdminForm && <form onSubmit={(event) => void submitAdmin(event)} className="grid gap-3 rounded-2xl border bg-card p-4 sm:grid-cols-2">
       <div className="sm:col-span-2"><h2 className="font-semibold">Create administrator account</h2><p className="text-xs text-muted-foreground">Credentials are hashed by the server. Admin role assignment is restricted to this admin-only action.</p></div>
-      <label className="space-y-1 text-sm">Username<input className="mt-1 block w-full rounded-md border bg-background px-3 py-2" value={adminForm.username} onChange={(e) => setAdminForm({ ...adminForm, username: e.target.value })} minLength={3} maxLength={32} required /></label>
-      <label className="space-y-1 text-sm">Email<input className="mt-1 block w-full rounded-md border bg-background px-3 py-2" type="email" value={adminForm.email} onChange={(e) => setAdminForm({ ...adminForm, email: e.target.value })} required /></label>
-      <label className="space-y-1 text-sm">Password<input className="mt-1 block w-full rounded-md border bg-background px-3 py-2" type="password" autoComplete="new-password" value={adminForm.password} onChange={(e) => setAdminForm({ ...adminForm, password: e.target.value })} minLength={12} maxLength={128} required /></label>
-      <label className="space-y-1 text-sm">Confirm password<input className="mt-1 block w-full rounded-md border bg-background px-3 py-2" type="password" autoComplete="new-password" value={adminForm.confirm_password} onChange={(e) => setAdminForm({ ...adminForm, confirm_password: e.target.value })} minLength={12} maxLength={128} required /></label>
+      <label className="space-y-1 text-sm">Username<input className="mt-1 block w-full rounded-md border bg-card px-3 py-2" value={adminForm.username} onChange={(e) => setAdminForm({ ...adminForm, username: e.target.value })} minLength={3} maxLength={32} required /></label>
+      <label className="space-y-1 text-sm">Email<input className="mt-1 block w-full rounded-md border bg-card px-3 py-2" type="email" value={adminForm.email} onChange={(e) => setAdminForm({ ...adminForm, email: e.target.value })} required /></label>
+      <label className="space-y-1 text-sm">Password<input className="mt-1 block w-full rounded-md border bg-card px-3 py-2" type="password" autoComplete="new-password" value={adminForm.password} onChange={(e) => setAdminForm({ ...adminForm, password: e.target.value })} minLength={12} maxLength={128} required /></label>
+      <label className="space-y-1 text-sm">Confirm password<input className="mt-1 block w-full rounded-md border bg-card px-3 py-2" type="password" autoComplete="new-password" value={adminForm.confirm_password} onChange={(e) => setAdminForm({ ...adminForm, confirm_password: e.target.value })} minLength={12} maxLength={128} required /></label>
       <div className="sm:col-span-2"><Button type="submit" disabled={busyId === -1}>{busyId === -1 ? "Creating…" : "Create admin"}</Button></div>
     </form>}
 
-    <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">{stats.map(([label, value, color]) => <div key={label} className="rounded-xl border bg-card px-4 py-3"><p className="text-sm text-muted-foreground">{label}</p><p className={`mt-1 text-2xl font-bold ${color}`}>{value}</p></div>)}</section>
+    <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">{stats.map(([label, value, color]) => <div key={label} className="rounded-2xl border bg-card px-4 py-3"><p className="text-sm text-muted-foreground">{label}</p><p className={`mt-1 text-2xl font-bold ${color}`}>{value}</p></div>)}</section>
 
-    <section className="space-y-3 rounded-xl border bg-card p-4">
+    <section className="space-y-3 rounded-2xl border bg-card p-4">
       <div className="flex flex-wrap items-center justify-between gap-3"><div><h2 className="text-lg font-semibold">User Directory</h2><p className="text-xs text-muted-foreground">Search accounts and manage access.</p></div>
-        <div className="flex flex-wrap gap-2"><input aria-label="Search users" placeholder="Search name or email" className="rounded-md border bg-background px-3 py-2 text-sm" value={search} onChange={(e) => setSearch(e.target.value)} />
-          <select aria-label="Filter by role" className="rounded-md border bg-background px-3 py-2 text-sm" value={roleFilter} onChange={(e) => setRoleFilter(e.target.value)}><option value="all">All roles</option><option value="user">User</option><option value="analyst">Analyst</option><option value="admin">Admin</option></select>
-          <select aria-label="Filter by status" className="rounded-md border bg-background px-3 py-2 text-sm" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}><option value="all">All statuses</option><option value="active">Active</option><option value="awaiting_approval">Pending approval</option><option value="disabled">Suspended</option><option value="rejected">Rejected</option></select>
+        <div className="flex flex-wrap gap-2"><input aria-label="Search users" placeholder="Search name or email" className="rounded-md border bg-card px-3 py-2 text-sm" value={search} onChange={(e) => setSearch(e.target.value)} />
+          <select aria-label="Filter by role" className="rounded-md border bg-card px-3 py-2 text-sm" value={roleFilter} onChange={(e) => setRoleFilter(e.target.value)}><option value="all">All roles</option><option value="user">User</option><option value="analyst">Analyst</option><option value="admin">Admin</option></select>
+          <select aria-label="Filter by status" className="rounded-md border bg-card px-3 py-2 text-sm" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}><option value="all">All statuses</option><option value="active">Active</option><option value="awaiting_approval">Pending approval</option><option value="disabled">Suspended</option><option value="rejected">Rejected</option></select>
         </div>
       </div>
       <div className="overflow-x-auto"><table className="w-full min-w-[780px] text-left text-sm"><thead><tr className="border-b text-xs uppercase tracking-wide text-muted-foreground"><th className="p-3">User</th><th className="p-3">Role</th><th className="p-3">Status</th><th className="p-3">Email verified</th><th className="p-3">Registered</th><th className="p-3">Action</th></tr></thead>
@@ -117,12 +117,12 @@ export default function Approvals() {
     </section>
 
     <section className="grid gap-4 xl:grid-cols-2">
-      <div className="space-y-3 rounded-xl border bg-card p-4"><div><h2 className="text-lg font-semibold">Analyst Approval</h2><p className="text-sm text-muted-foreground">Review verified registrations before granting access.</p></div>
+      <div className="space-y-3 rounded-2xl border bg-card p-4"><div><h2 className="text-lg font-semibold">Analyst Approval</h2><p className="text-sm text-muted-foreground">Review verified registrations before granting access.</p></div>
         {pending?.length === 0 && <p className="rounded-lg border p-5 text-center text-sm text-muted-foreground">No users are waiting for approval.</p>}
         {pending?.map((u) => <div key={u.id} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border p-3"><div className="min-w-0 text-sm"><p className="font-semibold">{u.username}{u.full_name ? ` · ${u.full_name}` : ""}</p><p className="truncate text-muted-foreground">{u.email}</p><p className="text-xs text-muted-foreground">Registered {u.created_at ? formatDateTime(u.created_at) : "—"}</p></div><div className="flex gap-2"><Button size="sm" disabled={busyId === u.id} onClick={() => void act(u, "approve")}>Approve</Button><Button size="sm" variant="outline" disabled={busyId === u.id} onClick={() => void act(u, "reject")}>Reject</Button></div></div>)}
         {Boolean(error) && <p className="text-sm text-muted-foreground">Approvals could not be loaded.</p>}
       </div>
-      <div className="space-y-3 rounded-xl border bg-card p-4"><div><h2 className="text-lg font-semibold">Analyst Role Review</h2><p className="text-sm text-muted-foreground">Existing verified analyst accounts can be converted after review.</p></div>
+      <div className="space-y-3 rounded-2xl border bg-card p-4"><div><h2 className="text-lg font-semibold">Analyst Role Review</h2><p className="text-sm text-muted-foreground">Existing verified analyst accounts can be converted after review.</p></div>
         {Boolean(candidatesError) && <p className="text-sm text-red-500">{toProblem(candidatesError).message}</p>}
         {candidates?.length === 0 && <p className="rounded-lg border p-5 text-center text-sm text-muted-foreground">No analyst accounts need review.</p>}
         {candidates?.map((c) => <div key={c.id} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border p-3"><div className="text-sm"><p className="font-semibold">{c.username}{c.full_name ? ` · ${c.full_name}` : ""}</p><p className="text-muted-foreground">{c.email}</p></div><Button size="sm" variant="outline" disabled={busyId === c.id} onClick={() => void convert(c)}>Convert to user</Button></div>)}

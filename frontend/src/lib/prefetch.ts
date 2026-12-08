@@ -1,5 +1,7 @@
 let started = false;
 
+export const preloadReports = () => import("@/pages/Reports");
+
 export function prefetchApp(): void {
   if (started) return;
   started = true;

@@ -41,7 +41,7 @@ const statusStyles: Record<AlertStatus, string> = {
   CONFIRMED_THREAT:
     "bg-red-500/15 text-red-300 border-red-500/30",
   FALSE_POSITIVE:
-    "bg-slate-500/15 text-slate-300 border-slate-500/30",
+    "bg-slate-500/15 text-muted-foreground border-slate-500/30",
   RESOLVED:
     "bg-emerald-500/15 text-emerald-300 border-emerald-500/30",
 };
@@ -241,11 +241,11 @@ export default function Alerts() {
     alert.status !== "RESOLVED";
 
   return (
-    <div className="relative min-h-screen space-y-6 bg-[#0f0e17] p-2 text-slate-100 sm:p-6">
+    <div className="relative min-h-screen space-y-6 p-2 text-foreground sm:p-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold tracking-tight">Alerts</h1>
-          <p className="mt-1 text-sm text-slate-400">
+          <p className="mt-1 text-sm text-muted-foreground">
             Security detections and AI-powered investigations
           </p>
         </div>
@@ -255,7 +255,7 @@ export default function Alerts() {
           size="sm"
           disabled={isLoading}
           onClick={() => void loadAlerts(true)}
-          className="gap-2 border-slate-700 bg-[#181722] text-slate-200 hover:bg-slate-800"
+          className="gap-2 border-border bg-card text-foreground hover:bg-accent"
         >
           <RefreshCw
             size={14}
@@ -300,61 +300,61 @@ export default function Alerts() {
       )}
 
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">
-        <Card className="flex flex-col justify-between border-slate-800 bg-[#181722] p-5">
-          <span className="text-sm text-slate-400">Total Alerts</span>
+        <Card className="flex flex-col justify-between border-border bg-card p-5">
+          <span className="text-sm text-muted-foreground">Total Alerts</span>
           <span className="mt-4 text-3xl font-bold">
             {isLoading ? "—" : alerts.length}
           </span>
-          <span className="mt-2 text-xs text-slate-500">
+          <span className="mt-2 text-xs text-muted-foreground">
             Retrieved from the backend
           </span>
         </Card>
 
-        <Card className="flex flex-col justify-between border-slate-800 bg-[#181722] p-5">
-          <span className="text-sm text-slate-400">High / Critical</span>
+        <Card className="flex flex-col justify-between border-border bg-card p-5">
+          <span className="text-sm text-muted-foreground">High / Critical</span>
           <span className="mt-4 text-3xl font-bold text-red-300">
             {isLoading ? "—" : highRiskCount}
           </span>
-          <span className="mt-2 text-xs text-slate-500">
+          <span className="mt-2 text-xs text-muted-foreground">
             Alerts with elevated severity
           </span>
         </Card>
 
-        <Card className="flex flex-col justify-between border-slate-800 bg-[#181722] p-5">
-          <span className="text-sm text-slate-400">Investigating</span>
+        <Card className="flex flex-col justify-between border-border bg-card p-5">
+          <span className="text-sm text-muted-foreground">Investigating</span>
           <span className="mt-4 text-3xl font-bold text-amber-300">
             {isLoading ? "—" : investigatingCount}
           </span>
-          <span className="mt-2 text-xs text-slate-500">
+          <span className="mt-2 text-xs text-muted-foreground">
             AI analysis may still be running
           </span>
         </Card>
 
-        <Card className="flex flex-col justify-between border-slate-800 bg-[#181722] p-5">
-          <span className="text-sm text-slate-400">Resolved Alerts</span>
+        <Card className="flex flex-col justify-between border-border bg-card p-5">
+          <span className="text-sm text-muted-foreground">Resolved Alerts</span>
           <span className="mt-4 text-3xl font-bold text-emerald-300">
             {isLoading ? "—" : resolvedCount}
           </span>
-          <span className="mt-2 text-xs text-slate-500">
+          <span className="mt-2 text-xs text-muted-foreground">
             Resolved in the current alert list
           </span>
         </Card>
       </div>
 
-      <Card className="overflow-hidden border-slate-800 bg-[#181722]">
-        <div className="border-b border-slate-800 p-4">
-          <h2 className="text-sm font-semibold text-slate-200">Recently uploaded files</h2>
-          <p className="mt-1 text-xs text-slate-400">Your upload history stays saved while you review these alerts.</p>
+      <Card className="overflow-hidden border-border bg-card">
+        <div className="border-b border-border p-4">
+          <h2 className="text-sm font-semibold text-foreground">Recently uploaded files</h2>
+          <p className="mt-1 text-xs text-muted-foreground">Your upload history stays saved while you review these alerts.</p>
         </div>
         {recentUploads.length === 0 ? (
-          <p className="p-4 text-sm text-slate-400">No uploaded files found.</p>
+          <p className="p-4 text-sm text-muted-foreground">No uploaded files found.</p>
         ) : (
-          <ul className="divide-y divide-slate-800">
+          <ul className="divide-y divide-border">
             {recentUploads.map((upload) => (
               <li key={upload.id} className="flex flex-wrap items-center gap-3 px-4 py-3">
                 <FileText size={16} className="shrink-0 text-purple-300" />
-                <span className="min-w-0 flex-1 truncate text-sm text-slate-200">{upload.filename || "uploaded-log"}</span>
-                <span className="text-xs text-slate-400">{upload.logs_parsed.toLocaleString()} logs · {upload.alerts_created.toLocaleString()} alerts · {upload.status}</span>
+                <span className="min-w-0 flex-1 truncate text-sm text-foreground">{upload.filename || "uploaded-log"}</span>
+                <span className="text-xs text-muted-foreground">{upload.logs_parsed.toLocaleString()} logs · {upload.alerts_created.toLocaleString()} alerts · {upload.status}</span>
               </li>
             ))}
           </ul>
@@ -365,36 +365,36 @@ export default function Alerts() {
         <div className="relative min-w-[240px] max-w-xl flex-1">
           <Search
             size={16}
-            className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400"
+            className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground"
           />
           <Input
             value={search}
             onChange={(event) => setSearch(event.target.value)}
             placeholder="Search alert, severity, IP, or AI findings..."
-            className="border-slate-800 bg-[#181722] pl-9 text-slate-100 placeholder:text-slate-500 focus-visible:ring-purple-500"
+            className="border-border bg-card pl-9 text-foreground placeholder:text-muted-foreground focus-visible:ring-purple-500"
           />
         </div>
-        <span className="text-sm text-slate-400">
+        <span className="text-sm text-muted-foreground">
           {filteredAlerts.length} result(s)
         </span>
       </div>
 
-      <Card className="overflow-hidden border-slate-800 bg-[#181722]">
-        <div className="border-b border-slate-800 p-4 text-sm font-semibold text-slate-300">
+      <Card className="overflow-hidden border-border bg-card">
+        <div className="border-b border-border p-4 text-sm font-semibold text-muted-foreground">
           Security Alerts
         </div>
 
         <Table>
           <TableHeader>
-            <TableRow className="border-slate-800 hover:bg-transparent">
-              <TableHead className="text-slate-400">Alert</TableHead>
-              <TableHead className="text-slate-400">Uploaded file</TableHead>
-              <TableHead className="text-slate-400">Severity</TableHead>
-              <TableHead className="text-slate-400">Risk Score</TableHead>
-              <TableHead className="text-slate-400">Source IP</TableHead>
-              <TableHead className="text-slate-400">Created</TableHead>
-              <TableHead className="text-slate-400">Status</TableHead>
-              <TableHead className="text-right text-slate-400">
+            <TableRow className="border-border hover:bg-transparent">
+              <TableHead className="text-muted-foreground">Alert</TableHead>
+              <TableHead className="text-muted-foreground">Uploaded file</TableHead>
+              <TableHead className="text-muted-foreground">Severity</TableHead>
+              <TableHead className="text-muted-foreground">Risk Score</TableHead>
+              <TableHead className="text-muted-foreground">Source IP</TableHead>
+              <TableHead className="text-muted-foreground">Created</TableHead>
+              <TableHead className="text-muted-foreground">Status</TableHead>
+              <TableHead className="text-right text-muted-foreground">
                 Actions
               </TableHead>
             </TableRow>
@@ -405,7 +405,7 @@ export default function Alerts() {
               <TableRow>
                 <TableCell
                   colSpan={8}
-                  className="py-16 text-center text-slate-400"
+                  className="py-16 text-center text-muted-foreground"
                 >
                   <Loader2 className="mx-auto mb-2 animate-spin" size={22} />
                   Loading alerts...
@@ -415,7 +415,7 @@ export default function Alerts() {
               <TableRow>
                 <TableCell
                   colSpan={8}
-                  className="py-16 text-center text-slate-500"
+                  className="py-16 text-center text-muted-foreground"
                 >
                   {search
                     ? "No alerts match your search."
@@ -426,7 +426,7 @@ export default function Alerts() {
               filteredAlerts.map((alert) => (
                 <TableRow
                   key={alert.id}
-                  className="cursor-pointer border-slate-800/80 transition-colors hover:bg-slate-800/40"
+                  className="cursor-pointer border-border transition-colors hover:bg-accent"
                   onClick={() => setSelectedAlert(alert)}
                 >
                   <TableCell>
@@ -435,10 +435,10 @@ export default function Alerts() {
                         <Shield size={15} />
                       </div>
                       <div className="min-w-0">
-                        <div className="line-clamp-2 font-medium text-slate-200">
+                        <div className="line-clamp-2 font-medium text-foreground">
                           {alert.rule_name || alert.alert_type}
                         </div>
-                        <div className="mt-1 text-xs text-slate-500">
+                        <div className="mt-1 text-xs text-muted-foreground">
                           ID {alert.id} · {alert.alert_type}
                         </div>
                       </div>
@@ -446,27 +446,27 @@ export default function Alerts() {
                   </TableCell>
 
                   <TableCell className="max-w-[200px]">
-                    <span className="flex items-center gap-2 truncate text-xs text-slate-300" title={alert.source_filename || "Filename unavailable"}>
+                    <span className="flex items-center gap-2 truncate text-xs text-muted-foreground" title={alert.source_filename || "Filename unavailable"}>
                       <FileText size={14} className="shrink-0 text-purple-300" />
                       <span className="truncate">{alert.source_filename || "—"}</span>
                     </span>
                   </TableCell>
 
                   <TableCell>
-                    <span className="rounded border border-slate-700 bg-slate-800/60 px-2 py-1 text-xs text-slate-200">
+                    <span className="rounded border border-border bg-card px-2 py-1 text-xs text-foreground">
                       {alert.severity}
                     </span>
                   </TableCell>
 
-                  <TableCell className="font-mono text-slate-300">
+                  <TableCell className="font-mono text-muted-foreground">
                     {Number(alert.risk_score).toFixed(1)}
                   </TableCell>
 
-                  <TableCell className="font-mono text-xs text-slate-300">
+                  <TableCell className="font-mono text-xs text-muted-foreground">
                     {alert.ip_address || "—"}
                   </TableCell>
 
-                  <TableCell className="text-xs text-slate-400">
+                  <TableCell className="text-xs text-muted-foreground">
                     {formatDate(alert.created_at)}
                   </TableCell>
 
@@ -520,7 +520,7 @@ export default function Alerts() {
                         size="icon"
                         variant="ghost"
                         aria-label={`View alert ${alert.id}`}
-                        className="h-8 w-8 text-slate-400 hover:text-white"
+                        className="h-8 w-8 text-muted-foreground hover:text-white"
                         onClick={() => setSelectedAlert(alert)}
                       >
                         <MoreHorizontal size={16} />
@@ -536,18 +536,18 @@ export default function Alerts() {
 
       {selectedAlert && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
           onMouseDown={(event) => {
             if (event.target === event.currentTarget) {
               closeAlert();
             }
           }}
         >
-          <div className="max-h-[90vh] w-full max-w-3xl overflow-hidden rounded-xl border border-slate-800 bg-[#181722] shadow-2xl">
-            <div className="flex items-center justify-between border-b border-slate-800 px-6 py-4">
+          <div className="max-h-[90vh] w-full max-w-3xl overflow-hidden rounded-2xl border border-border bg-card shadow-2xl">
+            <div className="flex items-center justify-between border-b border-border px-6 py-4">
               <div className="flex items-center gap-2">
                 <AlertTriangle className="text-purple-400" size={20} />
-                <h2 className="text-lg font-bold text-slate-100">
+                <h2 className="text-lg font-bold text-foreground">
                   Alert Details
                 </h2>
               </div>
@@ -555,7 +555,7 @@ export default function Alerts() {
                 size="icon"
                 variant="ghost"
                 aria-label="Close alert details"
-                className="h-8 w-8 text-slate-400 hover:text-white"
+                className="h-8 w-8 text-muted-foreground hover:text-white"
                 onClick={closeAlert}
               >
                 <X size={18} />
@@ -567,19 +567,19 @@ export default function Alerts() {
                 <div className="text-xs font-semibold uppercase tracking-wider text-purple-300">
                   {selectedAlert.alert_type}
                 </div>
-                <h3 className="mt-1 text-lg font-semibold text-slate-100">
+                <h3 className="mt-1 text-lg font-semibold text-foreground">
                   {selectedAlert.rule_name}
                 </h3>
                 {selectedAlert.description && (
-                  <p className="mt-2 text-sm leading-relaxed text-slate-400">
+                  <p className="mt-2 text-sm leading-relaxed text-muted-foreground">
                     {selectedAlert.description}
                   </p>
                 )}
               </div>
 
-              <div className="grid grid-cols-1 gap-3 rounded-lg border border-slate-800 bg-[#13121a] p-4 sm:grid-cols-3">
+              <div className="grid grid-cols-1 gap-3 rounded-lg border border-border bg-card p-4 sm:grid-cols-3">
                 <div>
-                  <span className="mb-1 block text-[11px] text-slate-400">
+                  <span className="mb-1 block text-[11px] text-muted-foreground">
                     Source IP
                   </span>
                   <span className="break-all font-mono text-sm text-purple-300">
@@ -587,60 +587,60 @@ export default function Alerts() {
                   </span>
                 </div>
                 <div>
-                  <span className="mb-1 block text-[11px] text-slate-400">
+                  <span className="mb-1 block text-[11px] text-muted-foreground">
                     Risk Score
                   </span>
-                  <span className="font-mono text-sm text-slate-200">
+                  <span className="font-mono text-sm text-foreground">
                     {selectedAlert.risk_score}
                   </span>
                 </div>
                 <div>
-                  <span className="mb-1 block text-[11px] text-slate-400">
+                  <span className="mb-1 block text-[11px] text-muted-foreground">
                     Confidence
                   </span>
-                  <span className="font-mono text-sm text-slate-200">
+                  <span className="font-mono text-sm text-foreground">
                     {selectedAlert.confidence}
                   </span>
                 </div>
                 <div>
-                  <span className="mb-1 block text-[11px] text-slate-400">
+                  <span className="mb-1 block text-[11px] text-muted-foreground">
                     Created
                   </span>
-                  <span className="text-xs text-slate-300">
+                  <span className="text-xs text-muted-foreground">
                     {formatDate(selectedAlert.created_at)}
                   </span>
                 </div>
                 <div>
-                  <span className="mb-1 block text-[11px] text-slate-400">
+                  <span className="mb-1 block text-[11px] text-muted-foreground">
                     Investigated By
                   </span>
-                  <span className="text-sm text-slate-300">
+                  <span className="text-sm text-muted-foreground">
                     {selectedAlert.investigated_by || "—"}
                   </span>
                 </div>
                 <div>
-                  <span className="mb-1 block text-[11px] text-slate-400">
+                  <span className="mb-1 block text-[11px] text-muted-foreground">
                     Investigation Started
                   </span>
-                  <span className="text-xs text-slate-300">
+                  <span className="text-xs text-muted-foreground">
                     {formatDate(selectedAlert.investigated_at)}
                   </span>
                 </div>
               </div>
 
               {selectedAlert.mitre_technique_id && (
-                <div className="rounded-lg border border-slate-800 p-4">
-                  <h4 className="mb-2 text-xs font-semibold uppercase tracking-wider text-slate-400">
+                <div className="rounded-lg border border-border p-4">
+                  <h4 className="mb-2 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
                     MITRE ATT&CK
                   </h4>
-                  <p className="text-sm text-slate-200">
+                  <p className="text-sm text-foreground">
                     {selectedAlert.mitre_technique_id}
                     {selectedAlert.mitre_technique_name
                       ? ` — ${selectedAlert.mitre_technique_name}`
                       : ""}
                   </p>
                   {selectedAlert.mitre_tactic && (
-                    <p className="mt-1 text-xs text-slate-400">
+                    <p className="mt-1 text-xs text-muted-foreground">
                       Tactic: {selectedAlert.mitre_tactic}
                     </p>
                   )}
@@ -669,11 +669,11 @@ export default function Alerts() {
                     </div>
                   </div>
                 ) : selectedAlert.investigation_reason ? (
-                  <pre className="whitespace-pre-wrap break-words rounded-lg border border-purple-500/20 bg-slate-900/70 p-4 font-sans text-sm leading-relaxed text-slate-200">
+                  <pre className="whitespace-pre-wrap break-words rounded-lg border border-purple-500/20 bg-card p-4 font-sans text-sm leading-relaxed text-foreground">
                     {selectedAlert.investigation_reason}
                   </pre>
                 ) : (
-                  <p className="rounded-lg border border-slate-800 bg-slate-900/50 p-4 text-sm text-slate-400">
+                  <p className="rounded-lg border border-border bg-card p-4 text-sm text-muted-foreground">
                     No investigation result has been saved yet. Click
                     Investigate to analyze the associated log and available
                     graph context.
@@ -682,9 +682,9 @@ export default function Alerts() {
               </div>
 
               {advice?.id === selectedAlert.id && (
-                <section aria-live="polite" className="rounded-lg border border-slate-700 p-3">
+                <section aria-live="polite" className="rounded-lg border border-border p-3">
                   <h3 className="text-sm font-semibold">AI review recommendations</h3>
-                  <p className="mt-2 whitespace-pre-wrap text-sm text-slate-300">{advice.analysis}</p>
+                  <p className="mt-2 whitespace-pre-wrap text-sm text-muted-foreground">{advice.analysis}</p>
                 </section>
               )}
 
@@ -700,7 +700,7 @@ export default function Alerts() {
               )}
             </div>
 
-            <div className="flex flex-wrap items-center justify-end gap-3 border-t border-slate-800 bg-[#13121a] px-6 py-4">
+            <div className="flex flex-wrap items-center justify-end gap-3 border-t border-border bg-card px-6 py-4">
               {canInvestigate(selectedAlert) && (
                 <Button
                   disabled={actionAlertId === selectedAlert.id}
@@ -730,7 +730,7 @@ export default function Alerts() {
 
               <Button
                 variant="outline"
-                className="border-slate-700 text-slate-300 hover:bg-slate-800"
+                className="border-border text-muted-foreground hover:bg-accent"
                 onClick={closeAlert}
               >
                 Close

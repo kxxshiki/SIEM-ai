@@ -1,12 +1,16 @@
 """Single, reconnectable Neo4j driver shared by all graph features."""
 
 import logging
+import os
+import socket
+import subprocess
 import threading
 import time
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit
 
-from neo4j import GraphDatabase, basic_auth
+from neo4j import GraphDatabase, Query, basic_auth
+from neo4j.exceptions import AuthError, Neo4jError, ServiceUnavailable, SessionExpired
 
 from app.config import settings
 
@@ -14,17 +18,43 @@ logger = logging.getLogger("siem.graph")
 DATABASE = settings.NEO4J_DATABASE or "neo4j"
 _driver = None
 _lock = threading.RLock()
+_probe_lock = threading.Lock()
 _last_check = 0.0
 _retry_after = 0.0
 _available = False
 _last_error: Optional[str] = None
 _last_success_at: Optional[float] = None
+_retry_delay = 0
 RETRY_SECONDS = 5
+MAX_RETRY_SECONDS = 30
+WINDOWS_TASK_NAME = "SIEM-ai Neo4j Desktop DBMS"
 
 
 def _uri_label() -> str:
     parsed = urlsplit(settings.NEO4J_URI)
     return f"{parsed.scheme}://{parsed.hostname or 'unset'}:{parsed.port or 7687}"
+
+
+def request_local_startup() -> None:
+    """Ask Windows to start the provisioned local instance, if installed."""
+    if os.name != "nt":
+        return
+    uri = urlsplit(settings.NEO4J_URI)
+    if uri.scheme != "bolt" or uri.hostname not in {"127.0.0.1", "localhost"} or (uri.port or 7687) != 7687:
+        return
+    try:
+        with socket.create_connection((uri.hostname, 7687), timeout=1):
+            return
+    except OSError:
+        pass
+    try:
+        subprocess.run(
+            [os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "schtasks.exe"),
+             "/Run", "/TN", WINDOWS_TASK_NAME],
+            capture_output=True, timeout=5, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        logger.warning("Could not request the Windows Neo4j startup task.")
 
 
 def get_driver():
@@ -41,7 +71,9 @@ def get_driver():
                 settings.NEO4J_URI,
                 auth=basic_auth(settings.NEO4J_USER, settings.NEO4J_PASSWORD),
                 max_connection_pool_size=20,
+                connection_timeout=5,
                 connection_acquisition_timeout=10,
+                max_transaction_retry_time=5,
             )
             return _driver
         except Exception as exc:
@@ -52,9 +84,9 @@ def get_driver():
 
 def check_connectivity(force: bool = False) -> bool:
     """Check Bolt and allow retries after outages without rebuilding the driver."""
-    global _last_check, _retry_after, _available, _last_error, _last_success_at
-    now = time.monotonic()
-    with _lock:
+    global _last_check, _retry_after, _available, _last_error, _last_success_at, _retry_delay
+    with _probe_lock:
+        now = time.monotonic()
         if not force and now < _retry_after:
             return _available
         if not force and _available and now - _last_check < RETRY_SECONDS:
@@ -66,18 +98,24 @@ def check_connectivity(force: bool = False) -> bool:
             _retry_after = now + RETRY_SECONDS
             return False
         try:
-            driver.verify_connectivity()
+            with driver.session(database=DATABASE) as session:
+                session.run(Query("RETURN 1", timeout=20)).consume()
             _available = True
             _last_error = None
             _last_check = now
             _retry_after = 0.0
+            _retry_delay = 0
             _last_success_at = time.time()
             return True
         except Exception as exc:
+            if _available and _last_check > now:
+                return True  # A concurrent query already confirmed connectivity.
             _available = False
             _last_check = now
-            _retry_after = now + RETRY_SECONDS
-            _last_error = f"{type(exc).__name__}: {str(exc).splitlines()[0][:240]}"
+            _retry_delay = min(MAX_RETRY_SECONDS, max(RETRY_SECONDS, _retry_delay * 2))
+            _retry_after = time.monotonic() + _retry_delay
+            detail = str(exc).partition("\n")[0][:240]
+            _last_error = f"{type(exc).__name__}: {detail}"
             logger.warning("Neo4j is unavailable at %s: %s", _uri_label(), _last_error)
             return False
 
@@ -86,10 +124,13 @@ def is_available() -> bool:
     return check_connectivity()
 
 
-def status() -> dict[str, Any]:
-    available = check_connectivity(force=True)
+def status(probe: bool = True) -> dict[str, Any]:
+    if probe:
+        check_connectivity()
+    available = _available
     return {
         "available": available,
+        "checked": bool(_last_check or _last_success_at),
         "message": "Connected to Neo4j" if available else (_last_error or "Neo4j is unavailable."),
         "uri": _uri_label(),
         "database": DATABASE,
@@ -97,54 +138,65 @@ def status() -> dict[str, Any]:
     }
 
 
+def _record_success() -> None:
+    global _available, _last_error, _retry_after, _last_check, _last_success_at, _retry_delay
+    with _lock:
+        _available, _last_error, _retry_after, _retry_delay = True, None, 0.0, 0
+        _last_check = time.monotonic()
+        _last_success_at = time.time()
+
+
+def _record_query_failure(exc: Exception) -> str:
+    global _available, _last_error, _retry_after
+    message = str(exc).partition("\n")[0][:240]
+    detail = f"{type(exc).__name__}: {message}"
+    unavailable = isinstance(exc, (AuthError, ServiceUnavailable, SessionExpired)) or (
+        isinstance(exc, Neo4jError) and (exc.code or "").endswith((".DatabaseNotFound", ".DatabaseUnavailable"))
+    )
+    if unavailable:
+        with _lock:
+            _available = False
+            _last_error = detail
+            _retry_after = time.monotonic() + RETRY_SECONDS
+    return detail
+
+
 def run_write(query: str, params: Optional[Dict[str, Any]] = None) -> bool:
-    global _available, _last_error, _retry_after, _last_success_at
     driver = get_driver()
     if driver is None:
         return False
     try:
         with driver.session(database=DATABASE) as session:
             session.execute_write(lambda tx: tx.run(query, params or {}).consume())
-        with _lock:
-            _available, _last_error, _retry_after = True, None, 0.0
-            _last_success_at = time.time()
+        _record_success()
         return True
     except Exception as exc:
-        with _lock:
-            _available = False
-            _last_error = f"{type(exc).__name__}: {str(exc).splitlines()[0][:240]}"
-            _retry_after = time.monotonic() + RETRY_SECONDS
-        logger.warning("Neo4j write failed: %s", _last_error)
+        logger.warning("Neo4j write failed: %s", _record_query_failure(exc))
         return False
 
 
 def run_read(query: str, params: Optional[Dict[str, Any]] = None) -> Optional[List[Dict[str, Any]]]:
-    global _available, _last_error, _retry_after, _last_success_at
     driver = get_driver()
     if driver is None:
         return None
     try:
         with driver.session(database=DATABASE) as session:
             result = session.execute_read(lambda tx: list(tx.run(query, params or {}).data()))
-        with _lock:
-            _available, _last_error, _retry_after = True, None, 0.0
-            _last_success_at = time.time()
+        _record_success()
         return result
     except Exception as exc:
-        with _lock:
-            _available = False
-            _last_error = f"{type(exc).__name__}: {str(exc).splitlines()[0][:240]}"
-            _retry_after = time.monotonic() + RETRY_SECONDS
-        logger.warning("Neo4j read failed: %s", _last_error)
+        logger.warning("Neo4j read failed: %s", _record_query_failure(exc))
         return None
 
 
 def close_driver() -> None:
-    global _driver, _available, _last_error, _last_check, _retry_after
-    with _lock:
+    global _driver, _available, _last_error, _last_check, _retry_after, _retry_delay, _last_success_at
+    with _probe_lock, _lock:
         driver, _driver = _driver, None
         _available = False
         _last_error = None
         _last_check = _retry_after = 0.0
+        _retry_delay = 0
+        _last_success_at = None
     if driver is not None:
         driver.close()

@@ -1,4 +1,4 @@
-import { Suspense, useState } from "react";
+import { Suspense, useEffect, useState } from "react";
 import { NavLink, Outlet, useNavigate } from "react-router-dom";
 import {
   Bell, BrainCircuit, CheckCircle2, FileText, LayoutDashboard, LogOut, Menu,
@@ -10,6 +10,8 @@ import PageSkeleton from "@/components/PageSkeleton";
 import SpamAlertNotice, { useSpamAlerts } from "@/components/SpamAlertNotice";
 import { useAuth } from "@/context/AuthContext";
 import { cn } from "@/lib/utils";
+import { preloadReports } from "@/lib/prefetch";
+import { startUploadQueue, useUploadQueue } from "@/lib/uploadQueue";
 
 interface NavItem {
   to: string;
@@ -20,8 +22,8 @@ interface NavItem {
 
 const USER_NAV_ITEMS: NavItem[] = [
   { to: "/", label: "Dashboard", icon: LayoutDashboard, end: true },
-  { to: "/alerts", label: "Security Alerts", icon: Bell, end: false },
   { to: "/upload-logs", label: "Upload Logs", icon: Upload, end: false },
+  { to: "/alerts", label: "Security Alerts", icon: Bell, end: false },
   { to: "/spam", label: "Spam", icon: MailWarning, end: false },
   { to: "/reports", label: "Reports", icon: FileText, end: false },
   { to: "/threat-graph", label: "Graph Visualisation", icon: Network, end: false },
@@ -56,6 +58,11 @@ export default function AppLayout() {
       ]
     : user?.role === "analyst" ? STAFF_NAV_ITEMS : USER_NAV_ITEMS;
   const spam = useSpamAlerts(user);
+  const transferring = useUploadQueue().filter((file) => file.state === "queued" || file.state === "uploading").length;
+  useEffect(() => {
+    if (user?.role === "admin") void preloadReports().catch(() => undefined);
+  }, [user?.role]);
+  useEffect(() => { startUploadQueue(); }, [user?.username, user?.role]);
 
   const handleLogout = () => {
     logout();
@@ -65,7 +72,7 @@ export default function AppLayout() {
   return (
     <div className="min-h-screen">
       {/* Top bar */}
-      <header className="fixed inset-x-0 top-0 z-40 flex h-14 items-center gap-3 border-b bg-card/95 px-4">
+      <header className="fixed inset-x-0 top-0 z-40 flex h-14 items-center gap-3 border-b bg-card px-4">
         <button
           type="button"
           aria-label="Toggle menu"
@@ -84,6 +91,10 @@ export default function AppLayout() {
 
         <div className="flex-1" />
 
+        {transferring > 0 && <NavLink to="/upload-logs" className="inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-xs text-primary" aria-label={`View upload queue, ${transferring} files`}>
+          <Upload size={14} aria-hidden="true" /><span>{transferring}</span>
+        </NavLink>}
+
         <div className="hidden items-center gap-2 text-xs text-muted-foreground sm:flex">
           <span className="relative flex h-2 w-2">
             <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-green-500 opacity-60" />
@@ -92,7 +103,7 @@ export default function AppLayout() {
           Live
         </div>
 
-        <div className="flex items-center gap-2 rounded-md border bg-background px-2.5 py-1">
+        <div className="flex items-center gap-2 rounded-md border bg-card px-2.5 py-1">
           <div className="flex h-6 w-6 items-center justify-center rounded-full bg-gradient-to-br from-primary to-brand-purple text-[11px] font-bold text-white">
             {user?.username?.[0]?.toUpperCase()}
           </div>
@@ -128,6 +139,8 @@ export default function AppLayout() {
               key={to}
               to={to}
               end={end}
+              onPointerEnter={to === "/reports" ? () => { void preloadReports().catch(() => undefined); } : undefined}
+              onFocus={to === "/reports" ? () => { void preloadReports().catch(() => undefined); } : undefined}
               onClick={() => setOpen(false)}
               className={({ isActive }) =>
                 cn(
@@ -157,7 +170,7 @@ export default function AppLayout() {
 
       {/* Page content */}
       <main className="pt-14">
-        <div className="mx-auto w-full max-w-[1400px] px-4 py-6 sm:px-6">
+        <div className={cn("mx-auto w-full min-w-0 px-4 py-6 sm:px-6", user?.role === "analyst" ? "max-w-[1400px]" : "min-h-[calc(100vh-3.5rem)]")}>
           <Suspense fallback={<PageSkeleton />}>
             <Outlet context={spam} />
           </Suspense>
@@ -173,7 +186,7 @@ export default function AppLayout() {
       )}
 
       {showWelcome && (
-        <div className="fixed inset-0 z-[100] grid place-items-center bg-slate-950/80 p-5 backdrop-blur-lg">
+        <div className="fixed inset-0 z-[100] grid place-items-center bg-black/70 p-5">
           <section
             role="dialog"
             aria-modal="true"
@@ -184,12 +197,12 @@ export default function AppLayout() {
             <div className="mx-auto mb-5 flex h-24 w-24 items-center justify-center rounded-full border-[5px] border-cyan-400 text-cyan-300 shadow-[0_0_42px_rgba(34,211,238,0.28)]">
               <CheckCircle2 size={52} strokeWidth={2.4} aria-hidden="true" />
             </div>
-            <div className="rounded-2xl border border-purple-400/20 bg-[#0b1020]/95 px-7 py-8 shadow-[0_24px_80px_rgba(0,0,0,0.55)] sm:px-10">
+            <div className="rounded-2xl border border-purple-400/20 bg-card px-7 py-8 shadow-[0_24px_80px_rgba(0,0,0,0.55)] sm:px-10">
               <p className="text-xs font-bold uppercase tracking-[0.24em] text-cyan-300">SIEM AI · Welcome</p>
               <h1 id="welcome-title" className="mt-4 text-3xl font-bold tracking-tight text-white sm:text-4xl">
                 Secured the spot
               </h1>
-              <p id="welcome-description" className="mx-auto mt-4 max-w-md text-base leading-relaxed text-slate-300 sm:text-lg">
+              <p id="welcome-description" className="mx-auto mt-4 max-w-md text-base leading-relaxed text-muted-foreground sm:text-lg">
                 All systems green. Let&apos;s get to work, Admin.
               </p>
               <button

@@ -20,7 +20,7 @@ const META: Record<string, { label: string; className: string }> = {
   },
   FALSE_POSITIVE: {
     label: "False positive",
-    className: "bg-slate-500/10 text-slate-600 dark:text-slate-400 border-slate-500/30",
+    className: "bg-slate-500/10 text-slate-600 dark:text-muted-foreground border-slate-500/30",
   },
   RESOLVED: { label: "Resolved", className: "bg-green-500/10 text-green-600 dark:text-green-400 border-green-500/30" },
 };
