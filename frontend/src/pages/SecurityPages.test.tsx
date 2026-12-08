@@ -131,7 +131,8 @@ it("keeps the regular user navigation focused on their portal features", async (
   expect(screen.queryByRole("link", { name: "User Management" })).not.toBeInTheDocument();
 });
 
-it.each(["user", "admin"])("holds an injected spam notification until the %s opens Spam Alerts", async (role) => {
+it("keeps the existing admin spam popup separate from User Portal notifications", async () => {
+  const role = "admin";
   mocks.role = role;
   const storageKey = `siem-reviewed-spam:${role}:undefined`;
   localStorage.removeItem(storageKey);
@@ -185,49 +186,71 @@ it("shows a queued admin upload and refreshes its processing status", async () =
   expect(await within(progress).findByText("completed", {}, { timeout: 3000 })).toBeVisible();
 });
 
-it("filters notifications and remembers read state after opening a linked alert", async () => {
-  const key = "siem-notification-reads:undefined";
-  localStorage.removeItem(key);
-  const alert = {
-    id: 35, alert_type: "Brute Force Attempt", severity: "critical", status: "RESOLVED",
-    description: "Repeated sign-in failures.", created_at: "2026-12-07T10:00:00Z",
-    investigated_at: "2026-12-07T10:01:00Z", investigation_result: "Correlated failures",
-    resolved_at: "2026-12-07T10:02:00Z", risk_score: 90, confidence: 0.9, rule_name: "signature_match",
+it("streams notifications, highlights the linked row, and persists explicit read actions", async () => {
+  const critical = {
+    id: 35, kind: "alert", category: "Security", title: "Critical alerts detected", severity: "critical",
+    description: "Analysis detected a critical alert.", timestamp: "2026-12-07T10:00:00Z",
+    to: "/alerts?alert=35", action: "View alert", read: false,
   };
-  mocks.get.mockImplementation((url: string) => Promise.resolve({ data: url === "/alerts" ? { alerts: [alert] } : [
-    { id: 20, filename: "access.log", status: "completed", created_at: "2026-12-07T09:00:00Z", logs_parsed: 50, alerts_created: 1 },
-  ] }));
-  mocks.getAlerts.mockResolvedValue([alert]);
-  mocks.getAlertById.mockResolvedValue(alert);
-  const renderFeed = () => render(<MemoryRouter initialEntries={["/notifications"]}>
-    <Routes>
+  const ordinary = { ...critical, id: 34, title: "Log analysis completed", kind: "upload", category: "System", severity: null };
+  let items = [ordinary];
+  const dismissed = new Set<number>();
+  const snapshot = () => ({
+    items, unread_count: items.filter((item) => !item.read).length, next_before: null,
+    popup: items.find((item) => !item.read && !dismissed.has(item.id)) ?? null,
+  });
+  let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
+  vi.stubGlobal("fetch", vi.fn(async () => new Response(new ReadableStream<Uint8Array>({
+    start(controller) { stream = controller; },
+  }))));
+  localStorage.setItem("siem-token", "test-notification-token");
+  mocks.get.mockImplementation(async (url: string) => ({ data: url === "/notifications" ? snapshot() : { alerts: [] } }));
+  mocks.post.mockImplementation(async (url: string) => {
+    if (url.endsWith("/dismiss")) dismissed.add(Number(url.split("/")[2]));
+    if (url.endsWith("/read")) items = items.map((item) => item.id === Number(url.split("/")[2]) ? { ...item, read: true } : item);
+    if (url.endsWith("/read-all")) items = items.map((item) => ({ ...item, read: true }));
+    return {};
+  });
+  const renderPortal = (path = "/") => render(<MemoryRouter initialEntries={[path]}>
+    <Routes><Route element={<AppLayout />}>
+      <Route index element={<p>Workspace</p>} />
       <Route path="/notifications" element={<Notifications />} />
-      <Route path="/alerts" element={<Alerts />} />
-    </Routes>
+    </Route></Routes>
   </MemoryRouter>);
+
   try {
-    const page = renderFeed();
-    expect(await screen.findByText("4 unread")).toBeVisible();
-    await userEvent.click(screen.getByRole("button", { name: "System" }));
-    expect(screen.getByText("Log analysis completed")).toBeVisible();
-    expect(screen.queryByText("Security alert resolved")).not.toBeInTheDocument();
-    await userEvent.click(screen.getByRole("button", { name: "Security" }));
-    expect(screen.getByText("Investigation completed")).toBeVisible();
-    await userEvent.click(screen.getByRole("button", { name: "Filter by severity" }));
-    await userEvent.selectOptions(screen.getByLabelText("Severity"), "critical");
-    await userEvent.click(screen.getByRole("link", { name: "View alert" }));
-    expect(await screen.findByRole("button", { name: "Close alert details" })).toBeVisible();
-    expect(mocks.getAlertById).toHaveBeenCalledWith("35");
+    const page = renderPortal();
+    const popup = await screen.findByRole("complementary", { name: "New notification" });
+    await userEvent.click(within(popup).getByRole("button", { name: "Dismiss popup" }));
+    await waitFor(() => expect(screen.queryByRole("complementary", { name: "New notification" })).not.toBeInTheDocument());
+    expect(mocks.post).toHaveBeenCalledWith("/notifications/34/dismiss");
+    expect(items[0].read).toBe(false);
+    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+    items = [critical, ordinary];
+    stream?.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(snapshot())}\n\n`));
+    const newPopup = await screen.findByRole("complementary", { name: "New notification" });
+    expect(within(newPopup).getByText(critical.title)).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: /Toggle menu/ }));
+    const navLink = screen.getByRole("link", { name: /Notifications/ });
+    expect(navLink).toHaveClass("font-semibold");
+    expect(within(navLink).getByLabelText("2 unread notifications")).toBeVisible();
+    await userEvent.click(within(newPopup).getByRole("link"));
+    const heading = await screen.findByRole("heading", { name: critical.title });
+    expect(heading.closest("li")).toHaveClass("ring-1");
+    expect(screen.getByText("2 unread")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Mark Critical alerts detected as read" }));
+    expect(await screen.findByText("1 unread")).toBeVisible();
 
     page.unmount();
-    renderFeed();
-    expect(await screen.findByText("3 unread")).toBeVisible();
-    await userEvent.click(screen.getByRole("button", { name: /^Unread$/ }));
-    expect(screen.queryByText("Repeated sign-in failures.")).not.toBeInTheDocument();
+    renderPortal("/notifications");
+    expect(await screen.findByText("1 unread")).toBeVisible();
+    await userEvent.click(screen.getByRole("button", { name: "Unread" }));
+    expect(screen.queryByRole("heading", { name: critical.title })).not.toBeInTheDocument();
     await userEvent.click(screen.getByRole("button", { name: "Mark all as read" }));
-    expect(screen.getByText("No notifications match these filters.")).toBeVisible();
+    expect(await screen.findByText("No notifications match these filters.")).toBeVisible();
   } finally {
-    localStorage.removeItem(key);
+    vi.unstubAllGlobals();
+    localStorage.removeItem("siem-token");
   }
 });
 

@@ -37,6 +37,7 @@ from app.services.log_parser_service import parse_file_content
 from app.services.log_processing_service import MAX_FILES_PER_BATCH
 from app.services.normalization_service import normalize
 from app.services import rule_engine_service, ml_service, upload_worker
+from app.services.notifications import register_batch
 from app.services.alert_investigation_service import investigate_alerts_batch
 
 router = APIRouter(prefix="/logs", tags=["Logs"])
@@ -272,11 +273,12 @@ def _queue_uploads(files: list[UploadFile], db: Session, user: User, background_
                 }
                 for key, result in duplicates:
                     result["upload_id"] = existing.get(key, 0)
-            db.commit()
             logger.info("Staged upload batch files=%s queued=%s staging=%.3fs database=%.3fs",
                         len(files), len(jobs), staged_at - started, time.perf_counter() - staged_at)
-            cleanup_paths.difference_update(path for _, path, _, _ in jobs)
+        register_batch(db, user, [job[0] for job in jobs], sum(result["status"] == "failed" for result in results))
+        db.commit()
         if jobs:
+            cleanup_paths.difference_update(path for _, path, _, _ in jobs)
             background_tasks.add_task(upload_worker.enqueue, jobs)
         return results
     finally:
@@ -556,6 +558,11 @@ async def upload_logs(
         total_alerts,
         total_seconds,
     )
+
+    register_batch(db, current_user, [
+        item["upload_id"] for item in file_results if item.get("upload_id") and item["status"] != "duplicate"
+    ], sum(item["status"] != "duplicate" and not item.get("upload_id") for item in file_results), finished=True)
+    db.commit()
 
     if total_saved == 0 and not any(item["status"] == "duplicate" for item in file_results):
         raise HTTPException(

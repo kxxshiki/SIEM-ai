@@ -11,8 +11,10 @@ from app.core.scope import DataScope, get_data_scope
 from app.core.security import require_admin
 from app.api.deps import get_db, get_current_user
 from app.models.alert import Alert
+from app.models.notification import Notification
+from app.models.upload import Upload
 from app.ml.models.audit_log import AuditLog
-from app.ml.models.user import User
+from app.ml.models.user import User, UserRole
 from app.schemas.alert import (
     AlertListResponse,
     AlertAction,
@@ -21,6 +23,7 @@ from app.schemas.alert import (
 )
 from app.services.ai_investigation import InvestigationResult, investigate
 from app.services import graph_sync_worker
+from app.services.notifications import record_ai_result, record_alert_event
 
 router = APIRouter(
     prefix="/alerts",
@@ -123,6 +126,16 @@ def get_alert_by_id(
 ):
     alert = _scoped_alert(db, alert_id, scope)
 
+    if alert is None and current_user.role == UserRole.user:
+        has_notice = db.query(Notification.id).filter(
+            Notification.user_id == current_user.id,
+            Notification.destination == f"/alerts?alert={alert_id}",
+        ).first()
+        if has_notice:
+            alert = db.query(Alert).join(Upload, Upload.id == Alert.upload_id).filter(
+                Alert.id == alert_id, Upload.username == current_user.username,
+            ).first()
+
     if alert is None:
         raise HTTPException(
             status_code=404,
@@ -146,7 +159,9 @@ def investigate_alert(
     current_user: User = Depends(get_current_user),
     scope: DataScope = Depends(get_data_scope),
 ):
-    return investigate(db, scope, current_user.id, alert_id=alert_id)
+    result = investigate(db, scope, current_user.id, alert_id=alert_id)
+    record_ai_result(db, current_user, "overview", alert_id, result)
+    return result
 
 
 @router.put("/{alert_id}/action", response_model=AlertOut)
@@ -188,6 +203,8 @@ def take_action(
 
     if new_status == AlertStatus.RESOLVED.value:
         alert.resolved_at = datetime.now(timezone.utc)
+        record_alert_event(db, alert, "resolved", "resolved", "Security alert resolved",
+                           f"{alert.alert_type} was marked resolved.")
 
     db.add(
         AuditLog(

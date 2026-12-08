@@ -7,7 +7,9 @@ import threading
 from app.services.log_processing_service import process_uploaded_logs_batch
 from app.db.postgres import SessionLocal
 from app.models.upload import Upload
-from sqlalchemy import update
+from app.ml.models.user import User, UserRole
+from app.services.notifications import reconcile_batches
+from sqlalchemy import select, update
 
 logger = logging.getLogger("siem.upload")
 _jobs: queue.Queue = queue.Queue(maxsize=40)
@@ -24,6 +26,11 @@ def _run() -> None:
             if job is _STOP:
                 return
             process_uploaded_logs_batch(job)
+            with SessionLocal() as db:
+                owner = db.scalar(select(User.id).join(Upload, Upload.username == User.username)
+                                  .where(Upload.id == job[0][0], User.role == UserRole.user))
+                if owner is not None:
+                    reconcile_batches(db, owner)
         except Exception:
             logger.exception("Upload worker failed")
         finally:

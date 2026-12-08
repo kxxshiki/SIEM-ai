@@ -8,6 +8,8 @@ import {
 import Brand from "@/components/Brand";
 import PageSkeleton from "@/components/PageSkeleton";
 import SpamAlertNotice, { useSpamAlerts } from "@/components/SpamAlertNotice";
+import NotificationPopup from "@/components/NotificationPopup";
+import { NotificationProvider, useNotifications } from "@/context/NotificationContext";
 import { useAuth } from "@/context/AuthContext";
 import { cn } from "@/lib/utils";
 import { preloadReports } from "@/lib/prefetch";
@@ -43,8 +45,18 @@ const STAFF_NAV_ITEMS: NavItem[] = [
 ];
 
 export default function AppLayout() {
+  const { user } = useAuth();
+  return (
+    <NotificationProvider key={`${user?.role}:${user?.username}`} enabled={user?.role === "user"}>
+      <PortalLayout />
+    </NotificationProvider>
+  );
+}
+
+function PortalLayout() {
   const [open, setOpen] = useState(false);
   const { user, logout, showWelcome, dismissWelcome } = useAuth();
+  const { unread } = useNotifications();
   const navigate = useNavigate();
   const navItems = user?.role === "admin"
     ? [{ ...STAFF_NAV_ITEMS[0], to: "/admin/dashboard", end: false },
@@ -77,9 +89,12 @@ export default function AppLayout() {
           type="button"
           aria-label="Toggle menu"
           onClick={() => setOpen((o) => !o)}
-          className="rounded-md p-2 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
+          className="relative rounded-md p-2 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground"
         >
           <Menu size={20} />
+          {unread > 0 && <span className="absolute right-1.5 top-1.5 size-2 rounded-full bg-brand-purple">
+            <span className="sr-only">{unread} unread notifications</span>
+          </span>}
         </button>
 
         <div className="flex items-center gap-2">
@@ -145,7 +160,7 @@ export default function AppLayout() {
               className={({ isActive }) =>
                 cn(
                   "flex items-center gap-3 rounded-lg px-3 py-2.5 text-sm transition-colors",
-                  isActive
+                  isActive || (to === "/notifications" && unread > 0)
                     ? "bg-primary/10 font-semibold text-primary"
                     : "text-muted-foreground hover:bg-accent hover:text-foreground"
                 )
@@ -153,6 +168,10 @@ export default function AppLayout() {
             >
               <Icon size={16} aria-hidden="true" />
               {label}
+              {to === "/notifications" && unread > 0 && (
+                <span className="ml-auto rounded-full bg-primary/20 px-2 py-0.5 text-xs text-brand-purple"
+                      aria-label={`${unread} unread notifications`}>{unread}</span>
+              )}
             </NavLink>
           ))}
         </nav>
@@ -177,7 +196,8 @@ export default function AppLayout() {
         </div>
       </main>
 
-      {!showWelcome && spam.unread.length > 0 && (
+      {!showWelcome && user?.role === "user" && <NotificationPopup onOpen={() => setOpen(false)} />}
+      {!showWelcome && user?.role === "admin" && spam.unread.length > 0 && (
         <SpamAlertNotice count={spam.unread.length} onReview={() => {
           const latest = spam.unread[0];
           spam.acknowledge();

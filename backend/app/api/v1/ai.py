@@ -8,6 +8,7 @@ from app.core.security import get_current_user, require_staff
 from app.db.postgres import get_db
 from app.ml.models.user import User, UserRole
 from app.services.ai_investigation import Focus, InvestigationResult, investigate, provider_details
+from app.services.notifications import record_ai_result
 
 router = APIRouter(prefix="/ai", tags=["AI"])
 
@@ -36,4 +37,6 @@ def assistant(payload: AnalysisRequest, user: User = Depends(get_current_user), 
               db: Session = Depends(get_db)):
     if user.role != UserRole.user or scope.unrestricted:
         raise HTTPException(403, "The User Portal assistant requires a user account.")
-    return investigate(db, scope, user.id, payload.focus, payload.alert_id)
+    result = investigate(db, scope, user.id, payload.focus, payload.alert_id)
+    record_ai_result(db, user, payload.focus, payload.alert_id, result)
+    return result
