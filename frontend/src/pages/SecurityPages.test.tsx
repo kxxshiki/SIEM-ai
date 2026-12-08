@@ -18,7 +18,6 @@ import AdminFeedback from "./AdminFeedback";
 const mocks = vi.hoisted(() => ({
   get: vi.fn(), post: vi.fn(), patch: vi.fn(), role: "user", getAlerts: vi.fn(), getAlertById: vi.fn(), investigateAlert: vi.fn(),
   listPendingUsers: vi.fn(), listManagedUsers: vi.fn(), approveUser: vi.fn(),
-  listAdminAuditLog: vi.fn(), listAnalystRoleCandidates: vi.fn(),
   deleteManagedUser: vi.fn(),
 }));
 
@@ -31,8 +30,7 @@ vi.mock("@/api/alertsApi", () => ({ alertsApi: { getAlerts: mocks.getAlerts, get
 vi.mock("@/lib/authApi", async (original) => ({
   ...await original<typeof import("@/lib/authApi")>(),
   listPendingUsers: mocks.listPendingUsers, listManagedUsers: mocks.listManagedUsers,
-  approveUser: mocks.approveUser, listAdminAuditLog: mocks.listAdminAuditLog,
-  listAnalystRoleCandidates: mocks.listAnalystRoleCandidates,
+  approveUser: mocks.approveUser,
   deleteManagedUser: mocks.deleteManagedUser,
 }));
 
@@ -41,10 +39,12 @@ beforeEach(() => {
   clearQueryCache();
   discardUploadQueue();
   mocks.role = "user";
-  mocks.get.mockResolvedValue({ data: [] });
+  mocks.get.mockImplementation(async (path: string) => ({
+    data: path === "/auth/admin/audit-log/page"
+      ? { events: [], authentication: [], modules: [], has_more: false }
+      : [],
+  }));
   mocks.listManagedUsers.mockResolvedValue([]);
-  mocks.listAdminAuditLog.mockResolvedValue([]);
-  mocks.listAnalystRoleCandidates.mockResolvedValue([]);
 });
 
 it("shows the dashboard's empty state from a genuine empty summary shape", async () => {
@@ -178,7 +178,7 @@ it("shows a queued admin upload and refreshes its processing status", async () =
     return Promise.resolve({ data: { file_results: [{ upload_id: 24, filename: "access.log", size_bytes: 17, status: "queued" }] } });
   });
   const { container } = render(<UploadLogs />);
-  await screen.findByText("No uploads yet");
+  await screen.findByText("No uploads in this time range.");
   const file = new File(["Accepted publickey"], "access.log");
   fireEvent.change(container.querySelector("input[type=file]")!, { target: { files: [file] } });
   await userEvent.click(screen.getByRole("button", { name: "Upload" }));
@@ -282,11 +282,23 @@ it("refreshes the admin approval queue after approving the selected verified acc
 });
 
 it("filters real audit record shapes and renders authentication activity in the timeline", async () => {
-  mocks.listAdminAuditLog.mockResolvedValue([
-    { id: 3, user: "admin", action: "user_disabled", target: "review-user", timestamp: "2026-12-07T12:00:00Z" },
-    { id: 2, user: "operator", action: "login_failed", target: null, timestamp: "2026-12-07T11:00:00Z" },
-    { id: 1, user: "operator", action: "login", target: null, timestamp: "2026-12-01T11:00:00Z" },
-  ]);
+  const events = [
+    { id: 3, user: "admin", label: "Suspended user", module: "User Management", status: "Success" },
+    { id: 2, user: "operator", label: "Sign-in failed", module: "Authentication", status: "Failed" },
+    { id: 1, user: "operator", label: "Signed in", module: "Authentication", status: "Success" },
+  ];
+  mocks.get.mockImplementation(async (path, { params } = {}) => {
+    if (path !== "/auth/admin/audit-log/page") return { data: [] };
+    const rows = params.date_from ? [] : events.filter((event) =>
+      (!params.search || event.user.includes(params.search)) && (!params.module || event.module === params.module)
+        && (!params.status || event.status === params.status));
+    return { data: {
+      events: rows,
+      authentication: rows.filter((event) => event.module === "Authentication"),
+      modules: ["Authentication", "User Management"],
+      has_more: false,
+    } };
+  });
   render(<Approvals />);
   const table = within(await screen.findByRole("table", { name: "Audit Log" }));
   const timeline = within(screen.getByRole("complementary", { name: "Authentication Audit Trail" }));
@@ -297,11 +309,11 @@ it("filters real audit record shapes and renders authentication activity in the 
   await userEvent.type(screen.getByRole("textbox", { name: "Search logs" }), "operator");
   await userEvent.selectOptions(screen.getByLabelText("Filter by Module"), "Authentication");
   await userEvent.selectOptions(screen.getByLabelText("Filter by Status"), "Success");
-  expect(table.getByText("Signed in")).toBeVisible();
+  expect(await table.findByText("Signed in")).toBeVisible();
   expect(timeline.queryByText("Sign-in failed")).not.toBeInTheDocument();
 
   fireEvent.change(screen.getByLabelText("Date"), { target: { value: "2026-12-07" } });
-  expect(table.getByText("No audit logs match these filters.")).toBeVisible();
+  expect(await table.findByText("No audit logs match these filters.")).toBeVisible();
 });
 
 it("requires confirmation before deleting a user and protects administrator accounts", async () => {

@@ -4,17 +4,20 @@ import hmac
 import secrets
 from datetime import datetime, timedelta, timezone
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, Request, Response
+from fastapi.encoders import jsonable_encoder
 from fastapi.security import OAuth2PasswordRequestForm
 from jose import JWTError, jwt
 from sqlalchemy import func, or_, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
-from typing import List 
+from typing import List, Literal
 from typing import Optional    
 
+from app.api.v1.dashboard import command_overview_snapshot
 from app.config import settings
 from app.core import limiter
+from app.core.time_range import TimeRange, range_start
 from app.core.password_policy import password_problems
 from app.core.security import (
     DUMMY_HASH, create_verification_token, get_current_user,
@@ -37,6 +40,7 @@ from app.schemas.auth import LoginChallenge, LoginRecovery, Token, UserOut
 from app.services import delivery_service as delivery
 from app.services import login_protection as risk
 from app.services import verification_service as vs
+from app.services import admin_audit
 from app.models.user_session import UserSession
 from app.models.password_change_challenge import PasswordChangeChallenge
 from app.models.auth_challenge import AuthChallenge
@@ -345,10 +349,19 @@ def admin_login(
     response: Response,
     form_data: OAuth2PasswordRequestForm = Depends(),
     db: Session = Depends(get_db),
+    include_dashboard: bool = False,
 ):
     """Create an administrator session after validating portal credentials."""
     user = _authenticate_password(request, form_data, db, portal_role=UserRole.admin)
-    return _finish_login(user, request, response, db)
+    token = _finish_login(user, request, response, db)
+    if include_dashboard:
+        response.headers["Cache-Control"] = "no-store"
+        try:
+            token.dashboard_overview = jsonable_encoder(command_overview_snapshot(db))
+        except SQLAlchemyError:
+            db.rollback()
+            log.exception("Unable to load dashboard overview during admin sign-in")
+    return token
 
 
 def _login_challenge_user(token: str, portal: UserRole, db: Session) -> tuple[User, int]:
@@ -370,7 +383,7 @@ def _finish_login(user: User, request: Request, response: Response, db: Session)
     db.commit()
     if _has_login_recovery(request, user):
         response.delete_cookie(LOGIN_RECOVERY_COOKIE, path=LOGIN_COOKIE_PATH)
-    return Token(access_token=token, username=user.username, role=user.role)
+    return Token.for_user(token, user)
 
 
 def _verify_login(payload: OtpRequest, request: Request, response: Response, challenge: str,
@@ -452,7 +465,7 @@ def change_username(
     token = create_user_session(db, user, request)
     db.add(AuditLog(user=old_username, action="username_changed", target=payload.username))
     db.commit()
-    return Token(access_token=token, username=user.username, role=user.role)
+    return Token.for_user(token, user)
 
 
 @router.post("/account/password", response_model=MessageResponse)
@@ -804,6 +817,51 @@ def admin_audit_log(admin: User = Depends(require_admin), db: Session = Depends(
     rows = db.execute(select(AuditLog).order_by(AuditLog.timestamp.desc(), AuditLog.id.desc()).limit(50)).scalars().all()
     return [{"id": row.id, "user": row.user, "action": row.action,
              "target": row.target, "timestamp": row.timestamp} for row in rows]
+
+
+def _audit_filters(
+    time_range: TimeRange = "24h",
+    date_from: datetime | None = None,
+    date_to: datetime | None = None,
+    module: str = Query("", max_length=80),
+    status: str = Query("", max_length=30),
+    search: str = Query("", max_length=200),
+):
+    def utc(value):
+        return value.astimezone(timezone.utc).replace(tzinfo=None) if value and value.tzinfo else value
+    return admin_audit.audit_query(range_start(time_range), utc(date_from), utc(date_to), module, status, search.strip())
+
+
+@router.get("/admin/audit-log/page")
+def admin_audit_page(
+    skip: int = Query(0, ge=0),
+    limit: int = Query(50, ge=1, le=100),
+    query=Depends(_audit_filters),
+    _: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    order = (AuditLog.timestamp.desc().nulls_last(), AuditLog.id.desc())
+    rows = db.scalars(query.order_by(*order).offset(skip).limit(limit + 1)).all()
+    authentication = db.scalars(query.where(AuditLog.action.in_([
+        key for key, item in admin_audit.ACTIONS.items() if item[1] == "Authentication"
+    ])).order_by(*order).limit(8)).all()
+    return {"events": [admin_audit.describe(row) for row in rows[:limit]],
+            "authentication": [admin_audit.describe(row) for row in authentication],
+            "has_more": len(rows) > limit, "modules": admin_audit.MODULES}
+
+
+@router.get("/admin/audit-log/export")
+def admin_audit_export(
+    format: Literal["csv", "print"] = "csv",
+    query=Depends(_audit_filters),
+    _: User = Depends(require_admin),
+    db: Session = Depends(get_db),
+):
+    rows = db.scalars(query.order_by(AuditLog.timestamp.desc().nulls_last(), AuditLog.id.desc())
+                     .execution_options(yield_per=500))
+    body = admin_audit.export_audit(rows, format)
+    return Response(body, media_type="text/csv" if format == "csv" else "text/html",
+                    headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
 
 
 @router.post("/admin/users", response_model=AdminUserOut, status_code=201)

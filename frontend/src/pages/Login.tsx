@@ -14,7 +14,8 @@ import { ShieldCheck } from "lucide-react";
 export default function Login({ adminMode = false }: { adminMode?: boolean }) {
    useEffect(() => {
     prefetchApp();
-  }, []);
+    if (adminMode) void import("@/pages/Approvals");
+  }, [adminMode]);
 
   const { loginWithToken } = useAuth();
   const navigate = useNavigate();

@@ -1,30 +1,17 @@
 import { AreaPlot, BarPlot, CHART_ACTIVE_BAR } from "@/components/ui/ChartPlot";
 import { CHART_COLORS, chartHeat, CHART_AXIS, CHART_GRID, CHART_PALETTE, CHART_TOOLTIP, CHART_SEVERITY, chartArea, chartGradients, chartPaint, severityColor, useChartTheme } from "@/components/ui/chartTheme";
-﻿import { useState, type ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { BellRing, ChartNoAxesCombined, CircleCheck, FileStack, RefreshCw, Search, ShieldAlert, TriangleAlert } from "lucide-react";
 import { Area, Bar, CartesianGrid, Cell, LabelList, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { ALERT_STATUSES, statusLabel } from "@/components/StatusBadge";
+import { adminOverviewKey } from "@/lib/adminDashboard";
+import type { AdminDashboardOverview } from "@/types";
 import { api } from "@/lib/api";
 import { useCachedQuery } from "@/lib/queryCache";
 import { parseServerDate } from "@/lib/utils";
 import "./AdminCommandDashboard.css";
 
-type Count = { name: string; count: number };
-type TrendPoint = { date: string; critical: number; high: number; medium: number; low: number; other: number };
-type Overview = {
-  generated_at: string;
-  total_logs: number;
-  total_alerts: number;
-  pending_alerts: number;
-  confirmed_threats: number;
-  severity: Count[];
-  threat_types: Count[];
-  trend: TrendPoint[];
-  users: Array<{ name: string; count: number; risk: number }>;
-  mitre: Array<{ tactic: string; id: string; name: string; count: number }>;
-  recent: Array<{ id: number; created_at: string; severity: string; alert_type: string; ip_address: string | null; status: string }>;
-};
 type Filters = { threat_types: string[]; countries: string[] };
 type Service = { name: string; state: string; tone: "ok" | "warn" };
 
@@ -82,14 +69,14 @@ export default function AdminCommandDashboard() {
   const [search, setSearch] = useState("");
   const [autoRefresh, setAutoRefresh] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
-  const key = JSON.stringify([days, type, country, status]);
+  const key = adminOverviewKey(days, type, country, status);
   const pollMs = autoRefresh ? POLL_MS : 0;
-  const overview = useCachedQuery(`admin-command-${key}`, async () => {
-    const response = await api.get<Overview>("/dashboard/command-overview", { params: { days, threat_type: type, country, status } });
+  const overview = useCachedQuery(key, async () => {
+    const response = await api.get<AdminDashboardOverview>("/dashboard/command-overview", { params: { days, threat_type: type, country, status } });
     return { key, value: response.data };
-  }, { pollMs });
-  const filters = useCachedQuery("admin-command-filters", () => api.get<Filters>("/dashboard/command-filters").then((response) => response.data), { pollMs });
-  const services = useCachedQuery("admin-command-services", loadServices, { pollMs });
+  }, { pollMs, staleMs: POLL_MS });
+  const filters = useCachedQuery("admin-command-filters", () => api.get<Filters>("/dashboard/command-filters").then((response) => response.data), { pollMs, staleMs: POLL_MS });
+  const services = useCachedQuery("admin-command-services", loadServices, { pollMs, staleMs: POLL_MS });
   const data = overview.data?.key === key ? overview.data.value : undefined;
   const emptyText = overview.error ? "Dashboard data unavailable." : data ? "No data for these filters." : "Loading dashboard data…";
   const severity = data?.severity ?? [];
@@ -144,7 +131,7 @@ export default function AdminCommandDashboard() {
 
       <Panel title="Threat severity distribution" className="command-severity">
         {severityTotal ? <div className="command-severity-body">
-          <ResponsiveContainer width="100%" height={166} minWidth={0}><PieChart>{chartGradients(chart.id + "-severity", Object.values(CHART_SEVERITY), "radial")}<Pie data={severity} dataKey="count" nameKey="name" innerRadius="53%" outerRadius="84%" {...chart.animation}>{severity.map((item) => <Cell key={item.name} {...chartPaint(chart.id + "-severity", severityColor(item.name))} />)}</Pie><Tooltip {...CHART_TOOLTIP} /></PieChart></ResponsiveContainer>
+          <ResponsiveContainer width="100%" height={166} minWidth={0}><PieChart>{chartGradients(chart.id + "-severity", Object.values(CHART_SEVERITY), "radial")}<Pie data={severity} dataKey="count" nameKey="name" innerRadius="53%" outerRadius="84%" isAnimationActive={false}>{severity.map((item) => <Cell key={item.name} {...chartPaint(chart.id + "-severity", severityColor(item.name))} />)}</Pie><Tooltip {...CHART_TOOLTIP} /></PieChart></ResponsiveContainer>
           <ul>{severity.map((item) => <li key={item.name}><span style={{ background: severityColor(item.name) }} />{titleCase(item.name)} <strong>{Math.round(item.count / severityTotal * 100)}%</strong></li>)}</ul>
         </div> : <Empty>{emptyText}</Empty>}
       </Panel>
@@ -155,7 +142,7 @@ export default function AdminCommandDashboard() {
           <ResponsiveContainer width="100%" height={145} minWidth={0}><AreaPlot data={trend} margin={{ left: 0, right: 12, top: 4, bottom: 0 }}>{chartGradients(chart.id + "-trend", Object.values(CHART_SEVERITY))}
 
             <CartesianGrid {...CHART_GRID} vertical={false} /><XAxis dataKey="date" tick={CHART_AXIS} tickFormatter={(date: string) => days === "1" ? date.slice(11) : date.slice(5)} minTickGap={12} /><YAxis width={40} tick={CHART_AXIS} allowDecimals={false} axisLine={false} tickLine={false} />
-            {activeSeries.map(([level, color]) => <Area key={level} dataKey={level} name={titleCase(level)} {...chartArea(chart.id + "-trend", color)} {...chart.animation} />)}
+            {activeSeries.map(([level, color]) => <Area key={level} dataKey={level} name={titleCase(level)} {...chartArea(chart.id + "-trend", color)} isAnimationActive={false} />)}
           </AreaPlot></ResponsiveContainer>
         </> : <Empty>{emptyText}</Empty>}
       </Panel>
@@ -163,7 +150,7 @@ export default function AdminCommandDashboard() {
       <Panel title="Top detected threat types" className="command-types">
         {data?.threat_types.length ? <ResponsiveContainer width="100%" height={166} minWidth={0}><BarPlot data={data.threat_types} layout="vertical" margin={{ right: 32, left: 0 }}>{chartGradients(chart.id + "-types", CHART_PALETTE, "horizontal")}
           <CartesianGrid {...CHART_GRID} horizontal={false} /><XAxis type="number" tick={CHART_AXIS} allowDecimals={false} axisLine={false} tickLine={false} /><YAxis type="category" dataKey="name" width={92} tick={CHART_AXIS} tickFormatter={(name: string) => titleCase(name).length > 15 ? `${titleCase(name).slice(0, 14)}…` : titleCase(name)} />
-          <Bar activeBar={CHART_ACTIVE_BAR} dataKey="count" name="Alerts" maxBarSize={18} radius={[0, 3, 3, 0]} {...chart.animation}>{data.threat_types.map((item, index) => <Cell key={item.name} {...chartPaint(chart.id + "-types", CHART_PALETTE[index % CHART_PALETTE.length])} />)}<LabelList dataKey="count" position="right" fill={CHART_AXIS.fill} fontSize={10} /></Bar>
+          <Bar activeBar={CHART_ACTIVE_BAR} dataKey="count" name="Alerts" maxBarSize={18} radius={[0, 3, 3, 0]} isAnimationActive={false}>{data.threat_types.map((item, index) => <Cell key={item.name} {...chartPaint(chart.id + "-types", CHART_PALETTE[index % CHART_PALETTE.length])} />)}<LabelList dataKey="count" position="right" fill={CHART_AXIS.fill} fontSize={10} /></Bar>
         </BarPlot></ResponsiveContainer> : <Empty>{emptyText}</Empty>}
       </Panel>
 

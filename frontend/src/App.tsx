@@ -11,7 +11,8 @@ import VerifyEmailLink from "@/pages/VerifyEmailLink";
 import ForgotPassword from "@/pages/ForgotPassword";
 import ResetPassword from "@/pages/ResetPassword";
 import OAuthCallback from "@/pages/OAuthCallback";
-import { preloadReports } from "@/lib/prefetch";
+import { preloadAdminSecurityAlerts, preloadAIAnalysis, preloadMITREAnalysis, preloadReports } from "@/lib/prefetch";
+import { useAuth } from "@/context/AuthContext";
 
 // Loaded on demand and prefetched from the login page
 const Dashboard = lazy(() => import("@/pages/Dashboard"));
@@ -20,7 +21,7 @@ const UploadLogs = lazy(() => import("@/pages/UploadLogs"));
 const Reports = lazy(preloadReports);
 const ThreatGraph = lazy(() => import("@/pages/ThreatGraph"));
 const Approvals = lazy(() => import("@/pages/Approvals"));
-const AdminSecurityAlerts = lazy(() => import("@/pages/AdminSecurityAlerts"));
+const AdminSecurityAlerts = lazy(preloadAdminSecurityAlerts);
 const ConnectedAccounts = lazy(() => import("@/pages/ConnectedAccounts"));
 const SettingsPage = lazy(() => import("@/pages/Settings"));
 const PasswordSecurity = lazy(() => import("@/pages/PasswordSecurity"));
@@ -31,15 +32,16 @@ const Feedback = lazy(() => import("@/pages/Feedback"));
 const AdminFeedback = lazy(() => import("@/pages/AdminFeedback"));
 const Spam = lazy(() => import("@/pages/Spam"));
 const Notifications = lazy(() => import("@/pages/Notifications"));
-const AIAnalysis = lazy(() => import("@/components/AIAnalysis"));
-const MITREAnalysis = lazy(() => import("@/pages/MITREAnalysis"));
+const AIAnalysis = lazy(preloadAIAnalysis);
+const MITREAnalysis = lazy(preloadMITREAnalysis);
 const DetectionRules = lazy(() => import("@/pages/DetectionRules"));
 const AdminSystemSettings = lazy(() => import("@/pages/AdminSystemSettings"));
 
 export default function App() {
+  const { user } = useAuth();
   return (
     <div className="relative isolate min-h-screen">
-      <ParticleNetworkBackground animate />
+      <ParticleNetworkBackground animate={user?.role !== "admin"} />
 
       {/* Keep all routes above the background canvas */}
       <div className="relative z-10">

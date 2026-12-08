@@ -1,6 +1,16 @@
 let started = false;
 
 export const preloadReports = () => import("@/pages/Reports");
+export const preloadAIAnalysis = () => import("@/components/AIAnalysis");
+export const preloadMITREAnalysis = () => import("@/pages/MITREAnalysis");
+export const preloadAdminSecurityAlerts = () => import("@/pages/AdminSecurityAlerts");
+
+export const portalPreloads: Record<string, () => Promise<unknown>> = {
+  "/reports": preloadReports,
+  "/ai-analysis": preloadAIAnalysis,
+  "/mitre": preloadMITREAnalysis,
+  "/admin/security-alerts": preloadAdminSecurityAlerts,
+};
 
 export function prefetchApp(): void {
   if (started) return;

@@ -1,7 +1,8 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import axios from "axios";
 import { api, AUTH_REQUEST_TIMEOUT_MS, TOKEN_KEY } from "@/lib/api";
-import { clearQueryCache } from "@/lib/queryCache";
+import { clearQueryCache, seedQueryCache } from "@/lib/queryCache";
+import { adminOverviewKey } from "@/lib/adminDashboard";
 import { discardUploadQueue } from "@/lib/uploadQueue";
 import type { LoginResponse, User } from "@/types";
 
@@ -89,19 +90,25 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     sessionRevision.current += 1;
     setLoading(false);
     clearQueryCache();
+    if (res.role === "admin" && res.dashboard_overview) {
+      const key = adminOverviewKey();
+      seedQueryCache(key, { key, value: res.dashboard_overview });
+    }
     localStorage.setItem(TOKEN_KEY, res.access_token);
     remember(res);
-    setUser({ username: res.username, role: res.role });
-    setShowWelcome(true);
+    setUser({ username: res.username, role: res.role, email: res.email, full_name: res.full_name });
+    setShowWelcome(res.role !== "admin");
   }, []);
 
   const updateUsername = useCallback((res: LoginResponse) => {
     sessionRevision.current += 1;
     setLoading(false);
     localStorage.setItem(TOKEN_KEY, res.access_token);
-    const updated = { username: res.username, role: res.role };
-    remember(updated);
-    setUser(updated);
+    remember(res);
+    setUser((current) => ({
+      ...current, username: res.username, role: res.role,
+      email: res.email ?? current?.email, full_name: res.full_name === undefined ? current?.full_name : res.full_name,
+    }));
   }, []);
 
   const dismissWelcome = useCallback(() => setShowWelcome(false), []);

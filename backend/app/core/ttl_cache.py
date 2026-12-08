@@ -6,6 +6,7 @@ from typing import Any, Callable, Dict, Tuple
 _lock = threading.Lock()
 _store: Dict[str, Tuple[float, Any]] = {}
 MAX_ENTRIES = 300
+_revision = 0
 
 
 def cached(
@@ -18,6 +19,7 @@ def cached(
     now = time.time()
 
     with _lock:
+        revision = _revision
         hit = _store.get(key)
         if not force and hit and now - hit[0] < ttl:
             return hit[1]
@@ -25,6 +27,8 @@ def cached(
     value = builder()
 
     with _lock:
+        if revision != _revision:
+            return value
         _store[key] = (time.time(), value)
 
         if len(_store) > MAX_ENTRIES:
@@ -37,13 +41,17 @@ def cached(
 
 def invalidate(key: str) -> None:
     """Invalidate one cache entry."""
+    global _revision
     with _lock:
+        _revision += 1
         _store.pop(key, None)
 
 
 def invalidate_prefix(prefix: str) -> None:
     """Invalidate entries whose keys start with the given prefix."""
+    global _revision
     with _lock:
+        _revision += 1
         for key in list(_store):
             if key.startswith(prefix):
                 _store.pop(key, None)
@@ -51,5 +59,7 @@ def invalidate_prefix(prefix: str) -> None:
 
 def clear() -> None:
     """Clear all cached entries."""
+    global _revision
     with _lock:
+        _revision += 1
         _store.clear()

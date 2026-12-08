@@ -1,5 +1,6 @@
 
 from datetime import datetime, timezone
+from hashlib import sha256
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -22,7 +23,7 @@ from app.schemas.alert import (
     AlertStatus,
 )
 from app.services.ai_investigation import InvestigationResult, investigate
-from app.services import graph_sync_worker
+from app.services import analysis_history, graph_sync_worker, security_evidence
 from app.services.notifications import record_ai_result, record_alert_event
 
 router = APIRouter(
@@ -100,6 +101,44 @@ def get_admin_alerts(
     return AlertListResponse(total=total, alerts=alerts)
 
 
+@router.get("/admin/workspace")
+def admin_workspace(
+    filters=Depends(security_evidence.evidence_filters),
+    skip: int = Query(0, ge=0),
+    limit: int = Query(25, ge=1, le=100),
+    table_only: bool = False,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    query = security_evidence.evidence_query(filters)
+    rows = security_evidence.alert_page(db, query, skip, limit + 1, detection_order=True)
+    options = ttl_cache.cached("summary:admin-alert-types", settings.SUMMARY_CACHE_SECONDS, lambda: [
+        value for value, in db.query(Alert.alert_type).distinct().order_by(Alert.alert_type)
+    ])
+    result = {"alerts": rows[:limit], "has_more": len(rows) > limit, "threat_types": options}
+    if not table_only:
+        result["summary"] = _monitor_summary(db, filters)
+    return result
+
+
+def _monitor_summary(db, filters):
+    signature = sha256(repr(filters).encode()).hexdigest()
+    ttl = 45 if filters[0] in ("30d", "all") else 15
+    return ttl_cache.cached(f"summary:admin-monitor:{signature}", ttl,
+                            lambda: security_evidence.monitor_summary(
+                                db, security_evidence.evidence_query(filters), filters[0],
+                            ))
+
+
+@router.get("/admin/monitoring")
+def admin_monitoring(
+    filters=Depends(security_evidence.evidence_filters),
+    db: Session = Depends(get_db),
+    _: User = Depends(require_admin),
+):
+    return _monitor_summary(db, filters)
+
+
 @router.get("/spam", response_model=AlertListResponse)
 def get_spam_alerts(
     db: Session = Depends(get_db),
@@ -159,7 +198,10 @@ def investigate_alert(
     current_user: User = Depends(get_current_user),
     scope: DataScope = Depends(get_data_scope),
 ):
-    result = investigate(db, scope, current_user.id, alert_id=alert_id)
+    account_id = current_user.id
+    result = investigate(db, scope, account_id, alert_id=alert_id)
+    if scope.unrestricted and current_user.role in (UserRole.admin, UserRole.analyst):
+        analysis_history.record_run(db, account_id, "overview", alert_id, result)
     record_ai_result(db, current_user, "overview", alert_id, result)
     return result
 
@@ -215,6 +257,8 @@ def take_action(
     )
 
     db.commit()
+    ttl_cache.invalidate_prefix("summary:")
+    ttl_cache.invalidate_prefix("alerts-count:")
     db.refresh(alert)
     graph_sync_worker.enqueue(alert.id)
 

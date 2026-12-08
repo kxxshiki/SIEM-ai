@@ -14,7 +14,7 @@ from langchain_core.prompts import PromptTemplate
 from langgraph.graph import END, START, StateGraph
 from langsmith import tracing_context
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
-from sqlalchemy import or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -24,7 +24,15 @@ from app.models.alert import Alert
 from app.models.log_entry import LogEntry
 from app.models.mitre_technique import MitreTechnique
 
-Focus = Literal["overview", "correlation", "mitre"]
+Focus = Literal["overview", "correlation", "mitre", "critical", "recurring", "suspicious_ips", "brute_force",
+                "risk", "spam", "historical", "false_positives", "remediation", "incident_summary"]
+FOCUS_LABELS = {
+    "overview": "Evidence summary", "correlation": "Alert correlation", "mitre": "Recorded MITRE mappings",
+    "critical": "Critical threats", "recurring": "Recurring attacks", "suspicious_ips": "Alerts sharing a source IP",
+    "brute_force": "Brute-force evidence", "risk": "Risk assessment", "spam": "Recorded spam detections",
+    "historical": "Historical threat patterns", "false_positives": "Recorded false positives",
+    "remediation": "Recorded remediation", "incident_summary": "Incident evidence",
+}
 Step = Literal["review_source", "compare_related", "review_mapping"]
 STEPS = {
     "review_source": "Review the source event and verify its context before drawing a conclusion.",
@@ -32,8 +40,10 @@ STEPS = {
     "review_mapping": "Compare the recorded MITRE ATT&CK mapping with the evidence and document any gaps.",
 }
 MAX_EVENTS = 8
+RECENT_ALERT_LIMIT = 1000
 ALLOWED_TYPES = frozenset({"brute_force", "login_success", "sql_injection", "port_scan", "ddos", "malware",
-                          "unauthorized_access", "powershell_activity", "process_creation", "general", "connection"})
+                          "unauthorized_access", "powershell_activity", "process_creation", "general", "connection",
+                          "spam"})
 
 
 class Recommendation(BaseModel):
@@ -65,6 +75,11 @@ class Evidence:
     event_type: str
     technique: str | None
     correlated: bool
+    alert_id: int | None = None
+    severity: str | None = None
+    status: str | None = None
+    risk: float | None = None
+    remediation: str | None = None
 
 
 class InvestigationResult(BaseModel):
@@ -97,10 +112,54 @@ def _visible_logs(query, scope: DataScope):
 
 def _retrieve(state: Workflow) -> dict:
     db, scope, alert_id = state["db"], state["scope"], state["alert_id"]
-    base = select(LogEntry.id, LogEntry.event_type, LogEntry.ip_address, LogEntry.device, LogEntry.created_at)
+    focus = state["focus"]
+    event_time = func.coalesce(LogEntry.timestamp, LogEntry.created_at)
+    base = select(LogEntry.id, LogEntry.event_type, LogEntry.ip_address, LogEntry.device, event_time.label("created_at"))
     rows = _visible_logs(base, scope)
-    if alert_id is None:
+    if alert_id is None and not scope.unrestricted:
         evidence = db.execute(rows.order_by(LogEntry.id.desc()).limit(MAX_EVENTS)).all()
+    elif alert_id is None:
+        scoped_alerts = select(Alert.log_id).join(LogEntry, Alert.log_id == LogEntry.id)
+        if not scope.unrestricted:
+            scoped_alerts = scoped_alerts.where(Alert.upload_id.in_(scope.upload_ids), Alert.upload_id == LogEntry.upload_id)
+        alert_criteria = {
+            "critical": func.lower(Alert.severity) == "critical",
+            "brute_force": or_(func.lower(Alert.alert_type).in_(("brute_force", "brute force", "brute-force")),
+                               func.lower(LogEntry.event_type) == "brute_force"),
+            "mitre": Alert.mitre_technique_fk.is_not(None),
+            "spam": or_(Alert.alert_type.icontains("spam"), func.lower(LogEntry.event_type) == "spam"),
+            "false_positives": Alert.status == "FALSE_POSITIVE",
+            "remediation": Alert.recommended_action.is_not(None) & (Alert.recommended_action != ""),
+            "incident_summary": Alert.id.is_not(None),
+        }
+        if focus in alert_criteria:
+            rows = rows.where(LogEntry.id.in_(scoped_alerts.where(alert_criteria[focus])))
+        if focus in {"recurring", "suspicious_ips", "correlation"}:
+            recent = (scoped_alerts.with_only_columns(Alert.log_id, LogEntry.ip_address, LogEntry.device, LogEntry.event_type)
+                      .order_by(Alert.id.desc()).limit(RECENT_ALERT_LIMIT).cte("recent_authorized_alerts")
+                      .prefix_with("MATERIALIZED", dialect="postgresql"))
+
+            def repeated(column):
+                return (select(column).where(column.notin_(("", "unknown", "0.0.0.0", "::")))
+                        .group_by(column).having(func.count(func.distinct(recent.c.log_id)) > 1))
+
+            matching = {
+                "recurring": recent.c.event_type.in_(repeated(recent.c.event_type)),
+                "suspicious_ips": recent.c.ip_address.in_(repeated(recent.c.ip_address)),
+                "correlation": or_(recent.c.ip_address.in_(repeated(recent.c.ip_address)),
+                                   recent.c.device.in_(repeated(recent.c.device))),
+            }
+            rows = rows.where(LogEntry.id.in_(select(recent.c.log_id).where(matching[focus])))
+        if focus == "historical":
+            rows = rows.where(LogEntry.timestamp.is_not(None)).order_by(LogEntry.timestamp.asc(), LogEntry.id.asc())
+        elif focus == "risk":
+            highest = (scoped_alerts.with_only_columns(Alert.log_id.label("id"), Alert.risk_score.label("risk"))
+                       .order_by(Alert.risk_score.desc(), Alert.id.desc()).limit(MAX_EVENTS * 4).subquery())
+            ranked = select(highest.c.id, func.max(highest.c.risk).label("risk")).group_by(highest.c.id).subquery()
+            rows = rows.join(ranked, ranked.c.id == LogEntry.id).order_by(ranked.c.risk.desc(), LogEntry.id.desc())
+        else:
+            rows = rows.order_by(LogEntry.id.desc())
+        evidence = db.execute(rows.limit(MAX_EVENTS)).all()
     else:
         anchor_query = rows.join(Alert, Alert.log_id == LogEntry.id).where(Alert.id == alert_id)
         if not scope.unrestricted:
@@ -113,20 +172,21 @@ def _retrieve(state: Workflow) -> dict:
                       if val and val not in {"unknown", "0.0.0.0"}]
         if indicators and anchor.created_at:
             evidence.extend(db.execute(rows.where(LogEntry.id != anchor.id, or_(*indicators),
-                                                   LogEntry.created_at.between(anchor.created_at - timedelta(hours=24),
-                                                                                anchor.created_at + timedelta(hours=24)))
+                                                   event_time.between(anchor.created_at - timedelta(hours=24),
+                                                                      anchor.created_at + timedelta(hours=24)))
                                        .order_by(LogEntry.id.desc()).limit(MAX_EVENTS - 1)).all())
     if not evidence:
         return {"evidence": []}
-    mappings = select(Alert.log_id, MitreTechnique.technique_id).join(
-        MitreTechnique, Alert.mitre_technique_fk == MitreTechnique.id
+    mappings = select(Alert.id, Alert.log_id, MitreTechnique.technique_id, Alert.severity, Alert.status,
+                      Alert.risk_score, Alert.recommended_action).outerjoin(
+        MitreTechnique, Alert.mitre_technique_fk == MitreTechnique.id,
     ).join(LogEntry, Alert.log_id == LogEntry.id).where(Alert.log_id.in_([row.id for row in evidence]))
     if not scope.unrestricted:
         mappings = mappings.where(Alert.upload_id == LogEntry.upload_id)
-    techniques = {}
-    for log_id, technique in db.execute(mappings.order_by(Alert.id.desc())):
-        if technique and re.fullmatch(r"T\d{4}(?:\.\d{3})?", technique):
-            techniques.setdefault(log_id, technique)
+    recorded = {}
+    order = [(Alert.id == alert_id).desc()] if alert_id is not None else []
+    for item in db.execute(mappings.order_by(*order, Alert.id.desc())):
+        recorded.setdefault(item.log_id, item)
     def related(row):
         return any(
             other.id != row.id and row.created_at and other.created_at
@@ -136,8 +196,17 @@ def _retrieve(state: Workflow) -> dict:
             for other in evidence
         )
 
-    result = [Evidence(row.id, row.event_type if row.event_type in ALLOWED_TYPES else "general",
-                       techniques.get(row.id), related(row)) for row in evidence]
+    result = []
+    for row in evidence:
+        item = recorded.get(row.id)
+        technique = item.technique_id if item else None
+        result.append(Evidence(row.id, row.event_type if row.event_type in ALLOWED_TYPES else "general",
+                               technique if technique and re.fullmatch(r"T\d{4}(?:\.\d{3})?", technique) else None,
+                               related(row), item.id if item and scope.unrestricted else None,
+                               item.severity if item and scope.unrestricted else None,
+                               item.status if item and scope.unrestricted else None,
+                               item.risk_score if item and scope.unrestricted else None,
+                               item.recommended_action if item and focus == "remediation" else None))
     return {"evidence": result}
 
 
@@ -273,16 +342,25 @@ def _publish(state: Workflow) -> dict:
     evidence = state["evidence"]
     answer = state["answer"]
     provider, model = provider_details()
-    summary = "No scoped PostgreSQL evidence is available for analysis."
+    summary = f"No authorized PostgreSQL evidence matched {FOCUS_LABELS[state['focus']].lower()}."
     if answer is not None:
         _validate_references(answer, state["outbound"])
         lines = [f"E{index} · Event {row.log_id} · {row.event_type.replace('_', ' ')}"
+                 + (f" · Alert A-{row.alert_id} · {row.severity} · {row.status} · risk {row.risk:g}"
+                    if row.alert_id and row.risk is not None else "")
                  + (f" · recorded MITRE {row.technique}" if row.technique else "")
                  + (" · shares a source indicator within 24 hours" if row.correlated else "")
                  for index, row in enumerate(evidence, 1)]
         guidance = [f"{STEPS[item.step]} ({', '.join(f'E{number}' for number in item.references)})"
                     for item in answer.recommendations]
-        summary = "PostgreSQL evidence\n" + "\n".join(lines) + "\n\nAI review recommendations\n" + "\n".join(guidance)
+        summary = f"{FOCUS_LABELS[state['focus']]}\nPostgreSQL evidence\n" + "\n".join(lines)
+        mitigations = [f"E{index} · {row.remediation}" for index, row in enumerate(evidence, 1) if row.remediation]
+        if mitigations:
+            summary += "\n\nRecorded remediation\n" + "\n".join(mitigations)
+        summary += "\n\nAI review recommendations\n" + "\n".join(guidance)
+    if (state["scope"].unrestricted and state["alert_id"] is None
+            and state["focus"] in {"recurring", "suspicious_ips", "correlation"}):
+        summary += f"\n\nCompared up to {RECENT_ALERT_LIMIT:,} of the latest authorized alerts."
     return {"result": InvestigationResult(provider=provider, model=model, analysis=summary,
                                            evidence_count=len(evidence), cached=state["cached"],
                                            execution_time_seconds=round(monotonic() - state["started"], 3))}

@@ -75,8 +75,11 @@ def _reconcile_batch(db: Session, batch: NotificationBatch) -> None:
         grouped = db.execute(select(Alert.alert_type, Alert.severity, func.count(), func.min(Alert.id))
                              .where(Alert.upload_id.in_([upload.id for upload in completed]))
                              .group_by(Alert.alert_type, Alert.severity)).all()
+        threats = [row for row in grouped if not SPAM.search(row[0]) and row[1].lower() != "critical"]
+        threat_levels = {row[1].lower() for row in threats}
+        threat_severity = next((level for level in ("high", "medium", "low") if level in threat_levels), None)
         for slug, title, matches, severity in (
-            ("threat", "Threats detected", [row for row in grouped if not SPAM.search(row[0]) and row[1].lower() != "critical"], None),
+            ("threat", "Threats detected", threats, threat_severity),
             ("critical", "Critical alerts detected", [row for row in grouped if row[1].lower() == "critical"], "critical"),
             ("spam", "Spam detected", [row for row in grouped if SPAM.search(row[0])], "medium"),
         ):

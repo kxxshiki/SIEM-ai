@@ -8,6 +8,29 @@ from app.models.log_entry import LogEntry
 logger = logging.getLogger("siem.graph")
 
 
+def delete_projection(payload: dict) -> bool:
+    """Remove projected records and orphaned observed entities in one Neo4j transaction."""
+    return graph_client.run_write("""
+        CALL {
+            UNWIND $alert_ids AS id
+            MATCH (a:Alert {alert_id: id})
+            DETACH DELETE a
+        }
+        CALL {
+            UNWIND $log_ids AS id
+            MATCH (e:Event {log_id: id})
+            OPTIONAL MATCH (e)--(entity)
+            WHERE entity:IP OR entity:User OR entity:Device
+            WITH collect(DISTINCT e) AS events, collect(DISTINCT entity) AS entities
+            FOREACH (event IN events | DETACH DELETE event)
+            UNWIND entities AS entity
+            WITH entity WHERE NOT (entity)--()
+            DELETE entity
+        }
+        RETURN 1
+    """, payload)
+
+
 def sync_event_to_graph(log: LogEntry) -> bool:
     """Project a PostgreSQL log row and its observed entities idempotently."""
     has_ip = bool(log.ip_address) and log.ip_address != "0.0.0.0"

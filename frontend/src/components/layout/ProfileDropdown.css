@@ -1,0 +1,12 @@
+.profile-dropdown {
+  animation: profile-dropdown-enter 120ms ease-out;
+}
+
+@keyframes profile-dropdown-enter {
+  from { transform: translateY(-3px); }
+  to { transform: translateY(0); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .profile-dropdown { animation: none; }
+}

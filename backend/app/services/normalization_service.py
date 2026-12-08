@@ -65,8 +65,20 @@ def normalize_ip(value: Any) -> Optional[str]:
     if value is None or str(value).strip() == "":
         return None
     candidate = str(value).strip()
+    bracketed = re.fullmatch(r"\[([^\]]+)\](?::\d+)?", candidate)
+    if bracketed:
+        candidate = bracketed[1]
+    elif candidate.count(":") == 1 and "." in candidate:
+        host, _, port = candidate.rpartition(":")
+        if port.isdecimal():
+            candidate = host
     try:
-        return str(ipaddress.ip_address(candidate))
+        address = ipaddress.ip_address(candidate)
+        if address.is_unspecified:
+            return None
+        if isinstance(address, ipaddress.IPv6Address):
+            return str(address.ipv4_mapped or address).split("%", 1)[0]
+        return str(address)
     except ValueError:
         return None
 
@@ -123,7 +135,8 @@ def _first(record: Dict[str, Any], *keys: str) -> Any:
 def normalize(parsed_line: Dict[str, Any]) -> Dict[str, Any]:
     raw_log = str(parsed_line.get("raw_log") or parsed_line.get("message") or "")
     platform = str(parsed_line.get("platform") or "Unknown")
-    ip = normalize_ip(_first(parsed_line, "ip_address", "ip", "src_ip", "source_ip"))
+    ip = next((address for key in ("ip_address", "src_ip", "source_ip", "ip")
+               if (address := normalize_ip(_first(parsed_line, key)))), None)
     source = str(parsed_line.get("source") or platform.lower())
     timestamp = _timestamp(parsed_line.get("timestamp"))
 

@@ -26,13 +26,32 @@ def _assert_token_role(client, response, username, role):
     me = client.get(f"{API}/me", headers=bearer(payload["access_token"]))
     assert me.status_code == 200
     assert me.json()["role"] == role.value
+    assert payload["email"] == me.json()["email"]
+    assert payload.get("full_name") == me.json()["full_name"]
 
 
 def test_admin_password_login_returns_admin_token_without_sending_otp(client, outbox):
     admin = make_user("staff-admin", role=UserRole.admin)
     response = client.post(f"{API}/admin/login", data={"username": admin.username, "password": GOOD_PW})
     _assert_token_role(client, response, "staff-admin", UserRole.admin)
+    assert "dashboard_overview" not in response.json()
     assert outbox.emails_to(admin.email) == []
+
+
+def test_admin_login_can_return_the_initial_dashboard_snapshot(client):
+    admin = make_user("staff-admin", role=UserRole.admin)
+    response = client.post(
+        f"{API}/admin/login?include_dashboard=true",
+        data={"username": admin.username, "password": GOOD_PW},
+    )
+    assert response.status_code == 200, response.text
+    assert response.headers["Cache-Control"] == "no-store"
+    payload = response.json()
+    overview = client.get(
+        "/api/v1/dashboard/command-overview", headers=bearer(payload["access_token"]),
+    )
+    assert overview.status_code == 200, overview.text
+    assert payload["dashboard_overview"] == overview.json()
 
 
 def test_admin_login_rejects_invalid_credentials(client):
@@ -43,7 +62,10 @@ def test_admin_login_rejects_invalid_credentials(client):
 
 def test_regular_user_cannot_login_through_admin_portal(client):
     make_user("regular")
-    response = login_portal(client, "regular", GOOD_PW, "admin")
+    response = client.post(
+        f"{API}/admin/login?include_dashboard=true",
+        data={"username": "regular", "password": GOOD_PW},
+    )
     assert response.status_code == 403
     assert response.json()["detail"]["code"] == "portal_mismatch"
 

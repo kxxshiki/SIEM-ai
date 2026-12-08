@@ -4,7 +4,7 @@ import logging
 import threading
 from datetime import datetime, timedelta
 
-from sqlalchemy import or_, select
+from sqlalchemy import or_, select, text
 
 from app.db.postgres import SessionLocal
 from app.graph import graph_client, graph_schema, graph_sync_service
@@ -54,67 +54,63 @@ def _claim_one() -> tuple[int, int] | None:
         db.close()
 
 
-def _process(outbox_id: int, generation: int) -> None:
-    db = SessionLocal()
-    try:
-        row = db.execute(
-            select(GraphSyncOutbox).where(GraphSyncOutbox.id == outbox_id).with_for_update()
-        ).scalar_one_or_none()
-        if row is None:
-            return
-        log = db.get(LogEntry, row.log_id)
-        alert = db.get(Alert, row.alert_id) if row.alert_id is not None else None
-        attempts = row.attempts
-        if log is None or (row.alert_id is not None and alert is None):
-            error = "PostgreSQL source record no longer exists."
-            synced = False
-        else:
-            db.expunge(log)
-            if alert is not None:
-                db.expunge(alert)
-            error = None
-    finally:
-        db.close()
+def lock_graph_projection(db, *, exclusive: bool = False) -> None:
+    # A projection already in flight must finish before its PostgreSQL source can be deleted.
+    db.execute(text("SELECT pg_advisory_xact_lock(18429, 1)" if exclusive else
+                    "SELECT pg_advisory_xact_lock_shared(18429, 1)"))
 
-    if error is None:
+
+def _process(outbox_id: int, generation: int) -> None:
+    with SessionLocal() as db:
+        deletion = db.scalar(select(GraphSyncOutbox.log_id.is_(None)).where(GraphSyncOutbox.id == outbox_id))
+        if deletion is None:
+            return
+        lock_graph_projection(db, exclusive=deletion)
+        row = db.get(GraphSyncOutbox, outbox_id)
+        if row is None or row.status != "processing" or row.generation != generation:
+            return
+        attempts = row.attempts
+        error = None
         try:
-            if alert is None:
-                synced = graph_sync_service.sync_event_to_graph(log)
+            if row.deletion is not None:
+                synced = graph_sync_service.delete_projection(row.deletion)
             else:
-                synced = graph_sync_service.sync_alert_to_graph(alert, log)
-            if not synced:
+                log = db.get(LogEntry, row.log_id)
+                alert = db.get(Alert, row.alert_id) if row.alert_id is not None else None
+                if log is None or (row.alert_id is not None and alert is None):
+                    synced = False
+                    error = "PostgreSQL source record no longer exists."
+                elif alert is None:
+                    synced = graph_sync_service.sync_event_to_graph(log)
+                else:
+                    synced = graph_sync_service.sync_alert_to_graph(alert, log)
+            if not synced and error is None:
                 error = "Neo4j write failed or Neo4j is unavailable."
         except Exception as exc:
             synced = False
             detail = str(exc).partition("\n")[0][:240]
             error = f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
 
-    db = SessionLocal()
-    try:
-        row = db.execute(
-            select(GraphSyncOutbox).where(GraphSyncOutbox.id == outbox_id).with_for_update()
-        ).scalar_one_or_none()
-        if row is not None:
-            row.locked_at = None
-            if row.generation != generation:
-                # A newer source update arrived while this snapshot was being projected.
-                row.status = "queued"
-                row.next_attempt_at = datetime.utcnow()
-                row.last_error = None
-            elif synced:
-                row.status = "synced"
-                row.synced_at = datetime.utcnow()
-                row.last_error = None
-            else:
-                row.status = "retry"
-                row.last_error = error
-                row.next_attempt_at = datetime.utcnow() + timedelta(seconds=min(300, 2 ** min(attempts, 8)))
-            db.commit()
-    except Exception:
-        db.rollback()
-        logger.exception("Could not update Neo4j outbox status id=%s", outbox_id)
-    finally:
-        db.close()
+        row = db.scalar(select(GraphSyncOutbox).where(GraphSyncOutbox.id == outbox_id)
+                        .execution_options(populate_existing=True).with_for_update())
+        if row is None:
+            return
+        row.locked_at = None
+        if row.generation != generation:
+            row.status = "queued"
+            row.next_attempt_at = datetime.utcnow()
+            row.last_error = None
+        elif synced:
+            row.status = "synced"
+            row.synced_at = datetime.utcnow()
+            row.last_error = None
+            # Retain the operation receipt without retaining the deleted identifiers.
+            row.deletion = None
+        else:
+            row.status = "retry"
+            row.last_error = error
+            row.next_attempt_at = datetime.utcnow() + timedelta(seconds=min(300, 2 ** min(attempts, 8)))
+        db.commit()
 
 
 def _run() -> None:

@@ -282,7 +282,7 @@ def exchange(payload: TokenRequest, request: Request, db: Session = Depends(get_
         raise HTTPException(403, "This account cannot sign in")
     token = create_user_session(db, user, request)
     db.commit()
-    return Token(access_token=token, username=user.username, role=user.role)
+    return Token.for_user(token, user)
 
 
 # ---------- connect a provider to the signed-in account ----------

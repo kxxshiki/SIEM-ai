@@ -1,30 +1,15 @@
-import { useState } from "react";
+import { useDeferredValue, useRef, useState } from "react";
 import { CalendarDays, Search } from "lucide-react";
 import type { AdminAuditEvent } from "@/lib/authApi";
-import { formatDateTime, parseServerDate } from "@/lib/utils";
+import { formatDateTime } from "@/lib/utils";
 
-const actions: Record<string, [label: string, module: string, status: string]> = {
-  login: ["Signed in", "Authentication", "Success"],
-  login_failed: ["Sign-in failed", "Authentication", "Failed"],
-  logout: ["Signed out", "Authentication", "Success"],
-  oauth_login: ["Signed in with a connected account", "Authentication", "Success"],
-  oauth_linked: ["Connected an account", "Authentication", "Success"],
-  login_recovery_verified: ["Verified sign-in recovery", "Authentication", "Success"],
-  password_reset: ["Reset password", "Authentication", "Success"],
-  password_changed: ["Changed password", "Authentication", "Success"],
-  password_change_requested: ["Requested a password change", "Authentication", "Recorded"],
-  session_revoked: ["Revoked a session", "Authentication", "Success"],
-  username_changed: ["Changed username", "User Management", "Success"],
-  admin_account_created: ["Created administrator", "User Management", "Success"],
-  user_active: ["Activated user", "User Management", "Success"],
-  user_disabled: ["Suspended user", "User Management", "Success"],
-  user_deleted: ["Deleted user", "User Management", "Success"],
-  user_approved: ["Approved user", "User Management", "Success"],
-  user_rejected: ["Rejected user", "User Management", "Success"],
-  analyst_converted_to_user: ["Converted analyst to user", "User Management", "Success"],
-  upload_logs: ["Uploaded logs", "Log Management", "Success"],
-  delete_log_upload: ["Deleted log upload", "Log Management", "Success"],
-};
+import { api, getErrorMessage } from "@/lib/api";
+import { useCachedQuery } from "@/lib/queryCache";
+import { Button } from "@/components/ui/button";
+import { TimeRangeSelect, type TimeRange } from "@/components/TimeRangeSelect";
+
+type AuditRow = AdminAuditEvent & { label: string; module: string; status: string };
+type AuditPage = { events: AuditRow[]; authentication: AuditRow[]; modules: string[]; has_more: boolean };
 
 const statusStyles: Record<string, string> = {
   Success: "bg-emerald-500/15 text-emerald-300",
@@ -34,36 +19,71 @@ const statusStyles: Record<string, string> = {
 const field = "h-10 rounded-lg border border-border bg-card px-3 text-sm text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary";
 const panel = "min-w-0 rounded-2xl border border-border bg-card p-5 shadow-xl";
 
-function localDate(timestamp: string | null) {
-  if (!timestamp) return "";
-  const date = parseServerDate(timestamp);
-  return Number.isNaN(date.getTime()) ? "" :
-    `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
-}
-
-export default function AdminAuditLogs({ events, hasError }: { events?: AdminAuditEvent[]; hasError: boolean }) {
+export default function AdminAuditLogs({ revision }: { revision: number }) {
   const [search, setSearch] = useState("");
   const [module, setModule] = useState("");
   const [status, setStatus] = useState("");
   const [date, setDate] = useState("");
+  const [range, setRange] = useState<TimeRange>("24h");
+  const [page, setPage] = useState(1);
+  const [exportFormat, setExportFormat] = useState<"csv" | "print">("csv");
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState("");
+  const appliedSearch = useDeferredValue(search.trim());
+  const start = date ? new Date(`${date}T00:00:00`) : undefined;
+  const end = start ? new Date(start.getFullYear(), start.getMonth(), start.getDate() + 1) : undefined;
+  const filters = { time_range: range, module, status, search: appliedSearch, date_from: start?.toISOString(), date_to: end?.toISOString() };
+  const key = `admin-audit:${JSON.stringify([filters, page, revision])}`;
+  const { data, error } = useCachedQuery(key, async () => ({
+    key, ...(await api.get<AuditPage>("/auth/admin/audit-log/page", {
+      params: { ...filters, skip: (page - 1) * 50, limit: 50 },
+    })).data,
+  }), { pollMs: 30_000, staleMs: 15_000 });
+  const modules = useRef<string[]>([]);
+  if (data?.modules) modules.current = data.modules;
+  const current = data?.key === key ? data : undefined;
+  const filtered = current?.events ?? [];
+  const authentication = current?.authentication ?? [];
+  const empty = error ? "Audit activity could not be loaded." : !current ? "Loading audit activity..." : "No audit logs match these filters.";
 
-  const activity = (events ?? []).map((event) => {
-    const fallback = event.action.replace(/_/g, " ");
-    const [label, module, status] = actions[event.action] ??
-      [fallback, event.action.startsWith("alert_") ? "Security Alerts" : "Other Activity", "Recorded"];
-    return { ...event, label, module, status };
-  });
-  const modules = [...new Set(activity.map((event) => event.module))].sort();
-  const query = search.trim().toLowerCase();
-  const filtered = activity.filter((event) =>
-    (!module || event.module === module) && (!status || event.status === status) &&
-    (!date || localDate(event.timestamp) === date) &&
-    [event.user, event.action, event.label, event.module, event.target, event.status]
-      .some((value) => value?.toLowerCase().includes(query)),
-  );
-  const authentication = filtered.filter((event) => event.module === "Authentication").slice(0, 8);
-  const empty = hasError ? "Audit activity could not be loaded." : !events ? "Loading audit activity…" :
-    !events.length ? "No recorded activity yet." : "No audit logs match these filters.";
+  async function exportLogs() {
+    setExporting(true);
+    setExportError("");
+    let preview: Window | null = null;
+    try {
+      if (exportFormat === "print") {
+        preview = window.open("", "_blank");
+        if (!preview) {
+          setExportError("Allow pop-ups to print or save the audit log as PDF.");
+          return;
+        }
+        preview.opener = null;
+        preview.document.body.textContent = "Preparing audit log...";
+      }
+      const { data: body } = await api.get<string>("/auth/admin/audit-log/export", {
+        params: { ...filters, search: search.trim(), format: exportFormat }, responseType: "text",
+      });
+      if (preview) {
+        preview.document.open();
+        preview.document.write(body);
+        preview.document.close();
+        preview.focus();
+        preview.print();
+      } else {
+        const url = URL.createObjectURL(new Blob([body], { type: "text/csv;charset=utf-8" }));
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = "siem-audit-log.csv";
+        link.click();
+        window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }
+    } catch (err) {
+      preview?.close();
+      setExportError(getErrorMessage(err, "Could not export audit logs."));
+    } finally {
+      setExporting(false);
+    }
+  }
 
   return (
     <section aria-labelledby="admin-audit-title" className="space-y-5">
@@ -73,26 +93,37 @@ export default function AdminAuditLogs({ events, hasError }: { events?: AdminAud
           <label className="relative self-end">
             <Search aria-hidden="true" className="pointer-events-none absolute left-3 top-3 size-4 text-muted-foreground" />
             <input aria-label="Search logs" placeholder="Search logs…" className={`${field} w-full pl-9`}
-                   value={search} onChange={(event) => setSearch(event.target.value)} />
+                   value={search} maxLength={200} onChange={(event) => { setSearch(event.target.value); setPage(1); }} />
           </label>
           <label className="grid gap-1 text-xs text-muted-foreground">Filter by Module
-            <select className={field} value={module} onChange={(event) => setModule(event.target.value)}>
+            <select className={field} value={module} onChange={(event) => { setModule(event.target.value); setPage(1); }}>
               <option value="">All modules</option>
-              {modules.map((name) => <option key={name}>{name}</option>)}
+              {modules.current.map((name) => <option key={name}>{name}</option>)}
             </select>
           </label>
           <label className="grid gap-1 text-xs text-muted-foreground">Filter by Status
-            <select className={field} value={status} onChange={(event) => setStatus(event.target.value)}>
+            <select className={field} value={status} onChange={(event) => { setStatus(event.target.value); setPage(1); }}>
               <option value="">All statuses</option>
               {Object.keys(statusStyles).map((name) => <option key={name}>{name}</option>)}
             </select>
           </label>
           <label className="grid gap-1 text-xs text-muted-foreground">
             <span className="flex items-center gap-1.5"><CalendarDays aria-hidden="true" className="size-3.5" /> Date</span>
-            <input type="date" className={field} value={date} onChange={(event) => setDate(event.target.value)} />
+            <input type="date" className={field} value={date} onChange={(event) => { setDate(event.target.value); setPage(1); }} />
           </label>
         </div>
       </header>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <TimeRangeSelect label="Audit time range" className={field} value={range} onChange={(value) => { setRange(value); setPage(1); }} />
+        <div className="flex gap-2">
+          <select aria-label="Audit export format" className={field} value={exportFormat}
+            onChange={(event) => setExportFormat(event.target.value as "csv" | "print")}>
+            <option value="csv">CSV</option><option value="print">PDF / Print</option>
+          </select>
+          <Button onClick={() => void exportLogs()} disabled={exporting}>{exporting ? "Preparing..." : "Export"}</Button>
+        </div>
+      </div>
+      {exportError && <p role="alert" className="text-sm text-red-400">{exportError}</p>}
 
       <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,1fr)_minmax(20rem,0.42fr)]">
         <div className={panel}>
@@ -120,6 +151,13 @@ export default function AdminAuditLogs({ events, hasError }: { events?: AdminAud
                 {!filtered.length && <tr><td colSpan={6} className="py-10 text-center text-muted-foreground">{empty}</td></tr>}
               </tbody>
             </table>
+          </div>
+          <div className="mt-3 flex items-center justify-between gap-2 text-xs text-muted-foreground">
+            <span role="status">{current ? `Page ${page}` : empty}</span>
+            <div className="flex gap-2">
+              <Button size="sm" variant="outline" disabled={page === 1} onClick={() => setPage(page - 1)}>Previous audit page</Button>
+              <Button size="sm" variant="outline" disabled={!current?.has_more} onClick={() => setPage(page + 1)}>Next audit page</Button>
+            </div>
           </div>
         </div>
 

@@ -12,6 +12,7 @@ from app.ml.models.user import User
 from app.ml.models.audit_log import AuditLog
 
 from app.models.alert import Alert
+from app.models.analysis_run import AnalysisRun
 from app.models.auth_challenge import AuthChallenge
 from app.models.log_entry import LogEntry
 from app.models.mitre_technique import MitreTechnique

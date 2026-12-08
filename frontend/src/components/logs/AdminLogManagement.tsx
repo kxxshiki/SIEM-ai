@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react";
+import { useEffect, useRef, useState, type DragEvent } from "react";
 import {
   Activity, AlertCircle, CheckCircle2, Clock3, Copy, Download, Eye, FileDown, FileText,
   Loader2, RefreshCw, Search, Trash2, UploadCloud, X,
@@ -7,11 +7,15 @@ import { api, getErrorMessage } from "@/lib/api";
 import type { AdminLogSummary, LogEntry, LogListResponse, UploadHistoryItem } from "@/types";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
-import { clearQueryCache } from "@/lib/queryCache";
+import { clearQueryCache, useCachedQuery } from "@/lib/queryCache";
 import { enqueueUploads, forgetUploadResults, reconcileUploadResults, useUploadQueue } from "@/lib/uploadQueue";
+import { TimeRangeSelect, timeRangeLabels, type TimeRange } from "@/components/TimeRangeSelect";
 import UploadTransferList from "./UploadTransferList";
 
 const PAGE_SIZE = 50;
+const FIELD = "h-9 rounded-md border border-border bg-card px-3 text-sm text-foreground";
+type DirectoryFilters = { sources: string[]; event_types: string[]; severities: string[]; uploaders: string[] };
+type DeletionReceipt = { deleted_ids: number[]; graph_batch: string | null };
 const ACCEPTED = [".csv", ".json", ".jsonl", ".txt", ".log", ".syslog"];
 const PANEL = "rounded-2xl border border-border bg-card text-foreground shadow-lg";
 const isInProgress = (item: UploadHistoryItem) => item.status === "queued" || item.status === "processing";
@@ -43,95 +47,114 @@ export default function AdminLogManagement() {
   const latestReceipt = transfers.filter((item) => item.result?.upload_id).at(-1)?.id;
   const [activityMessage, setActivityMessage] = useState("");
   const [error, setError] = useState("");
-  const [summary, setSummary] = useState<AdminLogSummary | null>(null);
-  const [uploads, setUploads] = useState<UploadHistoryItem[]>([]);
-  const [logs, setLogs] = useState<LogEntry[]>([]);
-  const [total, setTotal] = useState(0);
-  const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
   const [revision, setRevision] = useState(0);
   const [search, setSearch] = useState("");
   const [appliedSearch, setAppliedSearch] = useState("");
   const [source, setSource] = useState("");
   const [severity, setSeverity] = useState("");
   const [eventType, setEventType] = useState("");
+  const [uploader, setUploader] = useState("");
+  const [directoryRange, setDirectoryRange] = useState<TimeRange>("all");
+  const [historyRange, setHistoryRange] = useState<TimeRange>("all");
   const [page, setPage] = useState(1);
   const [selectedLog, setSelectedLog] = useState<LogEntry | null>(null);
-  const [deletingId, setDeletingId] = useState<number | null>(null);
+  const [deletingId, setDeletingId] = useState<number | "all" | null>(null);
+  const [graphBatches, setGraphBatches] = useState<string[]>([]);
+  const [graphCleanupObserved, setGraphCleanupObserved] = useState(false);
+  const [bulkConfirm, setBulkConfirm] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const deleteInFlight = useRef(false);
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
       setPage(1);
       setAppliedSearch(search.trim());
-    }, 250);
+    }, 60);
     return () => window.clearTimeout(timer);
   }, [search]);
 
-  const loadUploadsAndSummary = useCallback(async () => {
-    const [summaryResponse, uploadsResponse] = await Promise.all([
-      api.get<AdminLogSummary>("/logs/admin/summary"),
-      api.get<UploadHistoryItem[]>("/logs/uploads", { params: { limit: 100 } }),
-    ]);
-    setSummary(summaryResponse.data);
-    setUploads(uploadsResponse.data);
-    reconcileUploadResults(uploadsResponse.data);
-  }, []);
+  const dataVersion = `${revision}:${latestReceipt ?? ""}`;
+  const summaryQuery = useCachedQuery(`admin-log-summary:${dataVersion}`,
+    () => api.get<AdminLogSummary>("/logs/admin/summary").then((response) => response.data), { staleMs: 15_000 });
+  const optionQuery = useCachedQuery(`admin-log-options:${dataVersion}`,
+    () => api.get<DirectoryFilters>("/logs/admin/directory-filters").then((response) => response.data), { staleMs: 30_000 });
+  const uploadsQuery = useCachedQuery(`admin-log-uploads:${dataVersion}`,
+    () => api.get<UploadHistoryItem[]>("/logs/uploads", { params: { limit: 100 } }).then((response) => response.data),
+    { staleMs: 10_000 });
+  const filteredHistoryQuery = useCachedQuery(`admin-log-history:${dataVersion}:${historyRange}`, async () => {
+    if (historyRange === "all") return [];
+    return (await api.get<UploadHistoryItem[]>("/logs/uploads", {
+      params: { limit: 100, time_range: historyRange },
+    })).data;
+  }, { staleMs: 10_000 });
+  const directoryParams = { search: appliedSearch, source, severity, event_type: eventType, uploader, time_range: directoryRange };
+  const directoryKey = `admin-log-directory:${dataVersion}:${JSON.stringify([directoryParams, page])}`;
+  const directory = useCachedQuery(directoryKey, () => api.get<LogListResponse>("/logs", {
+    params: { ...directoryParams, skip: (page - 1) * PAGE_SIZE, limit: PAGE_SIZE },
+  }).then((response) => response.data), { staleMs: 15_000 });
 
-  const loadLogs = useCallback(async () => {
-    const response = await api.get<LogListResponse>("/logs", {
-      params: {
-        skip: (page - 1) * PAGE_SIZE,
-        limit: PAGE_SIZE,
-        search: appliedSearch || undefined,
-        source: source || undefined,
-        severity: severity || undefined,
-        event_type: eventType || undefined,
-      },
-    });
-    setLogs(response.data.logs);
-    setTotal(response.data.total);
-  }, [page, appliedSearch, source, severity, eventType]);
-
-  const reload = useCallback(async (showLoader = true) => {
-    if (showLoader) setRefreshing(true);
-    setError("");
-    try {
-      await Promise.all([loadUploadsAndSummary(), loadLogs()]);
-    } catch (err) {
-      setError(getErrorMessage(err, "Could not load log management data."));
-    } finally {
-      setLoading(false);
-      setRefreshing(false);
-    }
-  }, [loadLogs, loadUploadsAndSummary]);
-
-  useEffect(() => { void reload(false); }, [reload, revision, latestReceipt]);
+  const summary = summaryQuery.data;
+  const uploads = uploadsQuery.data ?? [];
+  const history = historyRange === "all" ? uploadsQuery : filteredHistoryQuery;
+  const logs = directory.data?.logs ?? [];
+  const total = directory.data?.total ?? 0;
+  const loading = !directory.data && !directory.error;
+  const searchPending = search.trim() !== appliedSearch;
+  const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const loadError = [summaryQuery.error, optionQuery.error, uploadsQuery.error, history.error, directory.error]
+    .find(Boolean);
 
   useEffect(() => {
-    if (!uploads.some(isInProgress)) return;
+    if (uploadsQuery.data) reconcileUploadResults(uploadsQuery.data);
+  }, [uploadsQuery.data]);
+
+  useEffect(() => {
+    if (!uploadsQuery.data?.some(isInProgress)) return;
+    const id = window.setTimeout(() => void uploadsQuery.refresh(), 1000);
+    return () => window.clearTimeout(id);
+  }, [uploadsQuery.data, uploadsQuery.error, uploadsQuery.refresh]);
+
+  const hadActiveUploads = useRef(false);
+  useEffect(() => {
+    if (!uploadsQuery.data) return;
+    const active = uploadsQuery.data.some(isInProgress);
+    if (hadActiveUploads.current && !active) {
+      clearQueryCache();
+      setRevision((value) => value + 1);
+    }
+    hadActiveUploads.current = active;
+  }, [uploadsQuery.data]);
+
+  useEffect(() => {
+    if (!graphBatches.length) return;
     let cancelled = false;
     let timer: number;
-    const poll = async () => {
-      try {
-        const response = await api.get<UploadHistoryItem[]>("/logs/uploads", { params: { limit: 100 } });
-        if (cancelled) return;
-        setUploads(response.data);
-        reconcileUploadResults(response.data);
-        if (!response.data.some(isInProgress)) {
-          clearQueryCache();
-          setRevision((value) => value + 1);
-        }
-      } catch {
-        if (!cancelled) timer = window.setTimeout(poll, 1500);
+    let retryDelay = 100;
+    async function check() {
+      const statuses = await Promise.allSettled(graphBatches.map((batch) =>
+        api.get<{ complete: boolean }>(`/logs/admin/upload-deletions/${batch}`),
+      ));
+      if (cancelled) return;
+      const pending = graphBatches.filter((_, index) => {
+        const result = statuses[index];
+        return result.status !== "fulfilled" || !result.value.data.complete;
+      });
+      if (pending.length !== graphBatches.length) {
+        const finished = new Set(graphBatches.filter((batch) => !pending.includes(batch)));
+        setGraphBatches((current) => current.filter((batch) => !finished.has(batch)));
+        setGraphCleanupObserved(true);
+      } else {
+        timer = window.setTimeout(check, retryDelay);
+        retryDelay = Math.min(retryDelay * 2, 2000);
       }
-    };
-    timer = window.setTimeout(poll, 1000);
+    }
+    void check();
     return () => { cancelled = true; window.clearTimeout(timer); };
-  }, [uploads]);
+  }, [graphBatches]);
 
-  const sources = useMemo(() => Array.from(new Set(logs.map((row) => row.source).filter(Boolean) as string[])), [logs]);
-  const eventTypes = useMemo(() => Array.from(new Set(logs.map((row) => row.event_type).filter(Boolean) as string[])), [logs]);
-  const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const sources = optionQuery.data?.sources ?? [];
+  const eventTypes = optionQuery.data?.event_types ?? [];
+  const refresh = () => setRevision((value) => value + 1);
 
   const addFiles = (chosen: FileList | File[] | null) => {
     if (!chosen) return;
@@ -162,13 +185,14 @@ export default function AdminLogManagement() {
 
   const exportLogs = async () => {
     setError("");
+    setExporting(true);
     try {
       const rows: LogEntry[] = [];
       let offset = 0;
       let rowCount = 1;
       while (offset < rowCount) {
         const response = await api.get<LogListResponse>("/logs", {
-          params: { skip: offset, limit: 500, search: appliedSearch || undefined, source: source || undefined, severity: severity || undefined, event_type: eventType || undefined },
+          params: { skip: offset, limit: 500, ...directoryParams, search: search.trim() },
         });
         rowCount = response.data.total;
         rows.push(...response.data.logs);
@@ -185,23 +209,51 @@ export default function AdminLogManagement() {
       URL.revokeObjectURL(url);
     } catch (err) {
       setError(getErrorMessage(err, "Could not export logs."));
+    } finally {
+      setExporting(false);
     }
   };
 
-  const deleteUpload = async (item: UploadHistoryItem) => {
-    if (!window.confirm(`Delete ${item.filename || "this upload"} and its generated logs and alerts?`)) return;
-    setDeletingId(item.id);
+  async function deleteConfirmed(item?: UploadHistoryItem) {
+    if (deleteInFlight.current) return;
+    deleteInFlight.current = true;
+    setDeletingId(item?.id ?? "all");
     setError("");
+    setActivityMessage("Deleting uploads and related records...");
+    setBulkConfirm(false);
     try {
-      await api.delete(`/logs/uploads/${item.id}`);
-      forgetUploadResults(new Set([item.id]));
-      if (selectedLog?.upload_id === item.id) setSelectedLog(null);
-      clearQueryCache();
-      setRevision((value) => value + 1);
+      const { data } = item
+        ? await api.delete<DeletionReceipt>(`/logs/uploads/${item.id}`, { params: { receipt: true } })
+        : await api.delete<DeletionReceipt>("/logs/admin/uploads", {
+          params: { confirm: true, time_range: historyRange, before: new Date().toISOString() },
+        });
+      const ids = new Set(data.deleted_ids);
+      forgetUploadResults(ids);
+      if (selectedLog?.upload_id && ids.has(selectedLog.upload_id)) setSelectedLog(null);
+      if (ids.size) {
+        clearQueryCache();
+        setPage(1);
+        refresh();
+      }
+      if (data.graph_batch) {
+        setGraphCleanupObserved(false);
+        setGraphBatches((current) => [...current, data.graph_batch!]);
+        setActivityMessage(`Removed ${ids.size} upload(s) from PostgreSQL.`);
+      } else {
+        setActivityMessage(ids.size ? `Deleted ${ids.size} upload(s).` : "No completed or failed uploads matched this time range.");
+      }
     } catch (err) {
-      setError(getErrorMessage(err, "Could not delete the upload."));
+      setActivityMessage("");
+      setError(getErrorMessage(err, "Could not delete the uploads."));
     } finally {
+      deleteInFlight.current = false;
       setDeletingId(null);
+    }
+  }
+
+  const deleteUpload = (item: UploadHistoryItem) => {
+    if (window.confirm(`Delete ${item.filename || "this upload"} and its associated logs, alerts, and graph records? Audit history is kept.`)) {
+      void deleteConfirmed(item);
     }
   };
 
@@ -236,13 +288,16 @@ export default function AdminLogManagement() {
           <h1 className="text-2xl font-bold">Log Management</h1>
           <p className="text-sm text-muted-foreground">Monitor, search, and manage security logs</p>
         </div>
-        <Button type="button" onClick={() => void exportLogs()} className="bg-cyan-500 text-slate-950 hover:bg-cyan-400">
-          <Download size={15} /> Export Logs
+        <Button type="button" onClick={() => void exportLogs()} disabled={exporting} className="bg-cyan-500 text-slate-950 hover:bg-cyan-400">
+          <Download size={15} /> {exporting ? "Exporting..." : "Export Logs"}
         </Button>
       </header>
 
-      {error && <p role="alert" className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm text-rose-300">{error}</p>}
-      {activityMessage && <p role="status" className="rounded-lg border border-primary/30 bg-primary/10 px-3 py-2 text-sm text-foreground">{activityMessage}</p>}
+      {Boolean(error || loadError) && <p role="alert" className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm text-rose-300">{error || getErrorMessage(loadError, "Could not load log management data.")}</p>}
+      {(activityMessage || graphBatches.length > 0) && <p role="status" className="rounded-lg border border-primary/30 bg-primary/10 px-3 py-2 text-sm text-foreground">
+        {activityMessage}{graphBatches.length > 0 ? " Neo4j cleanup is pending." :
+          graphCleanupObserved && deletingId === null ? " Deletion complete in PostgreSQL and Neo4j." : ""}
+      </p>}
       <UploadTransferList transfers={transfers} history={uploads} />
 
       <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4" aria-label="Log ingestion summary">
@@ -253,7 +308,7 @@ export default function AdminLogManagement() {
           { label: "Failed Log Processing", value: summary ? `${summary.failure_percent}%` : undefined, icon: AlertCircle, tone: "text-orange-300" },
         ].map(({ label, value, icon: Icon, tone }) => (
           <article key={label} className={cn(PANEL, "flex min-h-20 items-center justify-between px-4 py-3")}>
-            <div><p className="text-xs text-muted-foreground">{label}</p><p className="mt-1 text-2xl font-semibold">{error ? "—" : loading && value == null ? "—" : value ?? 0}</p></div>
+            <div><p className="text-xs text-muted-foreground">{label}</p><p className="mt-1 text-2xl font-semibold">{value ?? "—"}</p></div>
             <Icon size={19} className={tone} />
           </article>
         ))}
@@ -298,12 +353,17 @@ export default function AdminLogManagement() {
           <div>
             <div className="mb-2 flex items-center justify-between gap-2">
               <h3 className="text-xs font-medium text-muted-foreground">Upload History</h3>
-              <button type="button" onClick={() => setRevision((value) => value + 1)} className="text-xs text-cyan-300 hover:text-cyan-200">Refresh</button>
+              <div className="flex flex-wrap items-center gap-2">
+                <TimeRangeSelect label="Upload history time range" className={FIELD} value={historyRange} onChange={setHistoryRange} />
+                <Button type="button" size="sm" variant="outline" disabled={deletingId !== null || !history.data?.length}
+                  onClick={() => setBulkConfirm(true)}>Delete All</Button>
+              </div>
+              <button type="button" onClick={refresh} className="text-xs text-cyan-300 hover:text-cyan-200">Refresh</button>
             </div>
             <div className="max-h-36 overflow-auto rounded-md border border-border">
               <table className="w-full text-left text-xs">
                 <thead className="sticky top-0 bg-card text-muted-foreground"><tr><th className="px-2 py-1.5">Filename</th><th className="px-2 py-1.5">Uploaded by</th><th className="px-2 py-1.5">Date</th><th className="px-2 py-1.5">Size</th><th className="px-2 py-1.5">Status</th><th className="px-2 py-1.5">Action</th></tr></thead>
-                <tbody>{uploads.slice(0, 20).map((item) => <tr key={item.id} className="border-t border-border"><td className="max-w-32 truncate px-2 py-1.5" title={item.filename || ""}>{item.filename || "uploaded log"}</td><td className="px-2 py-1.5">{item.username || "—"}</td><td className="whitespace-nowrap px-2 py-1.5">{formatDate(item.created_at)}</td><td className="whitespace-nowrap px-2 py-1.5">{formatBytes(item.size_bytes)}</td><td className="px-2 py-1.5"><span className={cn("rounded px-1.5 py-0.5 capitalize", item.status === "completed" ? "bg-emerald-500/15 text-emerald-300" : item.status === "failed" ? "bg-rose-500/15 text-rose-300" : "bg-amber-500/15 text-amber-300")}>{item.status}</span></td><td className="px-2 py-1.5"><button type="button" aria-label={`Delete upload ${item.filename || item.id}`} title="Delete this upload and its records" disabled={deletingId === item.id || item.status === "queued" || item.status === "processing"} onClick={() => void deleteUpload(item)} className="rounded p-1 text-muted-foreground hover:bg-rose-500/10 hover:text-rose-300 disabled:opacity-40">{deletingId === item.id ? <Loader2 size={14} className="animate-spin" /> : <Trash2 size={14} />}</button></td></tr>)}{!uploads.length && <tr><td colSpan={6} className="px-2 py-4 text-center text-muted-foreground">No uploads yet</td></tr>}</tbody>
+                <tbody>{(history.data ?? []).slice(0, 20).map((item) => <tr key={item.id} className="border-t border-border"><td className="max-w-32 truncate px-2 py-1.5" title={item.filename || ""}>{item.filename || "uploaded log"}</td><td className="px-2 py-1.5">{item.username || "—"}</td><td className="whitespace-nowrap px-2 py-1.5">{formatDate(item.created_at)}</td><td className="whitespace-nowrap px-2 py-1.5">{formatBytes(item.size_bytes)}</td><td className="px-2 py-1.5"><span className={cn("rounded px-1.5 py-0.5 capitalize", item.status === "completed" ? "bg-emerald-500/15 text-emerald-300" : item.status === "failed" ? "bg-rose-500/15 text-rose-300" : "bg-amber-500/15 text-amber-300")}>{item.status}</span></td><td className="px-2 py-1.5"><button type="button" aria-label={`Delete upload ${item.filename || item.id}`} title="Delete this upload and its records" disabled={deletingId !== null || item.status === "queued" || item.status === "processing"} onClick={() => void deleteUpload(item)} className="rounded p-1 text-muted-foreground hover:bg-rose-500/10 hover:text-rose-300 disabled:opacity-40">{deletingId === item.id ? <Loader2 size={14} className="animate-spin" /> : <Trash2 size={14} />}</button></td></tr>)}{!history.data?.length && <tr><td colSpan={6} className="px-2 py-4 text-center text-muted-foreground">{history.error ? "Upload history unavailable." : history.data ? "No uploads in this time range." : "Loading upload history..."}</td></tr>}</tbody>
               </table>
             </div>
           </div>
@@ -315,9 +375,19 @@ export default function AdminLogManagement() {
         <div className="flex flex-wrap gap-2 p-3">
           <label className="relative min-w-52 flex-1">
             <Search size={15} className="absolute left-3 top-2.5 text-muted-foreground" />
-            <input aria-label="Search logs" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search logs" className="h-9 w-full rounded-md border border-border bg-card pl-9 pr-3 text-sm outline-none focus:border-cyan-500" />
+            <input aria-label="Search logs" maxLength={200} value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search logs" className="h-9 w-full rounded-md border border-border bg-card pl-9 pr-3 text-sm outline-none focus:border-cyan-500" />
           </label>
-          <select aria-label="Filter by severity" value={severity} onChange={(event) => { setSeverity(event.target.value); setPage(1); }} className="h-9 rounded-md border border-border bg-card px-3 text-sm"><option value="">All severities</option>{["critical", "high", "medium", "low", "alert"].map((value) => <option key={value} value={value}>{value}</option>)}</select>
+          <TimeRangeSelect label="Log directory time range" className={FIELD} value={directoryRange}
+            onChange={(value) => { setDirectoryRange(value); setPage(1); }} />
+          <select aria-label="Filter by log source" className={FIELD} value={source}
+            onChange={(event) => { setSource(event.target.value); setPage(1); }}>
+            <option value="">All sources</option>{sources.map((value) => <option key={value}>{value}</option>)}
+          </select>
+          <select aria-label="Filter by uploading user" className={FIELD} value={uploader}
+            onChange={(event) => { setUploader(event.target.value); setPage(1); }}>
+            <option value="">All uploading users</option>{optionQuery.data?.uploaders?.map((value) => <option key={value}>{value}</option>)}
+          </select>
+          <select aria-label="Filter by severity" value={severity} onChange={(event) => { setSeverity(event.target.value); setPage(1); }} className="h-9 rounded-md border border-border bg-card px-3 text-sm"><option value="">All severities</option>{(optionQuery.data?.severities ?? []).map((value) => <option key={value} value={value}>{value}</option>)}</select>
           <select aria-label="Filter by event type" value={eventType} onChange={(event) => { setEventType(event.target.value); setPage(1); }} className="h-9 rounded-md border border-border bg-card px-3 text-sm"><option value="">All event types</option>{eventTypes.map((value) => <option key={value} value={value}>{value}</option>)}</select>
         </div>
         <div className="overflow-x-auto">
@@ -325,24 +395,37 @@ export default function AdminLogManagement() {
             <thead className="bg-card text-muted-foreground"><tr><th className="px-3 py-2">Log ID</th><th className="px-3 py-2">Timestamp</th><th className="px-3 py-2">Log Source</th><th className="px-3 py-2">Event Type</th><th className="px-3 py-2">Severity</th><th className="px-3 py-2">Source IP Address</th><th className="px-3 py-2">Username</th><th className="px-3 py-2">Actions</th></tr></thead>
             <tbody>
               {logs.map((row) => <tr key={row.id} className="border-t border-border hover:bg-accent"><td className="px-3 py-2 font-mono text-cyan-200">{row.id}</td><td className="whitespace-nowrap px-3 py-2">{formatDate(row.timestamp || row.created_at)}</td><td className="px-3 py-2">{row.source || row.source_file || "—"}</td><td className="px-3 py-2">{row.event_type || "—"}</td><td className="px-3 py-2"><span className={cn("rounded px-2 py-0.5 capitalize", ["critical", "high", "alert"].includes((row.severity || "").toLowerCase()) ? "bg-rose-500/20 text-rose-300" : ["medium", "warning"].includes((row.severity || "").toLowerCase()) ? "bg-amber-500/20 text-amber-200" : "bg-emerald-500/15 text-emerald-300")}>{row.severity || "—"}</span></td><td className="px-3 py-2 font-mono">{row.ip_address || "—"}</td><td className="px-3 py-2">{row.username || "—"}</td><td className="whitespace-nowrap px-3 py-2"><button type="button" aria-label={`View log ${row.id}`} title="View details" onClick={() => setSelectedLog(row)} className="rounded p-1 text-cyan-300 hover:bg-cyan-500/10"><Eye size={15} /></button><button type="button" aria-label={`Copy log ${row.id}`} title="Copy raw event" onClick={() => void copyLog(row)} className="rounded p-1 text-cyan-300 hover:bg-cyan-500/10"><Copy size={14} /></button><button type="button" aria-label={`Download log ${row.id}`} title="Download log JSON" onClick={() => downloadLog(row)} className="rounded p-1 text-cyan-300 hover:bg-cyan-500/10"><FileDown size={14} /></button></td></tr>)}
-              {!logs.length && <tr><td colSpan={8} className="px-3 py-10 text-center text-muted-foreground">{loading ? "Loading logs…" : "No logs match these filters."}</td></tr>}
+              {!logs.length && <tr><td colSpan={8} className="px-3 py-10 text-center text-muted-foreground">{loading || searchPending ? "Loading logs..." : directory.error ? "Logs could not be loaded." : "No logs match these filters."}</td></tr>}
             </tbody>
           </table>
         </div>
         <div className="flex items-center justify-between border-t border-border px-3 py-2 text-xs text-muted-foreground">
-          <span>{total.toLocaleString()} log(s) · Page {page} of {pages}</span>
-          <div className="flex gap-2"><Button type="button" size="sm" variant="outline" disabled={page <= 1 || loading} onClick={() => setPage((value) => value - 1)}>Previous</Button><Button type="button" size="sm" variant="outline" disabled={page >= pages || loading} onClick={() => setPage((value) => value + 1)}>Next</Button><Button type="button" size="sm" variant="ghost" disabled={refreshing} onClick={() => setRevision((value) => value + 1)}><RefreshCw size={14} className={refreshing ? "animate-spin" : ""} /></Button></div>
+          <span role="status">{loading || searchPending ? "Loading logs..." : `${total.toLocaleString()} log(s)`} · Page {page} of {pages}</span>
+          <div className="flex gap-2"><Button type="button" size="sm" variant="outline" disabled={page <= 1 || loading} onClick={() => setPage((value) => value - 1)}>Previous</Button><Button type="button" size="sm" variant="outline" disabled={page >= pages || loading} onClick={() => setPage((value) => value + 1)}>Next</Button><Button type="button" size="sm" variant="ghost" aria-label="Refresh logs" disabled={loading} onClick={refresh}><RefreshCw size={14} className={loading ? "animate-spin" : ""} /></Button></div>
         </div>
       </section>
 
       <section className={cn(PANEL, "overflow-hidden")}>
         <div className="flex items-center gap-2 border-b border-border px-4 py-3"><Clock3 size={16} className="text-cyan-300" /><h2 className="font-semibold">Processing History</h2></div>
         <div className="grid gap-2 p-3">
-          {uploads.filter((item) => item.status === "failed" || item.status === "processing" || item.status === "queued").slice(0, 5).map((item) => <div key={item.id} className="grid gap-1 rounded-lg border border-border bg-card p-3 text-xs sm:grid-cols-[1fr_1fr_2fr_auto] sm:items-center"><span>{formatDate(item.created_at)}</span><span className="font-mono">{item.filename || `Upload ${item.id}`}</span><span className="text-muted-foreground">{item.error_message || `${item.logs_parsed} logs parsed · ${item.logs_failed} failed`}</span><span className={item.status === "failed" ? "text-rose-300" : "text-amber-300"}>{item.status}</span><Button type="button" size="sm" variant="ghost" disabled={deletingId === item.id || item.status === "processing" || item.status === "queued"} onClick={() => void deleteUpload(item)} title="Remove failed upload record">{deletingId === item.id ? <Loader2 size={14} className="animate-spin" /> : <X size={14} />}</Button></div>)}
+          {uploads.filter((item) => item.status === "failed" || item.status === "processing" || item.status === "queued").slice(0, 5).map((item) => <div key={item.id} className="grid gap-1 rounded-lg border border-border bg-card p-3 text-xs sm:grid-cols-[1fr_1fr_2fr_auto] sm:items-center"><span>{formatDate(item.created_at)}</span><span className="font-mono">{item.filename || `Upload ${item.id}`}</span><span className="text-muted-foreground">{item.error_message || `${item.logs_parsed} logs parsed · ${item.logs_failed} failed`}</span><span className={item.status === "failed" ? "text-rose-300" : "text-amber-300"}>{item.status}</span><Button type="button" size="sm" variant="ghost" disabled={deletingId !== null || item.status === "processing" || item.status === "queued"} onClick={() => void deleteUpload(item)} title="Remove failed upload record">{deletingId === item.id ? <Loader2 size={14} className="animate-spin" /> : <X size={14} />}</Button></div>)}
           {!uploads.some((item) => item.status === "failed" || item.status === "processing" || item.status === "queued") && <p className="px-1 py-2 text-xs text-muted-foreground">No processing errors.</p>}
         </div>
       </section>
 
+      {bulkConfirm && <div className="fixed inset-0 z-50 grid place-items-center bg-black/60 p-4">
+        <section role="alertdialog" aria-modal="true" aria-labelledby="admin-delete-uploads" className={cn(PANEL, "w-full max-w-md space-y-4 p-5")}>
+          <h2 id="admin-delete-uploads" className="text-lg font-semibold">Delete all uploads in this time range?</h2>
+          <p className="text-sm text-muted-foreground">
+            Delete all completed and failed uploads from all users in {timeRangeLabels[historyRange]}, including uploads beyond the visible rows.
+            Associated logs, alerts, and graph records will be removed. Queued and processing uploads and audit history will be kept.
+          </p>
+          <div className="flex justify-end gap-2">
+            <Button autoFocus variant="outline" onClick={() => setBulkConfirm(false)}>Cancel</Button>
+            <Button variant="destructive" onClick={() => void deleteConfirmed()}>Confirm Delete All</Button>
+          </div>
+        </section>
+      </div>}
       {selectedLog && <div className="fixed inset-0 z-50 flex justify-end bg-black/55" onMouseDown={(event) => { if (event.target === event.currentTarget) setSelectedLog(null); }}>
         <aside role="dialog" aria-modal="true" aria-labelledby="log-details-heading" className="h-full w-full max-w-md overflow-y-auto border-l border-border bg-card p-5 shadow-2xl">
           <div className="mb-5 flex items-center justify-between"><h2 id="log-details-heading" className="text-lg font-semibold">Log Details</h2><button type="button" aria-label="Close log details" onClick={() => setSelectedLog(null)} className="rounded p-1 text-muted-foreground hover:bg-accent"><X size={18} /></button></div>

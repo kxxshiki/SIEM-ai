@@ -17,6 +17,8 @@ class Settings(BaseSettings):
     ENV: str = "development"
 
     DATABASE_URL: str
+    DATABASE_POOL_SIZE: int = 5
+    DATABASE_MAX_OVERFLOW: int = 5
 
     # A local Neo4j Desktop single-instance server is a direct Bolt endpoint.
     NEO4J_URI: str = "bolt://127.0.0.1:7687"

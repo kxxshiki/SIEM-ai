@@ -7,12 +7,13 @@ import {
 } from "lucide-react";
 import Brand from "@/components/Brand";
 import PageSkeleton from "@/components/PageSkeleton";
+import ProfileDropdown from "@/components/layout/ProfileDropdown";
 import SpamAlertNotice, { useSpamAlerts } from "@/components/SpamAlertNotice";
 import NotificationPopup from "@/components/NotificationPopup";
 import { NotificationProvider, useNotifications } from "@/context/NotificationContext";
 import { useAuth } from "@/context/AuthContext";
 import { cn } from "@/lib/utils";
-import { preloadReports } from "@/lib/prefetch";
+import { portalPreloads, preloadAIAnalysis, preloadReports } from "@/lib/prefetch";
 import { startUploadQueue, useUploadQueue } from "@/lib/uploadQueue";
 
 interface NavItem {
@@ -73,6 +74,9 @@ function PortalLayout() {
   const transferring = useUploadQueue().filter((file) => file.state === "queued" || file.state === "uploading").length;
   useEffect(() => {
     if (user?.role === "admin") void preloadReports().catch(() => undefined);
+    if (user?.role !== "admin" && user?.role !== "analyst") return;
+    const timer = window.setTimeout(() => { void preloadAIAnalysis().catch(() => undefined); }, 350);
+    return () => window.clearTimeout(timer);
   }, [user?.role]);
   useEffect(() => { startUploadQueue(); }, [user?.username, user?.role]);
 
@@ -84,7 +88,7 @@ function PortalLayout() {
   return (
     <div className="min-h-screen">
       {/* Top bar */}
-      <header className="fixed inset-x-0 top-0 z-40 flex h-14 items-center gap-3 border-b bg-card px-4">
+      <header className="fixed inset-x-0 top-0 z-[45] flex h-14 items-center gap-3 border-b bg-card px-4">
         <button
           type="button"
           aria-label="Toggle menu"
@@ -118,6 +122,7 @@ function PortalLayout() {
           Live
         </div>
 
+        {user && (user.role === "admin" || user.role === "user") ? <ProfileDropdown user={user} onSignOut={handleLogout} /> :
         <div className="flex items-center gap-2 rounded-md border bg-card px-2.5 py-1">
           <div className="flex h-6 w-6 items-center justify-center rounded-full bg-gradient-to-br from-primary to-brand-purple text-[11px] font-bold text-white">
             {user?.username?.[0]?.toUpperCase()}
@@ -126,7 +131,7 @@ function PortalLayout() {
           <span className="rounded bg-primary/10 px-1.5 py-0.5 text-[10px] font-bold uppercase text-primary">
             {user?.role}
           </span>
-        </div>
+        </div>}
       </header>
 
       {/* Dark overlay behind the open sidebar */}
@@ -154,8 +159,8 @@ function PortalLayout() {
               key={to}
               to={to}
               end={end}
-              onPointerEnter={to === "/reports" ? () => { void preloadReports().catch(() => undefined); } : undefined}
-              onFocus={to === "/reports" ? () => { void preloadReports().catch(() => undefined); } : undefined}
+              onPointerEnter={() => { void portalPreloads[to]?.().catch(() => undefined); }}
+              onFocus={() => { void portalPreloads[to]?.().catch(() => undefined); }}
               onClick={() => setOpen(false)}
               className={({ isActive }) =>
                 cn(

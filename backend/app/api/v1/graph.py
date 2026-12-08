@@ -44,7 +44,7 @@ def graph_health(
 ):
     """Report Neo4j reachability and PostgreSQL-to-graph projection backlog."""
     status = graph_client.status()
-    jobs = db.query(GraphSyncOutbox)
+    jobs = db.query(GraphSyncOutbox).filter(GraphSyncOutbox.deletion_batch.is_(None))
     logs = db.query(LogEntry)
     alerts = db.query(Alert)
     if not scope.unrestricted:
@@ -249,6 +249,7 @@ def sync_alert(
     scope: DataScope = Depends(get_data_scope),
 ):
     """Manually synchronize one alert into Neo4j."""
+    graph_sync_worker.lock_graph_projection(db)
     query = db.query(Alert).filter(Alert.id == alert_id)
     if not scope.unrestricted:
         query = query.filter(Alert.upload_id.in_(scope.upload_ids))

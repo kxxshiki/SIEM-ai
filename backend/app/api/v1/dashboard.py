@@ -1,5 +1,7 @@
 
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
+import json
 from typing import Any, Dict, List, Literal
 
 from fastapi import APIRouter, Depends, Query
@@ -141,12 +143,12 @@ def _command_overview(db: Session, days: int, threat_type: str, country: str, st
     now = datetime.utcnow()
     since = now - timedelta(days=days)
     logs = db.query(LogEntry.id).filter(LogEntry.created_at >= since, LogEntry.created_at <= now)
-    alerts = db.query(Alert.id).select_from(Alert).join(LogEntry, LogEntry.id == Alert.log_id).filter(
+    alerts = db.query(Alert.id).select_from(Alert).filter(
         Alert.created_at >= since.replace(tzinfo=timezone.utc), Alert.created_at <= now.replace(tzinfo=timezone.utc),
     )
     if country:
         logs = logs.filter(LogEntry.country == country)
-        alerts = alerts.filter(LogEntry.country == country)
+        alerts = alerts.join(LogEntry, LogEntry.id == Alert.log_id).filter(LogEntry.country == country)
     if threat_type:
         alerts = alerts.filter(Alert.alert_type == threat_type)
     if status:
@@ -173,13 +175,16 @@ def _command_overview(db: Session, days: int, threat_type: str, country: str, st
         date = bucket.isoformat(timespec="minutes") if hourly else bucket.date().isoformat()
         trend[date] = {"date": date, "critical": 0, "high": 0, "medium": 0, "low": 0, "other": 0}
     bucket_columns = [day, hour] if hourly else [day]
+    severity_totals: dict[str, int] = {}
     for *bucket, severity, value in alerts.with_entities(*bucket_columns, Alert.severity, count).group_by(*bucket_columns, Alert.severity):
         key = f"{bucket[0]}T{int(bucket[1]):02}:00" if hourly else str(bucket[0])
         level = severity.lower()
         trend[key][level if level in ("critical", "high", "medium", "low") else "other"] += value
+        severity_totals[severity] = severity_totals.get(severity, 0) + value
 
     users = (
-        alerts.with_entities(LogEntry.username, count, func.max(Alert.risk_score))
+        (alerts if country else alerts.join(LogEntry, LogEntry.id == Alert.log_id))
+        .with_entities(LogEntry.username, count, func.max(Alert.risk_score))
         .filter(LogEntry.username.isnot(None), LogEntry.username != "")
         .group_by(LogEntry.username).order_by(count.desc(), LogEntry.username).limit(10)
     )
@@ -195,11 +200,12 @@ def _command_overview(db: Session, days: int, threat_type: str, country: str, st
 
     return {
         "generated_at": now.isoformat(),
-        "total_logs": logs.count() if not (threat_type or status) else alerts.with_entities(func.count(func.distinct(Alert.log_id))).scalar(),
+        "total_logs": logs.with_entities(func.count(LogEntry.id)).scalar() if not (threat_type or status) else alerts.with_entities(func.count(func.distinct(Alert.log_id))).scalar(),
         "total_alerts": total,
         "pending_alerts": pending,
         "confirmed_threats": confirmed,
-        "severity": counts(Alert.severity, 12),
+        "severity": [{"name": name, "count": value} for name, value in
+                     sorted(severity_totals.items(), key=lambda item: (-item[1], item[0]))[:12]],
         "threat_types": counts(Alert.alert_type, 5),
         "trend": list(trend.values()),
         "users": [{"name": name, "count": value, "risk": risk} for name, value, risk in users],
@@ -217,9 +223,16 @@ def command_overview(
     _: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
-    # Limit cache cardinality by keeping unfiltered snapshots in cache.
     if threat_type or country or status:
-        return _command_overview(db, days, threat_type, country, status)
+        signature = sha256(json.dumps([days, threat_type, country, status]).encode()).hexdigest()
+        return ttl_cache.cached(
+            f"summary:command-filtered:{signature}", min(settings.SUMMARY_CACHE_SECONDS, 15),
+            lambda: _command_overview(db, days, threat_type, country, status),
+        )
+    return command_overview_snapshot(db, days)
+
+
+def command_overview_snapshot(db: Session, days: int = 1) -> dict:
     return ttl_cache.cached(
         f"summary:command-overview:{days}", settings.SUMMARY_CACHE_SECONDS,
         lambda: _command_overview(db, days, "", "", ""),

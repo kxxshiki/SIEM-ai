@@ -1,12 +1,13 @@
-import { useRef, type ComponentProps, type MutableRefObject } from "react";
+import { useMemo, useSyncExternalStore, type ComponentProps } from "react";
 import { AreaChart, BarChart, Tooltip } from "recharts";
 import { CHART_TOOLTIP } from "@/components/ui/chartTheme";
 
 type Point = { x: number; y: number };
 type ChartProps = ComponentProps<typeof AreaChart>;
+type Pointer = ReturnType<typeof createPointer>;
 
 type CrosshairProps = {
-  pointer: MutableRefObject<Point | null>;
+  pointer: Pointer;
   layout: "horizontal" | "vertical";
   chartWidth: number;
   chartHeight: number;
@@ -29,7 +30,7 @@ function PlotCrosshair({
   const horizontal = layout === "horizontal";
   const plotRight = chartWidth - right;
   const plotBottom = chartHeight - bottom;
-  const mouse = pointer.current;
+  const mouse = useSyncExternalStore(pointer.subscribe, pointer.get);
   const cursorX = mouse ? Math.max(left, Math.min(mouse.x, plotRight)) : horizontal ? points?.[0]?.x ?? x + width / 2 : undefined;
   const cursorY = mouse ? Math.max(top, Math.min(mouse.y, plotBottom)) : horizontal ? undefined : y + height / 2;
 
@@ -44,12 +45,28 @@ function PlotCrosshair({
   );
 }
 
+function createPointer() {
+  let point: Point | null = null;
+  const listeners = new Set<() => void>();
+  return {
+    get: () => point,
+    set(next: Point | null) {
+      point = next;
+      listeners.forEach((listener) => listener());
+    },
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+  };
+}
+
 function usePlotPointer() {
-  const pointer = useRef<Point | null>(null);
+  const pointer = useMemo(createPointer, []);
   const track: NonNullable<ChartProps["onMouseMove"]> = ({ chartX, chartY, isTooltipActive }) => {
-    pointer.current = isTooltipActive && typeof chartX === "number" && typeof chartY === "number"
+    pointer.set(isTooltipActive && typeof chartX === "number" && typeof chartY === "number"
       ? { x: chartX, y: chartY }
-      : null;
+      : null);
   };
 
   return {
@@ -57,7 +74,7 @@ function usePlotPointer() {
     events: {
       onMouseEnter: track,
       onMouseMove: track,
-      onMouseLeave: () => { pointer.current = null; },
+      onMouseLeave: () => pointer.set(null),
     },
   };
 }
@@ -72,7 +89,9 @@ function plotTooltip(cursor: CrosshairProps) {
       isAnimationActive={false}
       wrapperStyle={{ pointerEvents: "none" }}
       labelFormatter={(label, payload) => {
-        const date = payload[0]?.payload?.date;
+        const point = payload[0]?.payload;
+        if (point?.tooltipLabel) return point.tooltipLabel;
+        const date = point?.date;
         return date instanceof Date ? date.toLocaleDateString() : typeof date === "string" ? date : label;
       }}
       cursor={<PlotCrosshair {...cursor} />}

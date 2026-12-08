@@ -34,6 +34,8 @@ export interface Alert {
   recommended_action?: string | null;
   resolved_at?: string | null;
   created_at: string;
+  event_time?: string | null;
+  observed_at?: string | null;
 
   mitre_technique_id?: string | null;
   mitre_technique_name?: string | null;

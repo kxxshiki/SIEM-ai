@@ -4,6 +4,7 @@ export interface User {
   id?: number;
   username: string;
   email?: string;
+  full_name?: string | null;
   role: Role;
 }
 
@@ -12,7 +13,26 @@ export interface LoginResponse {
   token_type: string;
   username: string;
   role: Role;
+  email?: string;
+  full_name?: string | null;
+  dashboard_overview?: AdminDashboardOverview;
 }
+
+type Count = { name: string; count: number };
+type TrendPoint = { date: string; critical: number; high: number; medium: number; low: number; other: number };
+export type AdminDashboardOverview = {
+  generated_at: string;
+  total_logs: number;
+  total_alerts: number;
+  pending_alerts: number;
+  confirmed_threats: number;
+  severity: Count[];
+  threat_types: Count[];
+  trend: TrendPoint[];
+  users: Array<{ name: string; count: number; risk: number }>;
+  mitre: Array<{ tactic: string; id: string; name: string; count: number }>;
+  recent: Array<{ id: number; created_at: string; severity: string; alert_type: string; ip_address: string | null; status: string }>;
+};
 
 export interface Alert {
   id: number;

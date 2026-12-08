@@ -7,8 +7,9 @@ from app.config import settings
 
 engine = create_engine(
     settings.DATABASE_URL,
-    pool_size=5,
-    max_overflow=5,
+    pool_size=settings.DATABASE_POOL_SIZE,
+    max_overflow=settings.DATABASE_MAX_OVERFLOW,
+    pool_use_lifo=True,
     pool_timeout=10,
     pool_pre_ping=True,
     pool_recycle=1800,

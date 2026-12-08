@@ -4,8 +4,11 @@ from time import monotonic, sleep
 from fastapi.testclient import TestClient
 
 from app.config import settings
-from app.db.postgres import engine
+from app.db.postgres import SessionLocal, engine
 from app.main import app
+from app.models.graph_sync_outbox import GraphSyncOutbox
+from app.services import graph_sync_worker
+from app.services.ai_investigation import InvestigationResult
 from app.services import log_processing_service
 from app.graph import graph_client
 from app.tests.helpers import API, GOOD_PW, bearer, login, make_user
@@ -30,7 +33,7 @@ def test_upload_notifications_and_read_state_are_durable_and_private(client, mon
     other_headers = bearer(login(client, other.username, GOOD_PW).json()["access_token"])
 
     first = [_file("mail.json", "spam_detected"), _file("network.json", "ddos")]
-    second = [_file("access.json", "brute_force"), ("files", ("unparseable.json", "{broken", "application/json"))]
+    second = [_file("access.json", "brute_force"), ("files", ("empty-records.json", "[]", "application/json"))]
     for batch in (first, second):
         response = client.post(UPLOAD, headers=headers, files=batch)
         assert response.status_code == 202
@@ -63,8 +66,26 @@ def test_upload_notifications_and_read_state_are_durable_and_private(client, mon
 
     alert_id = int(critical["to"].rsplit("=", 1)[1])
     assert client.put(f"/api/v1/alerts/{alert_id}/action", headers=headers, json={"action": "RESOLVED"}).status_code == 200
+    # Exercise the graph worker's completion path with a successful Neo4j adapter.
+    monkeypatch.setattr(graph_sync_worker.graph_sync_service, "sync_event_to_graph", lambda log: True)
+    monkeypatch.setattr(graph_sync_worker.graph_sync_service, "sync_alert_to_graph", lambda alert, log: True)
+    with SessionLocal() as db:
+        projections = db.query(GraphSyncOutbox.id, GraphSyncOutbox.generation).all()
+    for row in projections:
+        graph_sync_worker._process(row.id, row.generation)
+    assert [item["title"] for item in client.get(FEED, headers=headers).json()["items"]].count("Neo4j graph synchronized") == 2
+
+    from app.api.v1 import alerts
+    monkeypatch.setattr(alerts, "investigate", lambda *args, **kwargs: InvestigationResult(
+        model="test-model", provider="test", analysis="Verified result", execution_time_seconds=0, evidence_count=1,
+    ))
+    for _ in range(2):
+        assert client.post(f"/api/v1/alerts/{alert_id}/investigate", headers=headers).status_code == 200
+    assert [item["title"] for item in client.get(FEED, headers=headers).json()["items"]].count("AI analysis completed") == 1
+
     assert client.post(f"{base}/read", headers=headers).status_code == 204
-    assert client.post(f"{API}/logout", headers=headers).status_code == 200
+    logout_status = client.post(f"{API}/logout", headers=headers).status_code
+    assert logout_status == 204
     assert client.get(FEED, headers=headers).status_code == 401
     engine.dispose()
     monkeypatch.setattr(graph_client, "request_local_startup", lambda: None)

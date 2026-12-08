@@ -184,7 +184,7 @@ export function beginEmailLogin(username: string, password: string): Promise<Log
 }
 
 export function loginAdmin(username: string, password: string): Promise<LoginResponse> {
-  return submitPassword("/auth/admin/login", username, password);
+  return submitPassword("/auth/admin/login?include_dashboard=true", username, password);
 }
 
 export async function verifyLoginEmailOtp(challenge: LoginChallenge, code: string): Promise<LoginResponse> {

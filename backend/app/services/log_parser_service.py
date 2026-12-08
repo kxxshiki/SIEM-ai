@@ -6,6 +6,8 @@ import re
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
+from app.services.normalization_service import normalize_ip
+
 logger = logging.getLogger(__name__)
 
 IPV4_PATTERN = re.compile(
@@ -30,7 +32,13 @@ TIMESTAMP_KEYS = (
 )
 RAW_KEYS = ("raw_log", "message", "msg", "event", "log", "description")
 USERNAME_KEYS = ("username", "user", "user_name", "account", "subjectusername")
-IP_KEYS = ("ip_address", "ip", "src_ip", "source_ip", "client_ip", "remote_addr")
+IP_KEYS = ("src_ip", "source_ip", "srcip", "source.ip", "source.address", "sourceaddress",
+           "client_ip", "client.ip", "remote_addr", "remoteaddress", "ipaddress", "ip_address", "ip", "src")
+SOURCE_TOKEN = re.compile(
+    r"\b(?:from\s+|(?:src(?:_?ip)?|source(?:[._ ](?:ip|address))?|client_ip|remote_addr|rhost)\s*[=:]\s*)"
+    r"""["']?(\[[^\]]+\](?::\d+)?|[\da-f:.%]+)""", re.I,
+)
+DESTINATION_TOKEN = re.compile(r"\b(?:dst(?:_?ip)?|destination(?:[._](?:ip|address))?)\s*[=:]", re.I)
 PLATFORM_KEYS = ("platform", "source_platform", "os", "operating_system", "device_type")
 
 
@@ -41,6 +49,34 @@ def _first_value(record: Dict[str, Any], keys) -> Any:
         if value not in (None, ""):
             return value
     return None
+
+
+def _text_source_ip(text: str) -> Optional[str]:
+    for match in SOURCE_TOKEN.finditer(text):
+        address = normalize_ip(match[1])
+        if address:
+            return address
+    first_field = text.split(maxsplit=1)[0] if text.split(maxsplit=1) else ""
+    address = normalize_ip(first_field)
+    if address:
+        return address
+    if DESTINATION_TOKEN.search(text):
+        return None
+    match = IPV4_PATTERN.search(text)
+    return normalize_ip(match[0]) if match else None
+
+
+def _structured_source_ip(record: Dict[str, Any], raw: Any) -> Optional[str]:
+    fields = {str(key).strip().lower().replace("-", "_").replace(" ", ""): value for key, value in record.items()}
+    for key, value in list(fields.items()):
+        if isinstance(value, dict) and key in {"source", "client", "eventdata", "event_data", "winlog"}:
+            for field, item in value.items():
+                fields.setdefault(f"{key}.{str(field).lower()}", item)
+    for key in (*IP_KEYS, "eventdata.ipaddress", "event_data.ipaddress", "winlog.event_data.ipaddress"):
+        address = normalize_ip(fields.get(key))
+        if address:
+            return address
+    return _text_source_ip(str(raw)) if isinstance(raw, str) else None
 
 
 def parse_timestamp(value: Any) -> Optional[str]:
@@ -104,11 +140,7 @@ def extract_common_fields(record: Dict[str, Any], filename: str) -> Dict[str, An
     raw = _first_value(original, RAW_KEYS)
     timestamp = parse_timestamp(_first_value(original, TIMESTAMP_KEYS))
 
-    ip = _first_value(original, IP_KEYS)
-    if ip is None:
-        text = str(raw or json.dumps(original, default=str))
-        match = IPV4_PATTERN.search(text)
-        ip = match.group(0) if match else None
+    ip = _structured_source_ip(original, raw)
 
     username = _first_value(original, USERNAME_KEYS)
     if username is None:
@@ -124,7 +156,7 @@ def extract_common_fields(record: Dict[str, Any], filename: str) -> Dict[str, An
 
     result = {
         "timestamp": timestamp,
-        "source": str(original.get("source") or platform).lower(),
+        "source": str(original.get("source") if isinstance(original.get("source"), str) else platform).lower(),
         "event_type": original.get("event_type") or original.get("eventType"),
         "username": str(username) if username is not None else None,
         "ip_address": str(ip) if ip is not None else None,
@@ -173,7 +205,7 @@ def parse_line(line: str, filename: str = "") -> Dict[str, Any]:
             if timestamp:
                 break
 
-    ip_match = IPV4_PATTERN.search(text)
+    source_ip = _text_source_ip(text)
     username = None
     for pattern in USERNAME_PATTERNS:
         match = pattern.search(text)
@@ -187,7 +219,7 @@ def parse_line(line: str, filename: str = "") -> Dict[str, Any]:
         "source": platform.lower(),
         "event_type": None,
         "username": username,
-        "ip_address": ip_match.group(0) if ip_match else None,
+        "ip_address": source_ip,
         "device": None,
         "severity": None,
         "platform": platform,

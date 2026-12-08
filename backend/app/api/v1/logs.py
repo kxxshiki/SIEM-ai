@@ -3,7 +3,8 @@ import logging
 import os
 import tempfile
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from uuid import uuid4
 from pathlib import Path, PurePath
 from typing import Annotated, Any, Dict, List
 
@@ -15,8 +16,10 @@ from fastapi import (
     Form,
     HTTPException,
     Query,
+    Response,
     UploadFile,
 )
+from fastapi.responses import JSONResponse
 from sqlalchemy import delete, func, insert, literal_column, or_, select, tuple_
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
@@ -26,6 +29,7 @@ from app.config import settings
 from app.core import ttl_cache
 from app.core.scope import DataScope, get_data_scope
 from app.core.security import require_admin
+from app.core.time_range import TimeRange, range_start
 from app.models.log_entry import LogEntry
 from app.models.alert import Alert
 from app.models.upload import Upload, UploadFingerprint
@@ -36,7 +40,7 @@ from app.schemas.log import LogListResponse, UploadHistoryItem
 from app.services.log_parser_service import parse_file_content
 from app.services.log_processing_service import MAX_FILES_PER_BATCH
 from app.services.normalization_service import normalize
-from app.services import rule_engine_service, ml_service, upload_worker
+from app.services import rule_engine_service, ml_service, upload_worker, graph_sync_worker
 from app.services.notifications import register_batch
 from app.services.alert_investigation_service import investigate_alerts_batch
 
@@ -609,11 +613,12 @@ def admin_log_summary(
     """Aggregate ingestion totals for the administrator log workspace."""
     today = datetime.now(timezone.utc).date()
     start = datetime.combine(today, datetime.min.time())
-    total_logs = db.query(func.count(LogEntry.id)).scalar() or 0
-    logs_today = db.query(func.count(LogEntry.id)).filter(LogEntry.created_at >= start).scalar() or 0
-    upload_count = db.query(func.count(Upload.id)).scalar() or 0
-    parsed = db.query(func.coalesce(func.sum(Upload.logs_parsed), 0)).scalar() or 0
-    failed = db.query(func.coalesce(func.sum(Upload.logs_failed), 0)).scalar() or 0
+    total_logs, logs_today = db.query(
+        func.count(), func.count().filter(LogEntry.created_at >= start),
+    ).select_from(LogEntry).one()
+    upload_count, parsed, failed = db.query(
+        func.count(), func.coalesce(func.sum(Upload.logs_parsed), 0), func.coalesce(func.sum(Upload.logs_failed), 0),
+    ).one()
     processed = parsed + failed
     return {
         "total_logs": int(total_logs),
@@ -627,6 +632,7 @@ def admin_log_summary(
 @router.get("/uploads", response_model=List[UploadHistoryItem])
 def list_uploads(
     limit: int = Query(default=100, ge=1, le=500),
+    time_range: TimeRange = "all",
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -634,34 +640,105 @@ def list_uploads(
     role = getattr(current_user.role, "value", current_user.role)
     if role not in {"admin", "analyst"}:
         query = query.filter(Upload.username == current_user.username)
-    return query.order_by(Upload.created_at.desc()).limit(limit).all()
+    start = range_start(time_range)
+    if start:
+        query = query.filter(Upload.created_at >= start)
+    return query.order_by(Upload.created_at.desc(), Upload.id.desc()).limit(limit).all()
+
+
+def _delete_upload_records(db: Session, uploads: list[Upload], actor: str, *, bulk: bool) -> dict:
+    ids = [upload.id for upload in uploads]
+    if not ids:
+        return {"deleted_ids": [], "graph_batch": None}
+    log_ids = list(db.scalars(select(LogEntry.id).where(LogEntry.upload_id.in_(ids))))
+    log_scope = select(LogEntry.id).where(LogEntry.upload_id.in_(ids))
+    alert_scope = or_(Alert.upload_id.in_(ids), Alert.log_id.in_(log_scope))
+    alert_ids = list(db.scalars(select(Alert.id).where(alert_scope)))
+    batch = uuid4().hex if log_ids or alert_ids else None
+    if batch:
+        for offset in range(0, max(len(log_ids), len(alert_ids)), 1000):
+            db.add(GraphSyncOutbox(
+                sync_key=f"delete:{batch}:{offset}", deletion_batch=batch,
+                deletion={"log_ids": log_ids[offset:offset + 1000], "alert_ids": alert_ids[offset:offset + 1000]},
+            ))
+    db.execute(delete(Alert).where(alert_scope).execution_options(synchronize_session=False))
+    db.execute(delete(LogEntry).where(LogEntry.upload_id.in_(ids)).execution_options(synchronize_session=False))
+    db.add_all([
+        AuditLog(user=actor, action="delete_log_upload", target=f"{upload.filename or 'Upload'} [#{upload.id}]")
+        for upload in uploads
+    ])
+    if bulk:
+        db.add(AuditLog(user=actor, action="delete_log_uploads", target=f"{len(ids)} uploads"))
+    db.execute(delete(Upload).where(Upload.id.in_(ids)).execution_options(synchronize_session=False))
+    db.commit()
+    ttl_cache.invalidate_prefix("summary:")
+    if batch:
+        graph_sync_worker.notify()
+    return {"deleted_ids": ids, "graph_batch": batch}
+
+
+@router.delete("/admin/uploads")
+def delete_uploads(
+    confirm: bool = Query(False),
+    time_range: TimeRange = "all",
+    before: datetime = Query(...),
+    db: Session = Depends(get_db),
+    admin: User = Depends(require_admin),
+):
+    if not confirm:
+        raise HTTPException(400, "Bulk deletion requires confirmation.")
+    upper = before.astimezone(timezone.utc).replace(tzinfo=None) if before.tzinfo else before
+    upper = min(upper, datetime.utcnow())
+    graph_sync_worker.lock_graph_projection(db, exclusive=True)
+    scope = select(Upload).where(Upload.created_at <= upper, Upload.status.in_(("completed", "failed")))
+    if time_range != "all":
+        scope = scope.where(Upload.created_at >= upper - timedelta(days={"24h": 1, "7d": 7, "30d": 30}[time_range]))
+    uploads = list(db.scalars(scope.order_by(Upload.id).with_for_update()))
+    return _delete_upload_records(db, uploads, admin.username, bulk=True)
+
+
+@router.get("/admin/upload-deletions/{batch}")
+def upload_deletion_status(
+    batch: str, db: Session = Depends(get_db), _: User = Depends(require_admin),
+):
+    if len(batch) != 32 or any(character not in "0123456789abcdef" for character in batch):
+        raise HTTPException(404, "Deletion operation not found.")
+    total, remaining = db.query(
+        func.count(), func.count().filter(GraphSyncOutbox.status != "synced"),
+    ).filter(GraphSyncOutbox.deletion_batch == batch).one()
+    if not total:
+        raise HTTPException(404, "Deletion operation not found.")
+    return {"complete": not remaining}
 
 
 @router.delete("/uploads/{upload_id}", status_code=204)
 def delete_upload(
     upload_id: int,
+    receipt: bool = False,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    upload = db.query(Upload).filter(Upload.id == upload_id).first()
-    if upload is None:
-        raise HTTPException(status_code=404, detail="Upload not found")
+    graph_sync_worker.lock_graph_projection(db, exclusive=True)
+    upload = db.scalar(select(Upload).where(Upload.id == upload_id).with_for_update())
     role = getattr(current_user.role, "value", current_user.role)
-    if role != "admin" and upload.username != current_user.username:
+    if upload is None or (role != "admin" and upload.username != current_user.username):
         raise HTTPException(status_code=404, detail="Upload not found")
     if upload.status in {"queued", "processing"}:
         raise HTTPException(status_code=409, detail="Upload is still processing")
+    result = _delete_upload_records(db, [upload], current_user.username, bulk=False)
+    if receipt and role == "admin":
+        return JSONResponse(result)
+    return Response(status_code=204)
 
-    db.query(Alert).filter(Alert.upload_id == upload_id).delete(synchronize_session=False)
-    db.query(LogEntry).filter(LogEntry.upload_id == upload_id).delete(synchronize_session=False)
-    db.add(AuditLog(
-        user=current_user.username,
-        action="delete_log_upload",
-        target=upload.filename or str(upload_id),
-    ))
-    db.delete(upload)
-    db.commit()
-    ttl_cache.invalidate_prefix("summary:")
+
+@router.get("/admin/directory-filters")
+def directory_filters(db: Session = Depends(get_db), _: User = Depends(require_admin)):
+    def distinct(column):
+        return list(db.scalars(select(column).where(column.isnot(None), column != "").distinct().order_by(column)))
+    return ttl_cache.cached("summary:log-directory-filters", settings.SUMMARY_CACHE_SECONDS, lambda: {
+        "sources": distinct(LogEntry.source), "event_types": distinct(LogEntry.event_type),
+        "severities": distinct(LogEntry.severity), "uploaders": distinct(Upload.username),
+    })
 
 
 @router.get("", response_model=LogListResponse)
@@ -672,6 +749,8 @@ def get_logs(
     platform: str = None,
     source: str = None,
     event_type: str = None,
+    time_range: TimeRange = "all",
+    uploader: str = Query("", max_length=255),
     search: str = Query(default="", max_length=200),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
@@ -685,6 +764,11 @@ def get_logs(
     if not scope.unrestricted:
         query = query.filter(LogEntry.upload_id.in_(scope.upload_ids))
 
+    start = range_start(time_range)
+    if start:
+        query = query.filter(func.coalesce(LogEntry.timestamp, LogEntry.created_at) >= start)
+    if uploader:
+        query = query.filter(LogEntry.upload_id.in_(select(Upload.id).where(Upload.username == uploader)))
     if severity:
         query = query.filter(LogEntry.severity == severity)
     if platform:
@@ -694,18 +778,17 @@ def get_logs(
     if event_type:
         query = query.filter(LogEntry.event_type == event_type)
     if search.strip():
-        pattern = f"%{search.strip()}%"
         query = query.filter(or_(
-            LogEntry.source.ilike(pattern),
-            LogEntry.event_type.ilike(pattern),
-            LogEntry.username.ilike(pattern),
-            LogEntry.ip_address.ilike(pattern),
-            LogEntry.raw_log.ilike(pattern),
+            LogEntry.source.icontains(search.strip(), autoescape=True),
+            LogEntry.event_type.icontains(search.strip(), autoescape=True),
+            LogEntry.username.icontains(search.strip(), autoescape=True),
+            LogEntry.ip_address.icontains(search.strip(), autoescape=True),
+            LogEntry.raw_log.icontains(search.strip(), autoescape=True),
         ))
 
-    total = query.count()
+    total = query.with_entities(func.count(LogEntry.id)).scalar()
     logs = (
-        query.order_by(LogEntry.created_at.desc())
+        query.order_by(LogEntry.created_at.desc().nulls_last(), LogEntry.id.desc())
         .offset(skip)
         .limit(limit)
         .all()
