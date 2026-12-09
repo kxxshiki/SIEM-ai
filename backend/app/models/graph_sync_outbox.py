@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import JSON, Column, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint
+from sqlalchemy import JSON, Column, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint, text
 
 from app.db.base import Base
 
@@ -12,6 +12,8 @@ class GraphSyncOutbox(Base):
     __table_args__ = (
         UniqueConstraint("sync_key", name="uq_graph_sync_outbox_sync_key"),
         Index("ix_graph_sync_outbox_pending", "status", "next_attempt_at"),
+        Index("ix_graph_sync_outbox_active_id", "id",
+              postgresql_where=text("status IN ('queued', 'retry', 'processing')")),
         Index("ix_graph_sync_outbox_deletion_batch", "deletion_batch"),
         Index("ix_graph_sync_outbox_log", "log_id"),
         Index("ix_graph_sync_outbox_alert", "alert_id"),

@@ -36,7 +36,7 @@ interface GraphHealth {
   retrying?: number;
   sync_error?: string | null;
 }
-interface GraphPayload { nodes: GraphNode[]; edges: GraphEdge[] }
+interface GraphPayload { nodes: GraphNode[]; edges: GraphEdge[]; next_before?: number | null }
 type LayoutMode = "force" | "hierarchical";
 
 const NODE_COLORS: Record<string, string> = {
@@ -189,29 +189,45 @@ export default function ThreatGraph() {
   const graphKey = portal ? scopeKey : "graph";
   const params = portal ? selection : {};
   const [search, setSearch] = useState("");
+  const [term, setTerm] = useState("");
+  const [page, setPage] = useState<{ filter: string; before: number }>();
+  useEffect(() => {
+    const timer = window.setTimeout(() => setTerm(search.trim()), 220);
+    return () => window.clearTimeout(timer);
+  }, [search]);
   const [severityFilter, setSeverityFilter] = useState("all");
   const [relationshipFilter, setRelationshipFilter] = useState("all");
   const [selected, setSelected] = useState<GraphNode | null>(null);
   const [layout, setLayout] = useState<LayoutMode>("force");
   const [zoom, setZoom] = useState(1);
+  const filterKey = JSON.stringify([graphKey, term, severityFilter, relationshipFilter]);
+  const before = page?.filter === filterKey ? page.before : undefined;
+  const viewKey = portal ? filterKey + ":" + (before ?? "") : graphKey;
 
   const connectionQuery = useCachedQuery("graph-connection", () =>
-    api.get<{ available: boolean; checked: boolean; message: string }>("/graph/connection", { timeout: 5000 })
+    api.get<{ available: boolean; checked: boolean; message: string; relationship_types?: string[] }>("/graph/connection", { timeout: 5000 })
       .then(({ data }) => data), { pollMs: 2500, registerRefresh: false });
   const connection = connectionQuery.data;
-  useEffect(() => setSelected(null), [graphKey]);
+  useEffect(() => setSelected(null), [viewKey]);
   const connectionError = Boolean(connectionQuery.error);
   const connected = connection?.available === true && !connectionError;
 
   const graphOptions = { enabled: connected && (!portal || ready), pollMs: portal ? 3000 : 12000, registerRefresh: false };
   const healthQuery = useCachedQuery(`${graphKey}-health`, () =>
     api.get<GraphHealth>("/graph/health", { timeout: 15000, params }).then(({ data }) => data), graphOptions);
-  const graphQuery = useCachedQuery(`${graphKey}-visualization`, (refresh) =>
+  const graphQuery = useCachedQuery(`${graphKey}-visualization:${viewKey}`, (refresh) =>
     api.get<GraphPayload>("/graph/visualization", {
-      timeout: portal ? 60000 : 15000, params: { ...params, limit: 300, edge_limit: 1200, refresh },
+      timeout: portal ? 60000 : 15000, params: { ...params, limit: portal ? 30 : 300, edge_limit: portal ? 300 : 1200, refresh,
+        ...(portal ? { before, search: term, severity: severityFilter === "all" ? "" : severityFilter,
+          relationship: relationshipFilter === "all" ? "" : relationshipFilter } : {}) },
     }).then(({ data }) => data), graphOptions);
 
   const health = connected ? healthQuery.data : undefined;
+  const pending = health?.pending_syncs;
+  const refreshProjection = graphQuery.refresh;
+  useEffect(() => {
+    if (portal && connected && pending !== undefined && ready) void refreshProjection();
+  }, [connected, pending, portal, ready, refreshProjection]);
   const graph = connected && graphQuery.data ? graphQuery.data : EMPTY_GRAPH;
   const loading = (!portal || ready) && connected && !graphQuery.data && !graphQuery.error;
   const error = graphQuery.error ? getErrorMessage(graphQuery.error, "Could not load the graph.") : "";
@@ -226,9 +242,10 @@ export default function ThreatGraph() {
 
   const relationshipTypes = useMemo(() => [...new Set(graph.edges.map((edge) => edge.type))].sort(), [graph.edges]);
   const filteredNodes = useMemo(() => graph.nodes.filter((node) => {
+    if (portal) return true;
     const searchable = `${node.labels.join(" ")} ${node.id} ${Object.values(node.properties).map(displayValue).join(" ")}`.toLowerCase();
     return searchable.includes(search.toLowerCase()) && (severityFilter === "all" || severityOf(node) === severityFilter);
-  }).slice(0, 120), [graph.nodes, search, severityFilter]);
+  }).slice(0, portal ? 300 : 120), [graph.nodes, portal, search, severityFilter]);
   const filteredIds = useMemo(() => new Set(filteredNodes.map((node) => node.id)), [filteredNodes]);
   const filteredEdges = useMemo(() => graph.edges.filter((edge) => filteredIds.has(edge.source) && filteredIds.has(edge.target) && (relationshipFilter === "all" || edge.type === relationshipFilter)), [graph.edges, filteredIds, relationshipFilter]);
   const labels = useMemo(() => [...new Set(graph.nodes.flatMap((node) => node.labels))].sort(), [graph.nodes]);
@@ -289,13 +306,18 @@ export default function ThreatGraph() {
       </Panel>
 
       <div className="space-y-4">
+        {portal && (before || graph.next_before) && <div className="flex flex-wrap gap-2">
+          {before && <Button variant="outline" size="sm" onClick={() => setPage(undefined)}>Latest events</Button>}
+          {graph.next_before && <Button variant="outline" size="sm"
+            onClick={() => setPage({ filter: filterKey, before: graph.next_before! })}>Load older events</Button>}
+        </div>}
         <Panel title="Graph filters and search" subtitle="Filter live nodes and relationships">
-          <label className="relative block"><Search size={13} className="absolute left-2.5 top-2.5 text-muted-foreground" /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search entities / properties" className="h-9 w-full rounded-md border bg-card pl-8 pr-2 text-xs outline-none focus:ring-2 focus:ring-ring" /></label>
+          <label className="relative block"><Search size={13} className="absolute left-2.5 top-2.5 text-muted-foreground" /><input value={search} onChange={(event) => setSearch(event.target.value)} aria-label="Search graph" placeholder="Search IP, user, host, event, alert, or MITRE" maxLength={150} className="h-9 w-full rounded-md border bg-card pl-8 pr-2 text-xs outline-none focus:ring-2 focus:ring-ring" /></label>
           <label className="mt-3 block text-[10px] font-medium text-muted-foreground">Severity</label>
           <select value={severityFilter} onChange={(event) => setSeverityFilter(event.target.value)} className="mt-1 h-8 w-full rounded-md border bg-card px-2 text-xs capitalize"><option value="all">All severities</option>{SEVERITIES.slice(1).map((value) => <option key={value} value={value}>{value}</option>)}</select>
           <label className="mt-3 block text-[10px] font-medium text-muted-foreground">Relationship</label>
-          <select value={relationshipFilter} onChange={(event) => setRelationshipFilter(event.target.value)} className="mt-1 h-8 w-full rounded-md border bg-card px-2 text-xs"><option value="all">All relationships</option>{relationshipTypes.map((type) => <option key={type} value={type}>{type}</option>)}</select>
-          <div className="mt-3 flex items-center gap-2 text-[10px] text-muted-foreground"><Filter size={12} />Displaying up to 120 matching nodes</div>
+          <select aria-label="Relationship type" value={relationshipFilter} onChange={(event) => setRelationshipFilter(event.target.value)} className="mt-1 h-8 w-full rounded-md border bg-card px-2 text-xs"><option value="all">All relationships</option>{(portal ? connection?.relationship_types ?? relationshipTypes : relationshipTypes).map((type) => <option key={type} value={type}>{type}</option>)}</select>
+          <div className="mt-3 flex items-center gap-2 text-[10px] text-muted-foreground"><Filter size={12} />Displaying up to {portal ? 300 : 120} matching nodes</div>
         </Panel>
 
         <Panel title="Selected node details" subtitle={selected ? `${primaryLabel(selected)} · ${selected.id}` : "Select a node in the graph"}>
@@ -317,7 +339,8 @@ export default function ThreatGraph() {
       <Panel title="Threat correlation" subtitle="Entities connected to multiple graph records" action={<GitBranch size={14} className="text-violet-500" />}>
         {correlationNodes.length ? <div className="space-y-2">{correlationNodes.map(([id, related]) => {
           const node = graph.nodes.find((item) => item.id === id)!;
-          return <div key={id} className="flex items-center justify-between gap-3 rounded-md border bg-card px-3 py-2"><div className="min-w-0"><p className="truncate text-xs font-medium">{nodeName(node)}</p><p className="text-[10px] text-muted-foreground">{primaryLabel(node)}</p></div><span className="shrink-0 rounded-full bg-primary/10 px-2 py-1 text-[10px] text-primary">{related.size} links</span></div>;
+          return <div key={id} className="flex items-center justify-between gap-3 rounded-md border bg-card px-3 py-2"><div className="min-w-0"><button type="button" title="Search for this correlated entity" className="max-w-full truncate text-left text-xs font-medium hover:underline"
+            onClick={() => { setSearch(nodeName(node)); setRelationshipFilter("all"); }}>{nodeName(node)}</button><p className="text-[10px] text-muted-foreground">{primaryLabel(node)}</p></div><span className="shrink-0 rounded-full bg-primary/10 px-2 py-1 text-[10px] text-primary">{related.size} links</span></div>;
         })}</div> : <p className="py-5 text-center text-xs text-muted-foreground">No shared entity clusters found.</p>}
       </Panel>
       <Panel title="Recent graph activity" subtitle="Latest event nodes from Neo4j" action={<Clock3 size={14} className="text-sky-500" />}>

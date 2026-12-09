@@ -32,7 +32,7 @@ function Popup({ onOpen }: { onOpen: () => void }) {
              }}
              className={cn("pointer-events-auto relative w-full max-w-md rounded-2xl border bg-card shadow-2xl",
                critical ? "border-red-500/60 shadow-red-500/15" : "border-border shadow-primary/15")}>
-        <Link to={`/notifications?notice=${popup.id}`} onClick={() => { onOpen(); void dismiss(popup.id); }}
+        <Link to={popup.to} onClick={() => { onOpen(); void dismiss(popup.id); }}
               className="block rounded-2xl p-5 pr-12 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring">
           <div role={critical ? "alert" : "status"} className="flex gap-3">
             <Bell size={20} aria-hidden="true" className={cn("mt-0.5 shrink-0",
@@ -41,7 +41,7 @@ function Popup({ onOpen }: { onOpen: () => void }) {
               <p className="font-semibold">{popup.title}</p>
               <p className="mt-1 break-words text-sm text-muted-foreground">{popup.description}</p>
               <time className="mt-2 block text-xs text-muted-foreground" dateTime={popup.timestamp}>{formatDateTime(popup.timestamp)}</time>
-              <span className="mt-2 block text-sm font-medium text-brand-purple">Open in Notifications</span>
+              <span className="mt-2 block text-sm font-medium text-brand-purple">{popup.action}</span>
             </div>
           </div>
         </Link>

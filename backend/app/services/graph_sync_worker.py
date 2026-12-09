@@ -4,7 +4,7 @@ import logging
 import threading
 from datetime import datetime, timedelta
 
-from sqlalchemy import or_, select, text
+from sqlalchemy import and_, case, func, or_, select, text, tuple_, update
 from sqlalchemy.dialects.postgresql import insert
 
 from app.db.postgres import SessionLocal
@@ -22,9 +22,15 @@ _constraints_ready = False
 _lock = threading.Lock()
 POLL_SECONDS = 2
 STALE_LOCK_SECONDS = 120
+PROJECTION_BATCH_SIZE = 500
+REPAIR_BATCH_SIZE = 500
 
 
 def _claim_one() -> tuple[int, int] | None:
+    return next(iter(_claim_jobs(1)), None)
+
+
+def _claim_jobs(limit: int, *, newer_than: int | None = None) -> list[tuple[int, int]]:
     db = SessionLocal()
     try:
         now = datetime.utcnow()
@@ -36,29 +42,36 @@ def _claim_one() -> tuple[int, int] | None:
             .where(LogEntry.id == GraphSyncOutbox.log_id, Upload.session_id.isnot(None),
                    Upload.status != "completed").exists()
         )
-        row = db.execute(
-            select(GraphSyncOutbox).where(~uncommitted_upload)
+        query = select(GraphSyncOutbox).where(
+            text("graph_sync_outbox.status IN ('queued', 'retry', 'processing')"),
+            ~uncommitted_upload,
+        )
+        if newer_than is not None:
+            query = query.where(GraphSyncOutbox.id > newer_than)
+        rows = db.scalars(
+            query
             .where(or_(
                 ((GraphSyncOutbox.status.in_(("queued", "retry"))) &
                  (GraphSyncOutbox.next_attempt_at <= now)),
-                ((GraphSyncOutbox.status == "processing") & (GraphSyncOutbox.locked_at < stale)),
+                ((GraphSyncOutbox.status == "processing") &
+                 or_(GraphSyncOutbox.locked_at.is_(None), GraphSyncOutbox.locked_at < stale)),
             ))
             .order_by(GraphSyncOutbox.id)
-            .limit(1)
+            .limit(limit)
             .with_for_update(skip_locked=True)
-        ).scalar_one_or_none()
-        if row is None:
-            db.rollback()
-            return None
-        row.status = "processing"
-        row.locked_at = now
-        row.attempts += 1
+        ).all()
+        claimed = []
+        for row in rows:
+            row.status = "processing"
+            row.locked_at = now
+            row.attempts += 1
+            claimed.append((row.id, row.generation))
         db.commit()
-        return row.id, row.generation
+        return claimed
     except Exception:
         db.rollback()
         logger.exception("Could not claim Neo4j outbox work")
-        return None
+        return []
     finally:
         db.close()
 
@@ -126,30 +139,139 @@ def _process(outbox_id: int, generation: int) -> None:
         db.commit()
 
 
+def _process_batch(items: list[tuple[int, int]]) -> None:
+    claimed = dict(items)
+    with SessionLocal() as db:
+        deletions = db.scalars(select(GraphSyncOutbox.id).where(
+            GraphSyncOutbox.id.in_(claimed), GraphSyncOutbox.deletion_batch.isnot(None),
+        )).all()
+    for job_id in deletions:
+        _process(job_id, claimed.pop(job_id))
+    if not claimed:
+        return
+    with SessionLocal() as db:
+        lock_graph_projection(db)
+        db.execute(text("SELECT pg_advisory_xact_lock(18430, id) FROM unnest(CAST(:ids AS integer[])) id ORDER BY id"),
+                   {"ids": sorted(claimed)})
+        ready = db.execute(
+            select(GraphSyncOutbox, LogEntry, Alert, Upload)
+            .join(LogEntry, GraphSyncOutbox.log_id == LogEntry.id)
+            .outerjoin(Alert, GraphSyncOutbox.alert_id == Alert.id)
+            .outerjoin(Upload, LogEntry.upload_id == Upload.id)
+            .where(GraphSyncOutbox.id.in_(claimed), GraphSyncOutbox.status == "processing")
+        ).unique().all()
+        rows = [row for row in ready if row[0].generation == claimed[row[0].id]]
+        if not rows:
+            return
+        synced = graph_sync_service.sync_batch([(log, alert, upload) for _, log, alert, upload in rows])
+        if synced or not graph_client.status(probe=False)["available"]:
+            now = datetime.utcnow()
+            values = dict(status="synced", synced_at=now, last_error=None) if synced else dict(
+                status="retry", last_error="Neo4j write failed or Neo4j is unavailable.",
+                next_attempt_at=case(
+                    {job.id: now + timedelta(seconds=min(300, 2 ** min(job.attempts, 8))) for job, *_ in rows},
+                    value=GraphSyncOutbox.id,
+                ),
+            )
+            db.execute(update(GraphSyncOutbox).where(
+                tuple_(GraphSyncOutbox.id, GraphSyncOutbox.generation, GraphSyncOutbox.locked_at).in_(
+                    [(job.id, job.generation, job.locked_at) for job, *_ in rows]
+                ),
+                GraphSyncOutbox.status == "processing",
+            ).values(locked_at=None, **values).execution_options(synchronize_session=False))
+            db.commit()
+            return
+    # A malformed projection must not keep healthy rows from being written.
+    if len(items) == 1:
+        _process(*items[0])
+    else:
+        active = [(job.id, claimed[job.id]) for job, *_ in rows]
+        for item in active:
+            _process(*item)
+
+
+def _repair_page(kind: str, after: int) -> int | None:
+    """Queue missing PostgreSQL jobs and check existing receipts against Neo4j."""
+    with SessionLocal() as db:
+        if kind == "log":
+            query = select(LogEntry.id, LogEntry.id.label("log_id"), GraphSyncOutbox.status).select_from(LogEntry)
+            identity = LogEntry.id
+            job_filter = and_(GraphSyncOutbox.log_id == LogEntry.id, GraphSyncOutbox.alert_id.is_(None))
+            cypher = "MATCH (e:Event) WHERE e.log_id IN $ids RETURN e.log_id AS id"
+        else:
+            query = select(Alert.id, Alert.log_id, GraphSyncOutbox.status).select_from(Alert).join(LogEntry, LogEntry.id == Alert.log_id)
+            identity = Alert.id
+            job_filter = GraphSyncOutbox.alert_id == Alert.id
+            cypher = "MATCH (e:Event)-[:TRIGGERED]->(a:Alert) WHERE a.alert_id IN $ids RETURN a.alert_id AS id"
+        rows = db.execute(query.outerjoin(Upload, LogEntry.upload_id == Upload.id)
+                          .outerjoin(GraphSyncOutbox, job_filter)
+                          .where(identity > after, or_(Upload.id.is_(None), Upload.status == "completed"),
+                                 or_(GraphSyncOutbox.status.is_(None), GraphSyncOutbox.status == "synced"))
+                          .order_by(identity).limit(REPAIR_BATCH_SIZE)).all()
+        if not rows:
+            return None
+        synced_ids = [row.id for row in rows if row.status == "synced"]
+        observed = graph_client.run_read(cypher, {"ids": synced_ids}) if synced_ids else []
+        if observed is None:
+            return after
+        present = {item["id"] for item in observed}
+        missing = [dict(sync_key=f"{kind}:{row.id}", log_id=row.log_id,
+                        alert_id=row.id if kind == "alert" else None)
+                   for row in rows if row.id not in present]
+        if missing:
+            statement = insert(GraphSyncOutbox).values(missing)
+            db.execute(statement.on_conflict_do_update(
+                index_elements=[GraphSyncOutbox.sync_key],
+                set_=dict(status="queued", generation=GraphSyncOutbox.generation + 1,
+                          next_attempt_at=datetime.utcnow(), locked_at=None, last_error=None),
+                where=GraphSyncOutbox.status == "synced",
+            ))
+            db.commit()
+            logger.info("Queued %s missing %s graph projections.", len(missing), kind)
+        return rows[-1].id
+
+
 def _run() -> None:
     global _constraints_ready
+    repair_type, repair_cursor = "log", 0
+    historical_watermark = None
+    new_batches = 0
     while not _stop.is_set():
-        if not graph_client.is_available():
-            _wake.wait(POLL_SECONDS)
-            _wake.clear()
-            continue
-        if not _constraints_ready:
-            _constraints_ready = graph_schema.setup_constraints()
-            if not _constraints_ready:
-                _wake.wait(POLL_SECONDS)
-                _wake.clear()
-                continue
-        item = _claim_one()
-        if item is None:
-            _wake.wait(POLL_SECONDS)
-            _wake.clear()
-            continue
         try:
-            _process(*item)
+            if not graph_client.is_available():
+                graph_client.request_local_startup()
+                _constraints_ready = False
+                repair_type, repair_cursor = "log", 0
+            elif _constraints_ready or graph_schema.setup_constraints():
+                _constraints_ready = True
+                if historical_watermark is None:
+                    with SessionLocal() as db:
+                        historical_watermark = db.scalar(select(func.max(GraphSyncOutbox.id))) or 0
+                # Keep a lane open for new work without starving the historical queue.
+                if new_batches < 3:
+                    items = _claim_jobs(PROJECTION_BATCH_SIZE, newer_than=historical_watermark)
+                    if items:
+                        _process_batch(items)
+                        new_batches += 1
+                        continue
+                new_batches = 0
+                items = _claim_jobs(PROJECTION_BATCH_SIZE)
+                if items:
+                    _process_batch(items)
+                    continue
+                if repair_type:
+                    cursor = _repair_page(repair_type, repair_cursor)
+                    if cursor is None:
+                        repair_type, repair_cursor = ("alert" if repair_type == "log" else ""), 0
+                    elif cursor != repair_cursor:
+                        repair_cursor = cursor
+                        continue
+            else:
+                _constraints_ready = False
         except Exception:
-            logger.exception("Graph projection interrupted for outbox id=%s", item[0])
-            _wake.wait(POLL_SECONDS)
-            _wake.clear()
+            logger.exception("Graph projection worker will retry")
+        _wake.wait(POLL_SECONDS)
+        _wake.clear()
 
 
 def start() -> None:

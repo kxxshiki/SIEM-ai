@@ -14,6 +14,7 @@ from app.models.graph_sync_outbox import GraphSyncOutbox
 from app.models.log_entry import LogEntry
 from app.models.login_limit import LoginLimit
 from app.services import graph_sync_worker
+from app.services.notifications import record
 
 
 def _now(db: Session) -> float:
@@ -121,7 +122,7 @@ def _throttle(row: LoginLimit, count: int, now: float) -> None:
 
 
 def failure(db: Session, account: str, identifier: str, ip: str, portal: str, phase: str,
-            username: str | None = None, *, recovered: bool = False) -> None:
+            username: str | None = None, *, recovered: bool = False, notify_user_id: int | None = None) -> None:
     source, pair = _keys(identifier, ip)
     combined = f"{account}:{_digest(f'ip:{ip}')}"
     _lock(db, account, source, pair, combined)
@@ -189,6 +190,10 @@ def failure(db: Session, account: str, identifier: str, ip: str, portal: str, ph
         db.add(alert)
         db.flush()
         db.add(GraphSyncOutbox(sync_key=f"alert:{alert.id}", log_id=event.id, alert_id=alert.id))
+    if categories and notify_user_id is not None:
+        record(db, notify_user_id, f"auth-risk:{event.id}", "alert", "Suspicious sign-in activity",
+               "Sign-in protection detected suspicious attempts involving your account. Review your active sessions.",
+               "/settings/sessions", "Review sessions", category="Security", severity="high")
 
 
 def reset(db: Session, account: str, ip: str, username: str, email: str) -> None:

@@ -6,6 +6,8 @@ import type { UploadHistoryItem, UploadResult } from "@/types";
 const MAX_FILES = 20;
 const MAX_BATCH_BYTES = 256 * 1024 * 1024;
 const MAX_PENDING_BYTES = 512 * 1024 * 1024;
+const SOLO_BYTES = 32 * 1024 * 1024;
+const MAX_TRANSFERS = 2;
 const STORE = "transfers";
 
 export interface Transfer {
@@ -29,11 +31,12 @@ let transfers = EMPTY;
 let session: string | undefined;
 let generation = 0;
 let ready: Promise<void> = Promise.resolve();
-let running = false;
-let controller: AbortController | undefined;
+const controllers = new Set<AbortController>();
+let trackingTimer: number | undefined;
+let tracking = false;
 const listeners = new Set<() => void>();
 let database: Promise<IDBDatabase> | undefined;
-const persisting = new Set<string>();
+
 
 function publish(next: Transfer[]) {
   transfers = next;
@@ -100,25 +103,27 @@ export function startUploadQueue() {
   if (session === id) return;
   session = id;
   const epoch = ++generation;
-  controller?.abort();
+  controllers.forEach((controller) => controller.abort());
   publish(EMPTY);
   ready = id ? readSession(id).then((items) => {
     if (generation !== epoch) return;
     const recovered = items
       .sort((a, b) => a.queuedAt - b.queuedAt || a.position - b.position)
-      .map((item): Transfer => item.file && item.state !== "failed" ? { ...item, state: "queued", retryFailed: false } : item);
-    publish([...recovered, ...transfers]);
+      .map((item): Transfer => item.file && (item.state === "queued" || item.state === "uploading") ? { ...item, state: "queued", retryFailed: false } : item);
+    publish([...recovered.filter((item) => !transfers.some((current) => current.id === item.id)), ...transfers]);
   }).catch(() => {
     // A new submission reports storage failures to the user.
   }) : Promise.resolve();
-  void ready.then(drain);
+  void ready.then(() => { drain(); scheduleTracking(); });
 }
 
 export function discardUploadQueue() {
   const id = session;
   ++generation;
-  controller?.abort();
+  controllers.forEach((controller) => controller.abort());
   session = undefined;
+  window.clearTimeout(trackingTimer);
+  trackingTimer = undefined;
   publish(EMPTY);
   if (id) void readSession(id).then((items) => save(items, true)).catch(() => undefined);
 }
@@ -127,69 +132,98 @@ function nextBatch() {
   const batch: Transfer[] = [];
   let size = 0;
   for (const item of transfers) {
-    if (item.state !== "queued" || !item.file || persisting.has(item.id)) continue;
-    if (batch.length === MAX_FILES || (batch.length && (size + item.size > MAX_BATCH_BYTES || batch[0].retryFailed !== item.retryFailed))) break;
+    if (item.state !== "queued" || !item.file) continue;
+    if (batch.length >= MAX_FILES || (batch.length &&
+        (size + item.size > MAX_BATCH_BYTES || item.size > SOLO_BYTES || batch[0].retryFailed !== item.retryFailed))) break;
     batch.push(item);
     size += item.size;
+    if (item.size > SOLO_BYTES) break;
   }
   return batch;
 }
 
-async function drain() {
-  if (running) return;
-  running = true;
-  try {
-    let batch = nextBatch();
-    while (batch.length) {
-      const epoch = generation;
-      const token = localStorage.getItem(TOKEN_KEY);
-      if (sessionId(token) !== session) return;
-      controller = new AbortController();
-      update(batch.map((item) => ({ ...item, state: "uploading" })));
-      let finished: Transfer[];
-      try {
-        const body = new FormData();
-        batch.forEach((item) => body.append("files", item.file!));
-        body.append("retry_failed", String(batch[0].retryFailed === true));
-        const { data } = await api.post<{ file_results: UploadResult[] }>("/logs/upload/batch", body, {
-          signal: controller.signal,
-          ...(token ? { headers: { Authorization: `Bearer ${token}` } } : {}),
-          onUploadProgress(event) {
-            if (epoch !== generation || !event.total) return;
-            const progress = Math.min(100, Math.floor(event.loaded * 100 / event.total));
-            update(batch.map((item) => ({ ...item, state: "uploading", progress })));
-          },
-        });
-        if (data.file_results.length !== batch.length) throw new Error("The server returned an incomplete upload result.");
-        finished = batch.map((item, index) => {
-          const result = data.file_results[index];
-          return { ...item, file: undefined, result, state: result.status === "failed" ? "failed" : "received", message: result.message };
-        });
-        clearQueryCache();
-      } catch (error) {
-        const message = getErrorMessage(error, "Upload failed.");
-        finished = batch.map((item) => ({ ...item, state: "failed", message }));
-      }
-      if (epoch !== generation || sessionId(localStorage.getItem(TOKEN_KEY)) !== session) return;
-      update(finished);
-      const removable = transfers.filter((item) => item.state === "received" || item.state === "failed").slice(0, -100);
-      try {
-        await save(finished);
-        await save(removable, true);
-        if (epoch === generation && removable.length) {
-          const ids = new Set(removable.map((item) => item.id));
-          publish(transfers.filter((item) => !ids.has(item.id)));
-        }
-      } catch {
-        // Server-accepted files still have their authoritative upload history.
-      }
-      batch = nextBatch();
-    }
-  } finally {
-    controller = undefined;
-    running = false;
-    if (session !== undefined && sessionId(localStorage.getItem(TOKEN_KEY)) === session && nextBatch().length) void drain();
+function drain() {
+  while (controllers.size < MAX_TRANSFERS) {
+    const batch = nextBatch();
+    const token = localStorage.getItem(TOKEN_KEY);
+    if (!batch.length || sessionId(token) !== session) return;
+    const controller = new AbortController();
+    controllers.add(controller);
+    void transfer(batch, token, controller, generation);
   }
+}
+
+async function transfer(batch: Transfer[], token: string | null, controller: AbortController, epoch: number) {
+  try {
+    update(batch.map((item) => ({ ...item, state: "uploading" })));
+    let finished: Transfer[];
+    try {
+      const body = new FormData();
+      batch.forEach((item) => body.append("files", item.file!));
+      body.append("retry_failed", String(batch[0].retryFailed === true));
+      const { data } = await api.post<{ file_results: UploadResult[] }>("/logs/upload/batch", body, {
+        signal: controller.signal,
+        timeout: 0,
+        ...(token ? { headers: { Authorization: `Bearer ${token}` } } : {}),
+        onUploadProgress(event) {
+          if (epoch !== generation || !event.total) return;
+          const progress = Math.min(100, Math.floor(event.loaded * 100 / event.total));
+          update(batch.map((item) => ({ ...item, state: "uploading", progress })));
+        },
+      });
+      if (data.file_results.length !== batch.length) throw new Error("The server returned an incomplete upload result.");
+      finished = batch.map((item, index) => {
+        const result = data.file_results[index];
+        return { ...item, file: result.status === "duplicate" || result.status === "completed" ? undefined : item.file,
+                 result, state: result.status === "failed" ? "failed" : "received", message: result.message };
+      });
+      clearQueryCache();
+    } catch (error) {
+      const message = getErrorMessage(error, "Upload failed.");
+      finished = batch.map((item) => ({ ...item, state: "failed", message }));
+    }
+    if (epoch !== generation || sessionId(localStorage.getItem(TOKEN_KEY)) !== session) return;
+    update(finished);
+    scheduleTracking();
+    const removable = transfers.filter((item) => !item.file && (item.state === "received" || item.state === "failed")).slice(0, -100);
+    void save(finished).then(() => save(removable, true)).then(() => {
+      if (epoch === generation && removable.length) {
+        const ids = new Set(removable.map((item) => item.id));
+        publish(transfers.filter((item) => !ids.has(item.id)));
+      }
+    }).catch(() => {
+      // The accepted file still has authoritative server upload history.
+    });
+  } finally {
+    controllers.delete(controller);
+    drain();
+  }
+}
+
+function scheduleTracking(delay = 0) {
+  if (tracking || trackingTimer !== undefined) return;
+  const ids = [...new Set(transfers.flatMap((item) => item.result?.upload_id &&
+    ["queued", "processing", "duplicate"].includes(item.serverStatus ?? item.result.status)
+    ? [item.result.upload_id] : []))];
+  if (!ids.length) return;
+  const epoch = generation;
+  trackingTimer = window.setTimeout(async () => {
+    trackingTimer = undefined;
+    if (epoch !== generation) return;
+    tracking = true;
+    try {
+      for (let offset = 0; offset < ids.length && epoch === generation; offset += 100) {
+        const params = new URLSearchParams(ids.slice(offset, offset + 100).map((id) => ["ids", String(id)]));
+        const { data } = await api.get<UploadHistoryItem[]>("/logs/uploads", { params, timeout: 8000 });
+        if (epoch === generation) reconcileUploadResults(data);
+      }
+    } catch {
+      // An unreachable status endpoint does not change the accepted upload's state.
+    } finally {
+      tracking = false;
+      scheduleTracking(1500);
+    }
+  }, delay);
 }
 
 export async function enqueueUploads(files: File[]) {
@@ -201,23 +235,22 @@ export async function enqueueUploads(files: File[]) {
   const batch = files.map((file, position): Transfer => ({
     id: crypto.randomUUID(), session: id, filename: file.name, size: file.size, queuedAt, position, state: "queued", file, retryFailed: true,
   }));
-  batch.forEach((item) => persisting.add(item.id));
-  publish([...transfers, ...batch]);
-  try {
-    await ready;
-    if (epoch !== generation) return;
-    const pendingBytes = transfers.reduce((total, item) => total + (item.file?.size ?? 0), 0);
-    if (pendingBytes > MAX_PENDING_BYTES) throw new Error("The local upload queue can hold up to 512 MiB at a time.");
-    await save(batch);
-    if (epoch !== generation) await save(batch, true);
-  } catch (err) {
-    const message = err instanceof Error ? err.message : "The browser could not save the queued files.";
-    if (epoch === generation) update(batch.map((item) => ({ ...item, file: undefined, state: "failed", message })));
-    throw err;
-  } finally {
-    batch.forEach((item) => persisting.delete(item.id));
-    if (epoch === generation) void drain();
+  if (transfers.reduce((total, item) => total + (item.file?.size ?? 0), 0)
+      + files.reduce((total, file) => total + file.size, 0) > MAX_PENDING_BYTES) {
+    throw new Error("The local upload queue can hold up to 512 MiB at a time.");
   }
+  publish([...transfers, ...batch]);
+  void save(batch).then(() => {
+    if (epoch !== generation) return save(batch, true);
+  }).catch(() => {
+    if (epoch === generation) {
+      const ids = new Set(batch.map((item) => item.id));
+      update(transfers.filter((item) => ids.has(item.id) && item.state !== "received").map((item) => ({
+        ...item, message: item.message ?? "This transfer may need to restart if the page is reloaded.",
+      })));
+    }
+  });
+  drain();
 }
 
 export function forgetUploadResults(ids: Set<number>) {
@@ -229,24 +262,16 @@ export function forgetUploadResults(ids: Set<number>) {
 
 export async function retryUpload(id: string) {
   const item = transfers.find((entry) => entry.id === id);
-  if (!item?.file || item.state !== "failed" || sessionId(localStorage.getItem(TOKEN_KEY)) !== session) return;
-  const epoch = generation;
-  const queued: Transfer = { ...item, state: "queued", message: undefined };
-  persisting.add(id);
+  if (!item?.file || (item.serverStatus ?? item.state) !== "failed" || sessionId(localStorage.getItem(TOKEN_KEY)) !== session) return;
+  const queued: Transfer = { ...item, state: "queued", result: undefined, serverStatus: undefined,
+                            progress: undefined, message: undefined, retryFailed: true };
   update([queued]);
-  try {
-    await save([queued]);
-    if (epoch !== generation) await save([queued], true);
-  } catch {
-    if (epoch === generation) update([{ ...item, message: "The browser could not save the upload retry." }]);
-  } finally {
-    persisting.delete(id);
-    if (epoch === generation) void drain();
-  }
+  void save([queued]).catch(() => undefined);
+  drain();
 }
 
 export function removeFailedUpload(id: string) {
-  const removed = transfers.filter((item) => item.id === id && item.state === "failed" && item.file);
+  const removed = transfers.filter((item) => item.id === id && (item.serverStatus ?? item.state) === "failed" && item.file);
   if (!removed.length) return;
   publish(transfers.filter((item) => item.id !== id));
   void save(removed, true).catch(() => undefined);
@@ -270,7 +295,8 @@ export function reconcileUploadResults(history: UploadHistoryItem[]) {
     if (item.serverStatus === saved.status && item.message === message &&
         item.result.logs_parsed === result.logs_parsed && item.result.logs_failed === result.logs_failed &&
         item.result.alerts_created === result.alerts_created) return [];
-    return [{ ...item, serverStatus: saved.status, message, result }];
+    return [{ ...item, serverStatus: saved.status, message, result,
+      file: saved.status === "completed" ? undefined : item.file }];
   });
   if (!changed.length) return;
   update(changed);

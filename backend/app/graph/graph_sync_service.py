@@ -1,4 +1,8 @@
+from collections import defaultdict
+from ipaddress import ip_address
+import json
 import logging
+import re
 from typing import Optional, List, Dict, Any
 
 from app.graph import graph_client
@@ -40,8 +44,32 @@ def _source_metadata(log: LogEntry, upload: Upload | None) -> dict:
     }
 
 
-def sync_event_to_graph(log: LogEntry, upload: Upload | None = None) -> bool:
-    """Project a PostgreSQL log row and its observed entities idempotently."""
+def _destination(log: LogEntry) -> str | None:
+    raw = getattr(log, "raw_log", None) or ""
+    if raw.startswith("{"):
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            data = {}
+        if isinstance(data, dict):
+            fields = {key.lower(): value for key, value in data.items()}
+            value = next((fields[key] for key in ("dst_ip", "destination_ip", "destination.address")
+                          if fields.get(key)), None)
+            if value is not None:
+                try:
+                    return str(ip_address(str(value)))
+                except ValueError:
+                    pass
+    match = re.search(r"\b(?:dst(?:_?ip)?|destination_ip)\s*[=:]\s*([0-9a-f:.]+)", raw, re.I)
+    if match:
+        try:
+            return str(ip_address(match[1]))
+        except ValueError:
+            pass
+    return None
+
+
+def _event_projection(log: LogEntry, upload: Upload | None):
     has_ip = bool(log.ip_address) and log.ip_address != "0.0.0.0"
     has_user = bool(log.username) and log.username != "unknown"
     has_device = bool(log.device)
@@ -68,7 +96,19 @@ def sync_event_to_graph(log: LogEntry, upload: Upload | None = None) -> bool:
         params["username"] = log.username
     if has_device:
         params["device"] = log.device
-    return graph_client.run_write("\n".join(lines), params)
+    return _with_destination("\n".join(lines), params, log)
+
+
+def _with_destination(query, params, log):
+    if address := _destination(log):
+        query += "\nMERGE (dest:IP {address: $destination})\nMERGE (e)-[:SENT_TO]->(dest)"
+        params["destination"] = address
+    return query, params
+
+
+def sync_event_to_graph(log: LogEntry, upload: Upload | None = None) -> bool:
+    return graph_client.run_write(*_event_projection(log, upload))
+
 
 def _build_sync_query(has_ip: bool, has_user: bool, has_device: bool, has_mitre: bool) -> str:
     lines = [
@@ -98,10 +138,7 @@ def _build_sync_query(has_ip: bool, has_user: bool, has_device: bool, has_mitre:
     return "\n".join(lines)
 
 
-def sync_alert_to_graph(alert: Alert, log: LogEntry, upload: Upload | None = None) -> bool:
-    if not graph_client.is_available():
-        return False
-
+def _alert_projection(alert: Alert, log: LogEntry, upload: Upload | None):
     has_ip = bool(log.ip_address) and log.ip_address != "0.0.0.0"
     has_user = bool(log.username) and log.username != "unknown"
     has_device = bool(log.device)
@@ -135,13 +172,26 @@ def sync_alert_to_graph(alert: Alert, log: LogEntry, upload: Upload | None = Non
         params["technique_name"] = alert.mitre_technique_name
         params["tactic"] = alert.mitre_tactic
 
-    ok = graph_client.run_write(query, params)
-    if not ok:
-     logger.warning(
-        f"Alert {alert.id} graph sync failed or skipped (Neo4j unavailable)."
-    )
+    return _with_destination(query, params, log)
 
-    return ok
+
+def sync_alert_to_graph(alert: Alert, log: LogEntry, upload: Upload | None = None) -> bool:
+    return graph_client.is_available() and graph_client.run_write(*_alert_projection(alert, log, upload))
+
+
+def sync_batch(records) -> bool:
+    """Project a bounded group in one Neo4j transaction and one Bolt query."""
+    groups = defaultdict(list)
+    for log, alert, upload in records:
+        query, params = _alert_projection(alert, log, upload) if alert else _event_projection(log, upload)
+        groups[query].append(params)
+    statements, parameters = [], {}
+    for index, (query, rows) in enumerate(groups.items()):
+        key = f"rows{index}"
+        body = re.sub(r"\$([a-z_]+)", r"row.\1", query)
+        statements.append(f"CALL {{ UNWIND ${key} AS row\n{body}\n}}")
+        parameters[key] = rows
+    return graph_client.run_write("\n".join([*statements, "RETURN 1"]), parameters)
 
 # ── Correlation queries ─────────────────────────────────────────────
 # All follow the same shape: find events tied to a shared entity, walk to

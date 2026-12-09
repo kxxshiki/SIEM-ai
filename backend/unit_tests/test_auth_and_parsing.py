@@ -57,3 +57,17 @@ def test_csv_preserves_a_quoted_message_and_normalizes_offset_timestamp():
 @pytest.mark.parametrize("value", [None, "", "beyond IPv6", "999.0.0.1"])
 def test_normalization_ignores_invalid_ip_addresses(value):
     assert normalization_service.normalize_ip(value) is None
+
+
+def test_streamed_formats_match_existing_parser(tmp_path):
+    inputs = {
+        "logs.csv": 'username,message\ralice,"two\r\nlines"\r',
+        "logs.jsonl": '{"username":"alice"}\n{"username":"bob"}\n',
+        "wrapped.jsonl": '{"events":[{"username":"alice"}]}\n',
+        "wrapped.json": '{\n"events":[{"username":"bob"}]\n}',
+        "mixed.log": '{"username":"alice"}\nplain input from caf\u00e9',
+    }
+    for filename, source in inputs.items():
+        path = tmp_path / filename
+        path.write_bytes(source.encode("latin-1"))
+        assert list(log_parser_service.iter_file_records(path, filename)) == log_parser_service.parse_file_content(source, filename)

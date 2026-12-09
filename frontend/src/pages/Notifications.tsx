@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
-import { ArrowRight, Bell, FileCheck2, Filter, ShieldAlert, ShieldCheck, Sparkles } from "lucide-react";
+import { ArrowRight, Bell, FileCheck2, Filter, MessageSquare, ShieldAlert, ShieldCheck, Sparkles } from "lucide-react";
 import { useNotifications, type Notice } from "@/context/NotificationContext";
 import { api } from "@/lib/api";
 import { cn, formatDateTime, parseServerDate } from "@/lib/utils";
@@ -10,6 +10,9 @@ const styles = {
   alert: { Icon: ShieldAlert, color: "border-rose-400/25 bg-rose-500/15 text-rose-300" },
   upload: { Icon: FileCheck2, color: "border-emerald-400/25 bg-emerald-500/15 text-emerald-300" },
   investigation: { Icon: Sparkles, color: "border-violet-400/25 bg-violet-500/15 text-violet-300" },
+  feedback: { Icon: MessageSquare, color: "border-sky-400/25 bg-sky-500/15 text-sky-300" },
+  feedback_reply: { Icon: MessageSquare, color: "border-violet-400/25 bg-violet-500/15 text-violet-300" },
+  feedback_admin: { Icon: MessageSquare, color: "border-sky-400/25 bg-sky-500/15 text-sky-300" },
   resolved: { Icon: ShieldCheck, color: "border-sky-400/25 bg-sky-500/15 text-sky-300" },
 };
 
@@ -121,7 +124,7 @@ export default function Notifications() {
 
       <ul aria-label="Notifications" className="mx-5 divide-y divide-border/80 sm:mx-6">
         {visible.map((notice) => {
-          const { Icon, color } = styles[notice.kind];
+          const { Icon, color } = styles[notice.kind] ?? styles.upload;
           const isUnread = !notice.read;
           return (
             <li key={notice.id} id={`notification-${notice.id}`} ref={notice.id === selectedId ? selectedRow : undefined}

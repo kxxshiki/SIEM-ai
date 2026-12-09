@@ -25,6 +25,10 @@ class Settings(BaseSettings):
     NEO4J_USER: str = "neo4j"
     NEO4J_PASSWORD: str = ""
     NEO4J_DATABASE: str = "neo4j"
+    NEO4J_START_TASK: str = "SIEM-ai Neo4j Desktop DBMS"
+    NEO4J_CONNECT_TIMEOUT_SECONDS: float = 12
+    NEO4J_READINESS_TIMEOUT_SECONDS: float = 60
+    NEO4J_QUERY_TIMEOUT_SECONDS: float = 60
 
     REDIS_ENABLED: bool = False
     REDIS_URL: str = "redis://localhost:6379/0"

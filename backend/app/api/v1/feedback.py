@@ -1,23 +1,25 @@
 from datetime import datetime, timezone
 from typing import Literal
+from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import extract, func, or_, select
+from sqlalchemy import String, and_, cast, extract, func, literal, or_, select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_db, get_current_user
 from app.core.security import require_admin
 from app.core.time_range import TimeRange, range_start
-from app.ml.models.user import User
+from app.ml.models.user import User, UserRole, UserStatus
 from app.models.feedback import Feedback, FeedbackHistory
+from app.models.notification import Notification
+from app.services.notifications import record
 
 router = APIRouter(prefix="/feedback", tags=["Feedback"])
 
 
 class FeedbackCreate(BaseModel):
-    username: str = Field(min_length=1, max_length=80)
-    email: str = Field(pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$", max_length=254)
     rating: int = Field(ge=1, le=5)
     category: str = Field(min_length=1, max_length=40)
     reason: str = Field(min_length=1, max_length=4000)
@@ -36,6 +38,7 @@ class FeedbackUpdate(BaseModel):
     status: FeedbackStatus
     priority: FeedbackPriority
     note: str = Field(default="", max_length=4000)
+    response: str = Field(default="", max_length=4000)
 
 
 class FeedbackRecord(BaseModel):
@@ -54,6 +57,7 @@ class FeedbackRecord(BaseModel):
 
 
 class FeedbackHistoryRecord(FeedbackUpdate):
+    response: str | None = None
     model_config = ConfigDict(from_attributes=True)
 
     id: int
@@ -90,19 +94,50 @@ def submit_feedback(
     payload: FeedbackCreate,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    idempotency_key: UUID | None = Header(default=None),
 ):
-    feedback = Feedback(
-        user_id=current_user.id,
-        username=payload.username.strip(),
-        email=payload.email,
-        rating=payload.rating,
-        category=payload.category,
-        reason=payload.reason.strip(),
-    )
-    db.add(feedback)
+    if current_user.role == UserRole.user and not current_user.email_verified_at:
+        raise HTTPException(403, "Verify your registered email before submitting feedback.")
+    reason, category = payload.reason.strip(), payload.category.strip()
+    if not reason or not category:
+        raise HTTPException(422, "Provide a category and describe your feedback.")
+    key = str(idempotency_key) if idempotency_key else None
+    submission = insert(Feedback).values(
+        user_id=current_user.id, submission_key=key, username=current_user.username,
+        email=current_user.email, rating=payload.rating, category=category, reason=reason,
+    ).on_conflict_do_nothing(constraint="uq_feedback_user_submission").returning(Feedback.id)
+    if current_user.role == UserRole.user:
+        inserted = submission.cte("submitted")
+        reference = cast(inserted.c.id, String)
+        receipt = select(
+            literal(current_user.id), literal("feedback:") + reference + literal(":submitted"),
+            literal("feedback"), literal("System"), literal("Feedback submitted"),
+            literal("Your feedback #") + reference + literal(" is available for administrator review."),
+            literal("/feedback"), literal("View feedback"), func.now(),
+        ).select_from(inserted)
+        admins = select(
+            User.id, literal("feedback:") + reference + literal(":new"),
+            literal("feedback_admin"), literal("System"), literal("New feedback"),
+            literal("Feedback #") + reference + literal(" is ready for review."),
+            literal("/admin/feedback"), literal("Review feedback"), func.now(),
+        ).select_from(inserted.join(User, and_(User.role == UserRole.admin, User.status == UserStatus.active.value)))
+        deliveries = insert(Notification).from_select(
+            ["user_id", "event_key", "kind", "category", "title", "description", "destination", "action", "created_at"],
+            receipt.union_all(admins),
+        ).on_conflict_do_nothing(index_elements=["user_id", "event_key"]).cte("delivered")
+        feedback_id = db.scalar(select(inserted.c.id).add_cte(deliveries))
+    else:
+        feedback_id = db.scalar(submission)
+    if feedback_id is None:
+        existing = db.scalar(select(Feedback).where(
+            Feedback.user_id == current_user.id, Feedback.submission_key == key,
+        ))
+        if (existing.rating, existing.category, existing.reason) != (payload.rating, category, reason):
+            raise HTTPException(409, "The submission key was already used for different feedback.")
+        return FeedbackResponse(message="Feedback submitted successfully", id=existing.id)
+
     db.commit()
-    db.refresh(feedback)
-    return FeedbackResponse(message="Feedback submitted successfully", id=feedback.id)
+    return FeedbackResponse(message="Feedback submitted successfully", id=feedback_id)
 
 
 @router.get("/admin", response_model=FeedbackAdminPage)
@@ -162,17 +197,34 @@ def update_feedback(
     entry = db.scalar(select(Feedback).where(Feedback.id == feedback_id).with_for_update())
     if entry is None:
         raise HTTPException(404, "Feedback not found.")
-    note = payload.note.strip()
-    if (entry.status, entry.priority) == (payload.status, payload.priority) and not note:
-        return entry
-    if entry.status != payload.status:
+    note, response = payload.note.strip(), payload.response.strip()
+    status_changed = entry.status != payload.status
+    if (entry.status, entry.priority) == (payload.status, payload.priority):
+        if not note and not response:
+            return entry
+        latest = db.scalar(select(FeedbackHistory).where(FeedbackHistory.feedback_id == entry.id)
+                           .order_by(FeedbackHistory.id.desc()).limit(1))
+        if latest and latest.actor == admin.username and (latest.note or "", latest.response or "") == (note, response):
+            return entry
+    if status_changed:
         entry.resolved_at = (
             datetime.now(timezone.utc).replace(tzinfo=None) if payload.status == "resolved" else None
         )
     entry.status = payload.status
     entry.priority = payload.priority
-    db.add(FeedbackHistory(feedback_id=entry.id, actor=admin.username, status=entry.status,
-                           priority=entry.priority, note=note or None))
+    history = FeedbackHistory(feedback_id=entry.id, actor=admin.username, status=entry.status,
+                              priority=entry.priority, note=note or None, response=response or None)
+    db.add(history)
+    if (status_changed or response) and db.scalar(select(User.id).where(
+        User.id == entry.user_id, User.role == UserRole.user,
+    )):
+        db.flush()
+        title = "Administrator replied to your feedback" if response else "Feedback status updated"
+        description = f"Feedback #{entry.id} is {entry.status.replace('_', ' ')}."
+        if response:
+            description = f"{description} {response}"
+        record(db, entry.user_id, f"feedback:review:{history.id}", "feedback_reply", title,
+               description, "/feedback", "View feedback")
     db.commit()
     db.refresh(entry)
     return entry

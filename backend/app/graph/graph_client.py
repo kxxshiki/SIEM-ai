@@ -9,7 +9,7 @@ import time
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit
 
-from neo4j import GraphDatabase, Query, basic_auth
+from neo4j import GraphDatabase, Query, basic_auth, unit_of_work
 from neo4j.exceptions import AuthError, Neo4jError, ServiceUnavailable, SessionExpired
 
 from app.config import settings
@@ -27,7 +27,7 @@ _last_success_at: Optional[float] = None
 _retry_delay = 0
 RETRY_SECONDS = 5
 MAX_RETRY_SECONDS = 30
-WINDOWS_TASK_NAME = "SIEM-ai Neo4j Desktop DBMS"
+_last_start_request = float("-inf")
 
 
 def _uri_label() -> str:
@@ -37,22 +37,28 @@ def _uri_label() -> str:
 
 def request_local_startup() -> None:
     """Ask Windows to start the provisioned local instance, if installed."""
-    if os.name != "nt":
+    global _last_start_request
+    if os.name != "nt" or not settings.NEO4J_START_TASK:
         return
     uri = urlsplit(settings.NEO4J_URI)
-    if uri.scheme != "bolt" or uri.hostname not in {"127.0.0.1", "localhost"} or (uri.port or 7687) != 7687:
+    if uri.hostname not in {"127.0.0.1", "localhost", "::1"}:
+        return
+    now = time.monotonic()
+    if now - _last_start_request < 30:
         return
     try:
-        with socket.create_connection((uri.hostname, 7687), timeout=1):
+        with socket.create_connection((uri.hostname, uri.port or 7687), timeout=0.5):
             return
     except OSError:
-        pass
+        _last_start_request = now
     try:
-        subprocess.run(
+        result = subprocess.run(
             [os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "schtasks.exe"),
-             "/Run", "/TN", WINDOWS_TASK_NAME],
+             "/Run", "/TN", settings.NEO4J_START_TASK],
             capture_output=True, timeout=5, creationflags=subprocess.CREATE_NO_WINDOW,
         )
+        if result.returncode:
+            logger.warning("Could not start the configured Neo4j Desktop task (exit %s).", result.returncode)
     except (OSError, subprocess.TimeoutExpired):
         logger.warning("Could not request the Windows Neo4j startup task.")
 
@@ -71,8 +77,8 @@ def get_driver():
                 settings.NEO4J_URI,
                 auth=basic_auth(settings.NEO4J_USER, settings.NEO4J_PASSWORD),
                 max_connection_pool_size=20,
-                connection_timeout=5,
-                connection_acquisition_timeout=10,
+                connection_timeout=settings.NEO4J_CONNECT_TIMEOUT_SECONDS,
+                connection_acquisition_timeout=2 * settings.NEO4J_CONNECT_TIMEOUT_SECONDS,
                 max_transaction_retry_time=5,
             )
             return _driver
@@ -99,7 +105,7 @@ def check_connectivity(force: bool = False) -> bool:
             return False
         try:
             with driver.session(database=DATABASE) as session:
-                session.run(Query("RETURN 1", timeout=20)).consume()
+                session.run(Query("RETURN 1", timeout=settings.NEO4J_READINESS_TIMEOUT_SECONDS)).consume()
             _available = True
             _last_error = None
             _last_check = now
@@ -166,8 +172,12 @@ def run_write(query: str, params: Optional[Dict[str, Any]] = None) -> bool:
     if driver is None:
         return False
     try:
+        @unit_of_work(timeout=settings.NEO4J_QUERY_TIMEOUT_SECONDS)
+        def write(tx):
+            tx.run(query, params or {}).consume()
+
         with driver.session(database=DATABASE) as session:
-            session.execute_write(lambda tx: tx.run(query, params or {}).consume())
+            session.execute_write(write)
         _record_success()
         return True
     except Exception as exc:
@@ -180,8 +190,12 @@ def run_read(query: str, params: Optional[Dict[str, Any]] = None) -> Optional[Li
     if driver is None:
         return None
     try:
+        @unit_of_work(timeout=settings.NEO4J_QUERY_TIMEOUT_SECONDS)
+        def read(tx):
+            return tx.run(query, params or {}).data()
+
         with driver.session(database=DATABASE) as session:
-            result = session.execute_read(lambda tx: list(tx.run(query, params or {}).data()))
+            result = session.execute_read(read)
         _record_success()
         return result
     except Exception as exc:

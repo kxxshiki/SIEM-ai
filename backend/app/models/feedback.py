@@ -1,12 +1,14 @@
 from datetime import datetime
 
-from sqlalchemy import Column, DateTime, ForeignKey, Integer, String, Text
+from sqlalchemy import Column, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
 
 from app.db.base import Base
 
 
 class Feedback(Base):
     __tablename__ = "feedback"
+    __table_args__ = (UniqueConstraint("user_id", "submission_key", name="uq_feedback_user_submission"),)
+    submission_key = Column(String(36), nullable=True)
 
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
@@ -30,4 +32,5 @@ class FeedbackHistory(Base):
     status = Column(String(20), nullable=False)
     priority = Column(String(12), nullable=False)
     note = Column(Text, nullable=True)
+    response = Column(Text, nullable=True)
     created_at = Column(DateTime, nullable=False, default=datetime.utcnow)

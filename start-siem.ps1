@@ -3,7 +3,8 @@ param(
     [string]$Neo4jServiceName = $env:SIEM_NEO4J_SERVICE_NAME,
     [string]$Neo4jDesktopExe = $env:NEO4J_DESKTOP_EXE,
     [string]$Neo4jDbmsId = $env:NEO4J_DBMS_ID,
-    [string]$Neo4jCli = $env:SIEM_NEO4J_CLI
+    [string]$Neo4jCli = $env:SIEM_NEO4J_CLI,
+    [string]$Neo4jTaskName = $env:NEO4J_START_TASK
 )
 
 $ErrorActionPreference = 'Stop'
@@ -11,6 +12,7 @@ $root = $PSScriptRoot
 $backend = Join-Path $root 'backend'
 $frontend = Join-Path $root 'frontend'
 $python = Join-Path $root 'venv\Scripts\python.exe'
+if (-not (Test-Path -LiteralPath $python)) { $python = Join-Path $backend 'venv\Scripts\python.exe' }
 $node = (Get-Command node.exe -ErrorAction Stop).Source
 $vite = Join-Path $frontend 'node_modules\vite\bin\vite.js'
 
@@ -37,6 +39,18 @@ function Wait-Http([string]$Uri, [int]$TimeoutSeconds = 30) {
 if (-not (Test-Path $python)) { throw "Backend virtualenv Python is missing: $python" }
 if (-not (Test-Path $vite)) { throw "Frontend Vite install is missing: $vite. Run npm ci in frontend first." }
 
+# Read only safe endpoint fields from the same configuration the backend uses.
+Push-Location $backend
+try {
+    $endpoints = & $python -c 'from app.config import settings; from sqlalchemy.engine import make_url; from urllib.parse import urlsplit; import json; pg=make_url(settings.DATABASE_URL); graph=urlsplit(settings.NEO4J_URI); print(json.dumps(dict(pg_host=pg.host or "localhost", pg_port=pg.port or 5432, graph_host=graph.hostname, graph_port=graph.port or 7687, graph_task=settings.NEO4J_START_TASK)))'
+    if ($LASTEXITCODE -ne 0) { throw 'Could not read configured database endpoints.' }
+    $endpoints = $endpoints | ConvertFrom-Json
+} finally {
+    Pop-Location
+}
+$loopback = @('127.0.0.1', 'localhost', '::1')
+if (-not $Neo4jTaskName) { $Neo4jTaskName = $endpoints.graph_task }
+
 if (-not $Neo4jDesktopExe) {
     $Neo4jDesktopExe = Join-Path $env:ProgramFiles 'Neo4j Desktop 2\Neo4j Desktop 2.exe'
 }
@@ -51,15 +65,15 @@ if (-not $Neo4jCli) {
 $desktopConfigured = $StartNeo4jDesktop -or $Neo4jDbmsId -or (
     $Neo4jCli -and (Test-Path -LiteralPath $Neo4jDesktopExe -PathType Leaf)
 )
-$neo4jTask = Get-ScheduledTask -TaskName 'SIEM-ai Neo4j Desktop DBMS' -ErrorAction SilentlyContinue
+$neo4jTask = if ($Neo4jTaskName -and $endpoints.graph_host -in $loopback) { Get-ScheduledTask -TaskName $Neo4jTaskName -ErrorAction SilentlyContinue }
 
-if (-not (Test-TcpPort '127.0.0.1' 7687)) {
+if ($endpoints.graph_host -in $loopback -and -not (Test-TcpPort $endpoints.graph_host $endpoints.graph_port)) {
     if ($Neo4jServiceName) {
         $neo4jService = Get-Service -Name $Neo4jServiceName
         if ($neo4jService.Status -ne 'Running') { Start-Service -Name $neo4jService.Name }
     } elseif ($neo4jTask) {
         if ($neo4jTask.State -ne 'Running') {
-            Start-ScheduledTask -TaskName $neo4jTask.TaskName
+            Start-ScheduledTask -TaskName $neo4jTask.TaskName -ErrorAction Continue
         }
     } elseif ($desktopConfigured) {
         if (-not $Neo4jDesktopExe -or -not (Test-Path -LiteralPath $Neo4jDesktopExe -PathType Leaf)) {
@@ -84,20 +98,13 @@ if (-not (Test-TcpPort '127.0.0.1' 7687)) {
         if (-not $Neo4jDbmsId -or $Neo4jDbmsId -notin $instances.id) {
             throw 'Neo4j Desktop CLI could not find the configured existing DBMS.'
         }
-        & $Neo4jCli desktop dbms start $Neo4jDbmsId --wait --rw
+        & $Neo4jCli desktop dbms start $Neo4jDbmsId --rw
         if ($LASTEXITCODE -ne 0) { throw "Neo4j Desktop could not start the configured DBMS (exit $LASTEXITCODE)." }
     }
 
-    if ($Neo4jServiceName -or $neo4jTask -or $desktopConfigured) {
-        $neo4jDeadline = (Get-Date).AddSeconds(60)
-        while (-not (Test-TcpPort '127.0.0.1' 7687)) {
-            if ((Get-Date) -ge $neo4jDeadline) { throw 'The configured Neo4j instance did not open Bolt.' }
-            Start-Sleep -Milliseconds 500
-        }
-    }
 }
-
-if (-not (Test-TcpPort '127.0.0.1' 5432)) {
+if (-not (Test-TcpPort $endpoints.pg_host $endpoints.pg_port)) {
+    if ($endpoints.pg_host -notin $loopback) { throw "Configured PostgreSQL endpoint is unreachable." }
     $pgService = if ($env:POSTGRES_SERVICE_NAME) {
         Get-Service -Name $env:POSTGRES_SERVICE_NAME -ErrorAction SilentlyContinue
     } else {
@@ -105,15 +112,15 @@ if (-not (Test-TcpPort '127.0.0.1' 5432)) {
         if ($services.Count -eq 1) { $services[0] }
     }
     if (-not $pgService) {
-        throw 'PostgreSQL is not listening at 127.0.0.1:5432 and its service could not be identified. Set POSTGRES_SERVICE_NAME to the existing PostgreSQL service.'
+        throw 'Configured local PostgreSQL endpoint is not listening and its service could not be identified. Set POSTGRES_SERVICE_NAME to the existing PostgreSQL service.'
     }
     if ($pgService.Status -ne 'Running') {
         Start-Service -Name $pgService.Name
         $pgService.WaitForStatus('Running', [TimeSpan]::FromSeconds(30))
     }
     $pgUntil = (Get-Date).AddSeconds(30)
-    while (-not (Test-TcpPort '127.0.0.1' 5432) -and (Get-Date) -lt $pgUntil) { Start-Sleep -Milliseconds 500 }
-    if (-not (Test-TcpPort '127.0.0.1' 5432)) {
+    while (-not (Test-TcpPort $endpoints.pg_host $endpoints.pg_port) -and (Get-Date) -lt $pgUntil) { Start-Sleep -Milliseconds 500 }
+    if (-not (Test-TcpPort $endpoints.pg_host $endpoints.pg_port)) {
         throw "Existing PostgreSQL service '$($pgService.Name)' did not open port 5432."
     }
 }
@@ -132,11 +139,11 @@ if (-not (Test-TcpPort '127.0.0.1' 5173)) {
 }
 $webStatus = Wait-Http 'http://127.0.0.1:5173/'
 
-if (-not (Test-TcpPort '127.0.0.1' 7687)) {
+if (-not (Test-TcpPort $endpoints.graph_host $endpoints.graph_port)) {
     Write-Warning 'Neo4j Bolt is not listening. API and frontend are up, but graph synchronization will retry until the existing Desktop DBMS starts.'
 }
 
 Write-Host "SIEM backend:  http://localhost:8000 (HTTP $apiStatus)"
 Write-Host "SIEM frontend: http://localhost:5173 (HTTP $webStatus)"
-Write-Host "PostgreSQL:    127.0.0.1:5432 reachable"
-Write-Host "Neo4j Bolt:    $(if (Test-TcpPort '127.0.0.1' 7687) { 'reachable' } else { 'unavailable; see warning above' })"
+Write-Host "PostgreSQL:    $($endpoints.pg_host):$($endpoints.pg_port) reachable"
+Write-Host "Neo4j Bolt:    $(if (Test-TcpPort $endpoints.graph_host $endpoints.graph_port) { 'reachable' } else { 'unavailable; see warning above' })"

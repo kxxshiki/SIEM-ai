@@ -28,7 +28,7 @@ def record(db: Session, user_id: int, key: str, kind: str, title: str, descripti
 
 
 def register_batch(db: Session, user: User, upload_ids: list[int], rejected: int = 0,
-                   *, finished: bool = False) -> None:
+                   *, finished: bool = False, session_id: str | None = None) -> None:
     if user.role != UserRole.user or not (upload_ids or rejected):
         return
     batch = NotificationBatch(user_id=user.id, upload_ids=upload_ids)
@@ -40,7 +40,7 @@ def register_batch(db: Session, user: User, upload_ids: list[int], rejected: int
     if rejected:
         record(db, user.id, f"batch:{batch.id}:rejected", "alert", "Some files were rejected" if upload_ids else "Log upload failed",
                f"{rejected} file(s) could not be accepted. Check the upload results for details.",
-               UPLOADS, "View uploads", severity="high")
+               UPLOADS, "View uploads", severity="high", popup_session_id=session_id)
     if finished or not upload_ids:
         _reconcile_batch(db, batch)
 
@@ -54,13 +54,16 @@ def record_alert_event(db: Session, alert: Alert, key: str, kind: str, title: st
 
 
 def _reconcile_batch(db: Session, batch: NotificationBatch) -> None:
-    uploads = db.execute(select(Upload.id, Upload.status, Upload.logs_parsed, Upload.logs_failed, Upload.session_id)
+    uploads = db.execute(select(Upload.id, Upload.status, Upload.logs_parsed, Upload.logs_failed, Upload.session_id, Upload.alerts_created)
                          .where(Upload.id.in_(batch.upload_ids))).all()
-    if any(upload.status in {"queued", "processing"} for upload in uploads):
-        return
     key = f"batch:{batch.id}"
+    if any(upload.status in {"queued", "processing"} for upload in uploads):
+        if any(upload.status == "processing" for upload in uploads):
+            record(db, batch.user_id, f"{key}:processing", "upload", "Log processing in progress",
+                   "Log analysis is running. Upload Logs shows the current progress.", UPLOADS, "View uploads")
+        return
     completed = [upload for upload in uploads if upload.status == "completed"]
-    sessions = {upload.session_id for upload in completed}
+    sessions = {upload.session_id for upload in uploads}
     popup_session = next(iter(sessions)) if len(sessions) == 1 else None
     if not batch.analysis_done:
         if completed:
@@ -73,7 +76,7 @@ def _reconcile_batch(db: Session, batch: NotificationBatch) -> None:
         if failed or partial:
             record(db, batch.user_id, f"{key}:failed", "alert", "Log processing failures",
                    f"{failed} file(s) failed. {partial:,} record(s) in completed files could not be processed.",
-                   UPLOADS, "View uploads", severity="high")
+                   UPLOADS, "View uploads", severity="high", popup_session_id=popup_session)
 
         grouped = db.execute(select(Alert.alert_type, Alert.severity, func.count(), func.min(Alert.id))
                              .where(Alert.upload_id.in_([upload.id for upload in completed]))
@@ -99,7 +102,12 @@ def _reconcile_batch(db: Session, batch: NotificationBatch) -> None:
         .select_from(GraphSyncOutbox).join(LogEntry, LogEntry.id == GraphSyncOutbox.log_id)
         .where(LogEntry.upload_id.in_([upload.id for upload in completed]))
     ).one()
-    if not pending:
+    expected = sum(upload.logs_parsed + upload.alerts_created for upload in completed)
+    if pending or total < expected:
+        record(db, batch.user_id, f"{key}:graph-pending", "upload", "Neo4j synchronization pending",
+               "Graph projection is still in progress. Check Graph Visualization for its status.",
+               "/threat-graph", "View graph")
+    else:
         if total:
             record(db, batch.user_id, f"{key}:graph", "resolved", "Neo4j graph synchronized",
                    f"{total:,} graph records synchronized for this upload batch.", "/threat-graph", "View graph",

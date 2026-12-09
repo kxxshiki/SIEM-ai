@@ -207,7 +207,8 @@ def _authenticate_password(
 
     if not valid:
         risk.failure(db, account, ident, ip, portal_role.value, "password",
-                     user.username if user else None, recovered=recovered)
+                     user.username if user else None, recovered=recovered,
+                     notify_user_id=user.id if user and user.role == portal_role == UserRole.user else None)
         if user is not None:
             db.add(
                 AuditLog(
@@ -393,7 +394,8 @@ def _verify_login(payload: OtpRequest, request: Request, response: Response, cha
     result = vs.verify_otp(db, user.id, vs.LOGIN_OTP, payload.code, challenge_id, commit_failure=False)
     if result is not vs.OtpResult.ok:
         if result in (vs.OtpResult.invalid, vs.OtpResult.locked):
-            risk.failure(db, risk.account_key("", user.id), user.username, ip, portal.value, "otp", user.username)
+            risk.failure(db, risk.account_key("", user.id), user.username, ip, portal.value, "otp", user.username,
+                         notify_user_id=user.id if portal == UserRole.user else None)
         risk.commit_failure(db)
         raise _otp_error(result)
     return _finish_login(user, request, response, db)

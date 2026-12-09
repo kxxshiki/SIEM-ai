@@ -16,13 +16,20 @@ logger = logging.getLogger("siem.upload")
 _jobs: queue.Queue = queue.Queue(maxsize=40)
 _workers: list[threading.Thread] = []
 _lock = threading.Lock()
+_reserved: set[int] = set()
 _STOP = object()
+_stopping = threading.Event()
 _WORKER_COUNT = 2
 
 
 def _run() -> None:
     while True:
-        job = _jobs.get()
+        try:
+            job = _jobs.get(timeout=1)
+        except queue.Empty:
+            if not _stopping.is_set():
+                _recover_available()
+            continue
         try:
             if job is _STOP:
                 return
@@ -36,11 +43,15 @@ def _run() -> None:
         except Exception:
             logger.exception("Upload worker failed")
         finally:
+            if job is not _STOP:
+                with _lock:
+                    _reserved.difference_update(item[0] for item in job)
             _jobs.task_done()
 
 
 def start() -> None:
     with _lock:
+        _stopping.clear()
         while len(_workers) < _WORKER_COUNT:
             worker = threading.Thread(
                 target=_run,
@@ -52,42 +63,50 @@ def start() -> None:
 
 
 def enqueue(upload_jobs: list[tuple[int, str, str, str]]) -> None:
-    """Queue a complete request batch, blocking when capacity is exhausted."""
+    """Wake workers without blocking a request on a full in-memory queue."""
+    if _stopping.is_set():
+        return
     if not _workers:
         start()
-    _jobs.put(list(upload_jobs))
+    with _lock:
+        for job in upload_jobs:
+            if job[0] in _reserved:
+                continue
+            try:
+                _jobs.put_nowait([job])
+            except queue.Full:
+                break  # The PostgreSQL queue is durable and workers refill when idle.
+            _reserved.add(job[0])
 
 
-def recover_queued() -> int:
-    """Requeue durable upload rows left queued by a prior process exit."""
-    db = SessionLocal()
+def _recover_available() -> None:
     try:
-        db.execute(
-            update(Upload)
-            .where(Upload.status == "queued", Upload.staging_path.is_(None))
-            .values(
-                status="failed",
-                error_message="Queued upload has no staged payload to resume.",
-            )
-        )
-        db.commit()
-        jobs = [
-            (upload.id, upload.staging_path, upload.filename or "uploaded-log", upload.username)
-            for upload in db.query(Upload)
-            .filter(Upload.status == "queued", Upload.staging_path.is_not(None))
-            .order_by(Upload.id)
-            .all()
-        ]
-    finally:
-        db.close()
+        with _lock:
+            reserved = list(_reserved)
+        with SessionLocal() as db:
+            jobs = db.execute(
+                select(Upload.id, Upload.staging_path, Upload.filename, Upload.username)
+                .where(Upload.status == "queued", Upload.id.notin_(reserved))
+                .order_by(Upload.id).limit(_WORKER_COUNT)
+            ).all()
+            missing = [id_ for id_, path, *_ in jobs if not path]
+            if missing:
+                db.execute(update(Upload).where(Upload.id.in_(missing), Upload.status == "queued", Upload.staging_path.is_(None))
+                           .values(status="failed", error_message="Queued upload has no staged payload to resume."))
+                db.commit()
+        enqueue([(id_, path, filename or "uploaded-log", username) for id_, path, filename, username in jobs if path])
+    except Exception:
+        logger.exception("Could not refill upload work from PostgreSQL")
 
-    for job in jobs:
-        enqueue([job])
-    return len(jobs)
+
+def recover_queued() -> None:
+    """Start the durable queue consumer without delaying application readiness."""
+    start()
 
 
 def stop() -> None:
     """Drain accepted jobs and stop workers during a graceful shutdown."""
+    _stopping.set()
     with _lock:
         workers = list(_workers)
         _workers.clear()
@@ -95,3 +114,4 @@ def stop() -> None:
         _jobs.put(_STOP)
     for worker in workers:
         worker.join()
+    _stopping.clear()

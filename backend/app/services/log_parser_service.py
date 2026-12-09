@@ -239,15 +239,64 @@ def parse_network_csv(content: str, filename: str = "") -> List[Dict[str, Any]]:
 
 
 def _parse_csv(content: str, filename: str) -> List[Dict[str, Any]]:
-    reader = csv.DictReader(io.StringIO(content))
-    if not reader.fieldnames:
-        return []
-    records = []
+    return list(_csv_rows(io.StringIO(content, newline=""), filename))
+
+
+def _csv_rows(source, filename):
+    reader = csv.DictReader(source)
     for row in reader:
-        if not row or not any(value not in (None, "") for value in row.values()):
-            continue
-        records.append(extract_common_fields(dict(row), filename))
-    return records
+        if row and any(value not in (None, "") for value in row.values()):
+            yield extract_common_fields(dict(row), filename)
+
+
+def iter_file_records(path, filename):
+    """Stream line-oriented inputs while preserving the parser's encoding and format fallback."""
+    encoding = "utf-8-sig"
+    try:
+        with path.open(encoding=encoding, newline="") as source:
+            while source.read(1024 * 1024):
+                pass
+    except UnicodeDecodeError:
+        encoding = "latin-1"
+
+    extension = filename.rsplit(".", 1)[-1].lower()
+    with path.open(encoding=encoding, newline="") as source:
+        if extension == "csv":
+            yield from _csv_rows(source, filename)
+            return
+
+        first = next((line.lstrip() for line in source if line.strip()), "")
+        source.seek(0)
+        # Whole JSON documents, including wrapped arrays, retain the existing parser.
+        if extension == "json" or (extension != "jsonl" and first.startswith(("{", "["))):
+            yield from parse_file_content(source.read(), filename)
+            return
+
+        def lines():
+            for physical_line in source:
+                yield from physical_line.splitlines()
+
+        def parse_json_lines():
+            for line in lines():
+                if line.strip():
+                    yield json.loads(line)
+
+        # Match the original all-or-nothing JSONL fallback before yielding any rows.
+        try:
+            count = sum(1 for _ in parse_json_lines())
+        except json.JSONDecodeError:
+            source.seek(0)
+            if first.startswith(("{", "[")):
+                yield from parse_file_content(source.read(), filename)
+            else:
+                yield from (parse_line(line, filename) for line in lines() if line.strip())
+        else:
+            source.seek(0)
+            if count == 1:
+                yield from parse_file_content(first, filename)
+            else:
+                yield from (extract_common_fields(item if isinstance(item, dict) else {"message": str(item)}, filename)
+                            for item in parse_json_lines())
 
 
 def parse_file_content(content: str, filename: str = "") -> List[Dict[str, Any]]:

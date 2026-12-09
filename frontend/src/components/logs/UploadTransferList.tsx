@@ -15,7 +15,7 @@ export default function UploadTransferList({ transfers, history }: {
         {transfers.map((item) => {
           const saved = item.result && byId.get(item.result.upload_id);
           const status = saved?.status ?? item.serverStatus ?? item.result?.status ?? item.state;
-          const message = saved?.error_message ?? (status === "failed" || status === "duplicate" ? item.message : undefined);
+          const message = saved?.error_message ?? (status === "failed" || status === "duplicate" || status === "queued" || status === "uploading" ? item.message : undefined);
           return (
             <li key={item.id} className="grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 gap-y-1 py-2 text-sm">
               <div className="min-w-0">

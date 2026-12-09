@@ -6,6 +6,7 @@ Processes uploaded log files, normalizes records, stores logs, generates
 rule-based and ML alerts, and schedules alert investigations.
 """
 
+from itertools import islice
 import logging
 import os
 from pathlib import Path
@@ -24,8 +25,8 @@ from app.models.log_entry import LogEntry
 from app.models.upload import Upload
 from app.models.graph_sync_outbox import GraphSyncOutbox
 from app.services import ml_service, rule_engine_service
-from app.services import investigation_worker
-from app.services.log_parser_service import parse_file_content
+from app.services import graph_sync_worker, investigation_worker
+from app.services.log_parser_service import iter_file_records
 from app.services.normalization_service import normalize
 
 
@@ -160,6 +161,8 @@ def _process_single_upload(
     total_parsed = 0
     investigation_ids: list[int] = []
     owns_staged_file = True
+    completed = False
+    records = None
 
     try:
         upload = (
@@ -172,6 +175,7 @@ def _process_single_upload(
             logger.error("Upload record %s was not found", upload_id)
             return False
 
+        correlation_scope = upload.username
         claimed = db.execute(
             update(Upload)
             .where(Upload.id == upload_id, Upload.status == "queued")
@@ -183,38 +187,10 @@ def _process_single_upload(
             logger.info("Upload %s was already claimed by another worker", upload_id)
             return False
 
-        # Read from the staged file after acknowledgement, keeping request
-        # handling independent of parsing and detection work.
-        content_bytes = Path(stored_path).read_bytes()
-
-        try:
-            content = content_bytes.decode("utf-8-sig")
-        except UnicodeDecodeError:
-            content = content_bytes.decode("latin-1")
-
-        # Parse the file.
         parse_started = time.perf_counter()
-        parsed_lines = parse_file_content(content, filename)
-        parse_seconds = time.perf_counter() - parse_started
-        total_parsed = len(parsed_lines)
-
-        if not parsed_lines:
-            raise ValueError(
-                "No parseable log records were found in this file."
-            )
-
-        logger.info(
-            "Parsed %s records from upload_id=%s filename=%s",
-            total_parsed,
-            upload_id,
-            filename,
-        )
-
-        # Normalize and persist records in batches.
-        for batch_start in range(0, total_parsed, BATCH_SIZE):
-            parsed_batch = parsed_lines[
-                batch_start:batch_start + BATCH_SIZE
-            ]
+        records = iter_file_records(Path(stored_path), filename)
+        while parsed_batch := list(islice(records, BATCH_SIZE)):
+            total_parsed += len(parsed_batch)
 
             normalized_batch: list[dict[str, Any]] = []
 
@@ -258,13 +234,12 @@ def _process_single_upload(
                         "Database returned an unexpected number of log IDs"
                     )
 
-                # Release the connection while CPU-bound detection runs.
-                db.commit()
-
-                db.add_all([
-                    GraphSyncOutbox(sync_key=f"log:{log_id}", log_id=log_id)
-                    for log_id in log_ids
+                # Save each event and its projection job atomically, then release
+                # the PostgreSQL connection while CPU-bound detection runs.
+                db.execute(insert(GraphSyncOutbox), [
+                    {"sync_key": f"log:{log_id}", "log_id": log_id} for log_id in log_ids
                 ])
+                db.commit()
 
                 saved += len(log_ids)
 
@@ -273,7 +248,7 @@ def _process_single_upload(
                 rule_alerts = rule_engine_service.evaluate_batch(
                     normalized_batch,
                     log_ids,
-                    correlation_scope=upload.username,
+                    correlation_scope=correlation_scope,
                 )
                 rule_seconds = time.perf_counter() - rule_started
 
@@ -323,8 +298,8 @@ def _process_single_upload(
 
                     alert_rows = list(inserted_alerts)
                     alert_ids = [result[0] for result in alert_rows]
-                    db.add_all([
-                        GraphSyncOutbox(sync_key=f"alert:{alert_id}", log_id=log_id, alert_id=alert_id)
+                    db.execute(insert(GraphSyncOutbox), [
+                        {"sync_key": f"alert:{alert_id}", "log_id": log_id, "alert_id": alert_id}
                         for alert_id, log_id in alert_rows
                     ])
 
@@ -355,17 +330,12 @@ def _process_single_upload(
                 )
 
             logger.info(
-                "Upload %s progress: processed=%s/%s saved=%s "
-                "failed=%s alerts=%s parse_seconds=%.3f",
-                upload_id,
-                min(batch_start + BATCH_SIZE, total_parsed),
-                total_parsed,
-                saved,
-                failed,
-                alerts_created,
-                parse_seconds if batch_start == 0 else 0.0,
+                "Upload %s progress: processed=%s saved=%s failed=%s alerts=%s elapsed=%.3fs",
+                upload_id, total_parsed, saved, failed, alerts_created, time.perf_counter() - parse_started,
             )
 
+        if total_parsed == 0:
+            raise ValueError("No parseable log records were found in this file.")
         if saved == 0:
             raise ValueError(
                 "No valid log records could be normalized and saved."
@@ -394,7 +364,9 @@ def _process_single_upload(
         )
 
         db.commit()
+        completed = True
 
+        graph_sync_worker.notify()
         try:
             ttl_cache.invalidate_prefix("summary:")
         except Exception:
@@ -431,6 +403,9 @@ def _process_single_upload(
 
     except Exception as exc:
         db.rollback()
+        if completed:
+            logger.exception("Post-processing scheduling failed for completed upload_id=%s", upload_id)
+            return True
 
         logger.exception(
             "Background processing failed for upload_id=%s filename=%s",
@@ -495,6 +470,8 @@ def _process_single_upload(
         return False
 
     finally:
+        if records is not None:
+            records.close()
         db.close()
         if owns_staged_file:
             try:

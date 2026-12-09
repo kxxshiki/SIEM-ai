@@ -1,10 +1,18 @@
-import { useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
 import { BookOpen, CheckCircle2, LifeBuoy, Loader2, MessagesSquare, Send, ShieldAlert, Star } from "lucide-react";
 import { api, getErrorMessage } from "@/lib/api";
 import { useAuth } from "@/context/AuthContext";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
+
+function newSubmissionKey() {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 15) | 64;
+  bytes[8] = (bytes[8] & 63) | 128;
+  const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join("-");
+}
 
 const categories = ["Bug Report", "UI/UX Issue", "Alert Mismatch", "Feature Request", "Security Concern", "Other"];
 
@@ -13,24 +21,31 @@ export default function Feedback() {
   const [rating, setRating] = useState(0);
   const [category, setCategory] = useState("Bug Report");
   const [reason, setReason] = useState("");
-  const [username, setUsername] = useState(user?.username ?? "");
-  const [email, setEmail] = useState(user?.email ?? "");
+  const active = useRef(false);
+  const attempt = useRef<{ payload: string; key: string }>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [submitted, setSubmitted] = useState(false);
 
   const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (active.current || !user?.email) return;
+    active.current = true;
     setError("");
     setSubmitted(false);
     setBusy(true);
     try {
-      await api.post("/feedback", { username, email, rating, category, reason });
+      const feedback = { rating, category, reason: reason.trim() };
+      const payload = JSON.stringify(feedback);
+      if (attempt.current?.payload !== payload) attempt.current = { payload, key: newSubmissionKey() };
+      await api.post("/feedback", feedback, { timeout: 8000, headers: { "Idempotency-Key": attempt.current.key } });
+      attempt.current = undefined;
       setSubmitted(true);
       setReason("");
     } catch (err) {
       setError(getErrorMessage(err, "Could not submit feedback. Please try again."));
     } finally {
+      active.current = false;
       setBusy(false);
     }
   };
@@ -49,10 +64,10 @@ export default function Feedback() {
             <h2 className="text-xs font-bold uppercase tracking-wider text-muted-foreground">User details</h2>
             <div className="grid gap-4 sm:grid-cols-2">
               <label className="space-y-2 text-sm font-medium">Username
-                <Input value={username} onChange={(event) => setUsername(event.target.value)} placeholder="e.g., alex_d" maxLength={80} required />
+                <Input value={user?.username ?? ""} readOnly />
               </label>
               <label className="space-y-2 text-sm font-medium">Email address
-                <Input type="email" value={email} onChange={(event) => setEmail(event.target.value)} placeholder="e.g., alex@company.com" maxLength={254} required />
+                <Input type="email" value={user?.email ?? ""} placeholder="Loading registered email?" readOnly />
               </label>
             </div>
           </section>
@@ -91,7 +106,7 @@ export default function Feedback() {
 
           {error && <p role="alert" className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-sm text-red-400">{error}</p>}
           <div className="flex justify-end">
-            <Button type="submit" variant="gradient" size="lg" disabled={busy || rating === 0}>
+            <Button type="submit" variant="gradient" size="lg" disabled={busy || !user?.email || rating === 0}>
               {busy ? <><Loader2 size={16} className="animate-spin" />Submitting…</> : <><Send size={16} />Submit feedback</>}
             </Button>
           </div>

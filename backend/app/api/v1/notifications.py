@@ -19,10 +19,15 @@ router = APIRouter(prefix="/notifications", tags=["Notifications"])
 PAGE_SIZE = 50
 
 
-def _user_portal(user: User = Depends(get_current_user)) -> User:
-    if user.role != UserRole.user:
-        raise HTTPException(403, "Notifications are available in the User Portal.")
+def _recipient(user: User = Depends(get_current_user)) -> User:
+    if user.role not in {UserRole.user, UserRole.admin}:
+        raise HTTPException(403, "Notifications are unavailable for this role.")
     return user
+
+
+def _scope(user: User):
+    admin_feedback = Notification.kind == "feedback_admin"
+    return Notification.user_id == user.id, (admin_feedback if user.role == UserRole.admin else ~admin_feedback)
 
 
 def _item(row: Notification) -> dict:
@@ -34,8 +39,8 @@ def _item(row: Notification) -> dict:
     }
 
 
-def _page(db: Session, user_id: int, before: int | None = None) -> dict:
-    query = select(Notification).where(Notification.user_id == user_id)
+def _page(db: Session, user: User, before: int | None = None) -> dict:
+    query = select(Notification).where(*_scope(user))
     if before is not None:
         query = query.where(Notification.id < before)
     rows = db.scalars(query.order_by(Notification.id.desc()).limit(PAGE_SIZE + 1)).all()
@@ -45,41 +50,47 @@ def _page(db: Session, user_id: int, before: int | None = None) -> dict:
     }
 
 
-def _snapshot(db: Session, user_id: int, token: str) -> dict:
+def _snapshot(db: Session, user: User, token: str) -> dict:
+    if user.role == UserRole.user:
+        reconcile_batches(db, user.id)
+    unread = (*_scope(user), Notification.read_at.is_(None))
+    result = {
+        **_page(db, user),
+        "unread_count": db.scalar(select(func.count()).select_from(Notification).where(*unread)),
+        "popups": [],
+    }
+    if user.role == UserRole.admin:
+        return result
     session_id = get_access_session_id(token)
     session = db.get(UserSession, session_id) if session_id else None
     started = session.created_at.replace(tzinfo=timezone.utc) if session else get_session_started(token)
-    reconcile_batches(db, user_id)
-    unread = Notification.user_id == user_id, Notification.read_at.is_(None)
-    recent_security = and_(
-        Notification.category == "Security", Notification.kind.in_(("alert", "resolved")),
-        ~Notification.event_key.like("batch:%"),
+    important = Notification.severity.in_(("critical", "high"))
+    direct = or_(
+        Notification.kind == "feedback_reply",
+        and_(Notification.category == "Security", important, ~Notification.event_key.like("batch:%")),
     )
-    eligible = or_(recent_security, Notification.popup_session_id == session_id) if session_id else recent_security
+    eligible = or_(direct, and_(important, Notification.popup_session_id == session_id)) if session_id else direct
     popups = db.scalars(select(Notification).where(
         *unread, Notification.dismissed_at.is_(None), Notification.created_at >= started, eligible,
     ).order_by((Notification.severity == "critical").desc().nullslast(), Notification.id).limit(PAGE_SIZE)).all()
-    return {
-        **_page(db, user_id),
-        "unread_count": db.scalar(select(func.count()).select_from(Notification).where(*unread)),
-        "popups": [_item(popup) for popup in popups],
-    }
+    result["popups"] = [_item(popup) for popup in popups]
+    return result
 
 
 @router.get("")
-def feed(before: int | None = Query(None, gt=0), user: User = Depends(_user_portal),
+def feed(before: int | None = Query(None, gt=0), user: User = Depends(_recipient),
          db: Session = Depends(get_db), token: str = Depends(_bearer_token)):
-    return _snapshot(db, user.id, token) if before is None else _page(db, user.id, before)
+    return _snapshot(db, user, token) if before is None else _page(db, user, before)
 
 
 @router.get("/events")
-def events(token: str = Depends(_bearer_token), _: User = Depends(_user_portal), db: Session = Depends(get_db)):
+def events(token: str = Depends(_bearer_token), _: User = Depends(_recipient), db: Session = Depends(get_db)):
     db.close()  # Each streaming iteration uses a short-lived, independently authenticated session.
 
     def snapshot() -> dict:
         with SessionLocal() as session:
-            user = _user_portal(_user_from_access_token(token, session))
-            return _snapshot(session, user.id, token)
+            user = _recipient(_user_from_access_token(token, session))
+            return _snapshot(session, user, token)
 
     async def stream():
         previous = ""
@@ -100,24 +111,24 @@ def events(token: str = Depends(_bearer_token), _: User = Depends(_user_portal),
 
 
 @router.post("/read-all", status_code=204)
-def read_all(user: User = Depends(_user_portal), db: Session = Depends(get_db)):
-    db.execute(update(Notification).where(Notification.user_id == user.id, Notification.read_at.is_(None))
+def read_all(user: User = Depends(_recipient), db: Session = Depends(get_db)):
+    db.execute(update(Notification).where(*_scope(user), Notification.read_at.is_(None))
                .values(read_at=datetime.now(timezone.utc)))
     db.commit()
 
 
 @router.get("/{notification_id}")
-def detail(notification_id: int, user: User = Depends(_user_portal), db: Session = Depends(get_db)):
-    row = db.scalar(select(Notification).where(Notification.id == notification_id, Notification.user_id == user.id))
+def detail(notification_id: int, user: User = Depends(_recipient), db: Session = Depends(get_db)):
+    row = db.scalar(select(Notification).where(Notification.id == notification_id, *_scope(user)))
     if not row:
         raise HTTPException(404, "Notification not found.")
     return _item(row)
 
 
-def _set_timestamp(db: Session, user_id: int, notification_id: int, field: str) -> None:
+def _set_timestamp(db: Session, user: User, notification_id: int, field: str) -> None:
     column = getattr(Notification, field)
     updated = db.scalar(update(Notification)
-                        .where(Notification.id == notification_id, Notification.user_id == user_id)
+                        .where(Notification.id == notification_id, *_scope(user))
                         .values({column: func.coalesce(column, datetime.now(timezone.utc))})
                         .returning(Notification.id))
     if updated is None:
@@ -126,10 +137,10 @@ def _set_timestamp(db: Session, user_id: int, notification_id: int, field: str) 
 
 
 @router.post("/{notification_id}/read", status_code=204)
-def read(notification_id: int, user: User = Depends(_user_portal), db: Session = Depends(get_db)):
-    _set_timestamp(db, user.id, notification_id, "read_at")
+def read(notification_id: int, user: User = Depends(_recipient), db: Session = Depends(get_db)):
+    _set_timestamp(db, user, notification_id, "read_at")
 
 
 @router.post("/{notification_id}/dismiss", status_code=204)
-def dismiss(notification_id: int, user: User = Depends(_user_portal), db: Session = Depends(get_db)):
-    _set_timestamp(db, user.id, notification_id, "dismissed_at")
+def dismiss(notification_id: int, user: User = Depends(_recipient), db: Session = Depends(get_db)):
+    _set_timestamp(db, user, notification_id, "dismissed_at")

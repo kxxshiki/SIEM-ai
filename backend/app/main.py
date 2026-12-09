@@ -32,7 +32,6 @@ from app.models.graph_sync_outbox import GraphSyncOutbox
 from app.api.v1 import auth, logs, alerts, ml, mitre, graph, oauth, dashboard
 from app.core.security import get_password_hash
 from app.services import mitre_mapping_service
-from app.graph import graph_client
 from app.services import graph_sync_worker
 from app.services import login_protection
 from app.services import investigation_worker, upload_worker
@@ -222,13 +221,6 @@ def on_startup():
     finally:
         db.close()
 
-    status = graph_client.status()
-    if not status["available"]:
-        graph_client.request_local_startup()
-        logging.getLogger("siem.graph").warning(
-            "Neo4j is unavailable at startup (%s). Backend will keep running and retry graph sync.",
-            status["message"],
-        )
     graph_sync_worker.start()
     upload_worker.recover_queued()
 

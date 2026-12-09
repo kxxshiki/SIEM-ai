@@ -57,3 +57,18 @@ def test_event_projection_uses_postgres_id_and_merges_entities(monkeypatch):
     assert "SET d:Host" in captured["query"]
     assert captured["params"]["log_id"] == 42
     assert captured["params"]["source"]["upload_id"] == 17
+
+
+def test_bulk_projection_binds_properties_from_each_row(monkeypatch):
+    observed = {}
+    def capture(query, params):
+        observed.update(query=query, params=params)
+        return True
+    monkeypatch.setattr(graph_client, "run_write", capture)
+    log = SimpleNamespace(id=4, upload_id=None, event_type="authentication_failure", severity="high",
+                          timestamp=None, platform="Linux", ip_address=None, username=None, device=None)
+    assert graph_sync_service.sync_batch([(log, None, None)])
+    assert "UNWIND $rows0 AS row" in observed["query"]
+    assert "log_id: row.log_id" in observed["query"]
+    assert "$log_id" not in observed["query"]
+    assert observed["params"]["rows0"][0]["log_id"] == 4

@@ -4,7 +4,7 @@ import { invalidateCachedQueries } from "@/lib/queryCache";
 
 export interface Notice {
   id: number;
-  kind: "alert" | "upload" | "investigation" | "resolved";
+  kind: "alert" | "upload" | "investigation" | "resolved" | "feedback" | "feedback_reply" | "feedback_admin";
   category: "Security" | "System";
   title: string;
   description: string;
@@ -51,7 +51,7 @@ function useNotificationFeed(enabled: boolean, session: string) {
     let retry: number;
     const accept = (value: Snapshot) => {
       if (signal.aborted) return;
-      const newest = value.items[0]?.id ?? 0;
+      const newest = value.items?.[0]?.id ?? 0;
       if (lastNotice.current !== undefined && newest > lastNotice.current) {
         invalidateCachedQueries(`portal:${session}:`, true);
       }

@@ -198,11 +198,16 @@ def test_security_events_project_through_outbox_and_staff_dashboard(client, outb
     admin = make_user("staff", role=UserRole.admin)
     target = make_user("target")
     token = login_portal(client, admin.username, GOOD_PW, "admin").json()["access_token"]
+    owner = bearer(login_portal(client, target.username, GOOD_PW, "user").json()["access_token"])
     for position in range(1, 11):
         assert _begin(client, target.username).status_code == 401
         if 5 <= position < 10:
             clock(2 ** (position - 5))
     headers = bearer(token)
+    feed = client.get("/api/v1/notifications", headers=owner).json()
+    assert [item["title"] for item in feed["popups"]] == ["Suspicious sign-in activity"]
+    assert feed["popups"][0]["to"] == "/settings/sessions"
+    assert client.get("/api/v1/notifications", headers=headers).json()["items"] == []
     dashboard = client.get("/api/v1/dashboard/summary?refresh=true", headers=headers)
     assert dashboard.json()["total_logs"] == 10
     assert dashboard.json()["attack_types"] == [{"name": "authentication_brute_force", "count": 1}]

@@ -23,23 +23,12 @@ CONSTRAINTS = [
 
 
 def setup_constraints() -> bool:
-    """
-    Best-effort: if AuraDB isn't reachable at startup, this logs a warning
-    and returns — the app keeps starting normally. Graph sync will simply
-    no-op (via graph_client's own best-effort design) until Neo4j becomes
-    reachable and this runs successfully on a future restart.
-    """
-    if not graph_client.is_available():
-        logger.warning("Neo4j unavailable at startup — skipping constraint setup. Graph sync will no-op for now.")
-        return False
-
-    success = True
-    for stmt in CONSTRAINTS:
-        ok = graph_client.run_write(stmt)
-        if not ok:
-            logger.warning(f"Failed to apply constraint: {stmt}")
-            success = False
-
-    if success:
-        logger.info("Neo4j constraints verified/created.")
-    return success
+    """Verify the existing Desktop schema and install any missing constraints."""
+    observed = graph_client.run_read("SHOW CONSTRAINTS YIELD name RETURN name")
+    names = {row["name"] for row in observed or ()}
+    for statement in CONSTRAINTS:
+        if statement.split()[2] not in names and not graph_client.run_write(statement):
+            logger.warning("Failed to apply constraint: %s", statement)
+            return False
+    logger.info("Neo4j constraints verified/created.")
+    return True

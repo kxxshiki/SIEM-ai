@@ -49,7 +49,7 @@ const STAFF_NAV_ITEMS: NavItem[] = [
 
 export default function AppLayout() {
   const { user } = useAuth();
-  if (user?.role !== "user") return <NotificationProvider enabled={false}><PortalLayout /></NotificationProvider>;
+  if (user?.role !== "user") return <NotificationProvider key={portalSessionKey()} enabled={user?.role === "admin"}><PortalLayout /></NotificationProvider>;
   const session = portalSessionKey();
   return <PortalTimelineProvider key={session} session={session}>
     <NotificationProvider key={session} enabled session={session}><PortalLayout /></NotificationProvider>
@@ -59,7 +59,7 @@ export default function AppLayout() {
 function PortalLayout() {
   const [open, setOpen] = useState(false);
   const { user, logout, showWelcome, dismissWelcome, refreshUser } = useAuth();
-  const { unread } = useNotifications();
+  const { unread, markAll } = useNotifications();
   const navigate = useNavigate();
   const { key: locationKey, pathname } = useLocation();
   const refreshTasks = useRef(new Set<RefreshTask>());
@@ -134,6 +134,15 @@ function PortalLayout() {
 
         <div className="flex-1" />
 
+        {(user?.role === "user" || (user?.role === "admin" && unread > 0)) && <NavLink
+          to={user.role === "admin" ? "/admin/feedback" : "/notifications"}
+          onClick={() => { if (user.role === "admin") void markAll(); }}
+          aria-label={user.role === "admin" ? "New feedback notifications" : "Notification centre"}
+          className={cn("relative rounded-md p-2 hover:bg-accent", unread > 0 ? "bg-primary/10 text-brand-purple" : "text-muted-foreground")}>
+          <Bell size={18} aria-hidden="true" />
+          {unread > 0 && <span className="absolute right-1 top-1 size-2 rounded-full bg-brand-purple" aria-label={String(unread)} />}
+        </NavLink>}
+
         {user?.role === "admin" && <button type="button" aria-label="Refresh page data"
           aria-busy={refreshing} disabled={refreshing} onClick={() => void refreshPage()}
           className="inline-flex items-center gap-1.5 rounded-md p-2 text-xs text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-60">
@@ -192,11 +201,14 @@ function PortalLayout() {
               end={end}
               onPointerEnter={() => { void portalPreloads[to]?.().catch(() => undefined); }}
               onFocus={() => { void portalPreloads[to]?.().catch(() => undefined); }}
-              onClick={() => setOpen(false)}
+              onClick={() => {
+                setOpen(false);
+                if (to === "/admin/feedback" && unread > 0) void markAll();
+              }}
               className={({ isActive }) =>
                 cn(
                   "flex items-center gap-3 rounded-lg px-3 py-2.5 text-sm transition-colors",
-                  isActive || (to === "/notifications" && unread > 0)
+                  isActive || ((to === "/notifications" || to === "/admin/feedback") && unread > 0)
                     ? "bg-primary/10 font-semibold text-primary"
                     : "text-muted-foreground hover:bg-accent hover:text-foreground"
                 )
@@ -204,7 +216,7 @@ function PortalLayout() {
             >
               <Icon size={16} aria-hidden="true" />
               {label}
-              {to === "/notifications" && unread > 0 && (
+              {(to === "/notifications" || to === "/admin/feedback") && unread > 0 && (
                 <span className="ml-auto rounded-full bg-primary/20 px-2 py-0.5 text-xs text-brand-purple"
                       aria-label={`${unread} unread notifications`}>{unread}</span>
               )}

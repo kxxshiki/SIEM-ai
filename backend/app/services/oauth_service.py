@@ -4,11 +4,23 @@ from typing import Optional
 from urllib.parse import urlencode
 
 import httpx
+from pydantic import EmailStr, TypeAdapter, ValidationError
 
 from app.config import settings
 
 log = logging.getLogger("siem.oauth")
 PROVIDERS = ("google", "github")
+EMAIL = TypeAdapter(EmailStr)
+
+
+def verified_email(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        email = EMAIL.validate_python(value.strip()).lower()
+    except ValidationError:
+        return None
+    return None if email.endswith("@users.noreply.github.com") else email
 
 
 class OAuthError(Exception):
@@ -88,7 +100,7 @@ def fetch_profile(provider: str, code: str, need_email: bool = True) -> Profile:
                     raise OAuthError("provider_error")
                 return Profile(
                     subject=str(d["sub"]),
-                    email=(d.get("email") or "").lower() or None,
+                    email=verified_email(d.get("email")),
                     email_verified=d.get("email_verified") is True or d.get("email_verified") == "true",
                     name=d.get("name"),
                 )
@@ -103,15 +115,21 @@ def fetch_profile(provider: str, code: str, need_email: bool = True) -> Profile:
                 log.warning("%s OAuth profile request failed (HTTP %s)", provider, me.status_code)
                 raise OAuthError("provider_error")
             u = me.json()
-            email, verified = None, False
+            email = None
             if need_email:
-                er = c.get("https://api.github.com/user/emails", headers=headers)
+                er = c.get("https://api.github.com/user/emails", headers=headers, params={"per_page": 100})
                 if er.status_code == 200:
-                    for item in er.json():
-                        if item.get("primary") is True and item.get("verified") is True:
-                            email, verified = str(item["email"]).lower(), True
-                            break
-            return Profile(subject=str(u["id"]), email=email, email_verified=verified,
+                    payload = er.json()
+                    if isinstance(payload, list):
+                        addresses = sorted(
+                            (item for item in payload if isinstance(item, dict) and item.get("verified") is True),
+                            key=lambda item: item.get("primary") is not True,
+                        )
+                        for item in addresses:
+                            email = verified_email(item.get("email"))
+                            if email:
+                                break
+            return Profile(subject=str(u["id"]), email=email, email_verified=email is not None,
                            name=u.get("name") or u.get("login"))
     except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
         log.error("OAuth provider call failed: %s", type(exc).__name__)

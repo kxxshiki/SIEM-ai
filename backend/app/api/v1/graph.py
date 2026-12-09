@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import String, cast, func
+from sqlalchemy import String, cast, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_db, get_current_user, require_admin
@@ -10,6 +10,7 @@ from app.core.scope import DataScope, get_data_scope, get_timeline_scope
 from app.core.security import require_staff
 from app.models.alert import Alert
 from app.models.log_entry import LogEntry
+from app.models.mitre_technique import MitreTechnique
 from app.models.upload import Upload
 from app.models.graph_sync_outbox import GraphSyncOutbox
 from app.ml.models.user import User
@@ -23,6 +24,7 @@ from app.graph import graph_client, graph_sync_service
 from app.services import graph_sync_worker
 
 router = APIRouter(prefix="/graph", tags=["Graph"])
+RELATIONSHIP_TYPES = ("GENERATED", "SENT_TO", "PERFORMED", "INVOLVED_IN", "TRIGGERED", "MAPPED_TO", "BELONGS_TO")
 
 
 @router.get("/connection")
@@ -33,6 +35,7 @@ def graph_connection(_: User = Depends(get_current_user)):
     return {
         "available": status["available"],
         "checked": status["checked"],
+        "relationship_types": RELATIONSHIP_TYPES,
         "message": status["message"] if status["checked"] else "Checking Neo4j connectivity.",
         "last_success_at": datetime.fromtimestamp(last_success, timezone.utc).isoformat() if last_success else None,
     }
@@ -107,6 +110,10 @@ def graph_visualization(
     current_user: User = Depends(get_current_user),
     scope: DataScope = Depends(get_timeline_scope),
     refresh: bool = False,
+    before: int | None = Query(None, gt=0),
+    search: str = Query("", max_length=150),
+    severity: str = Query("", max_length=30),
+    relationship: str = Query("", max_length=32),
 ):
     if scope.is_empty:
         return {"nodes": [], "edges": [], "links": []}
@@ -114,16 +121,103 @@ def graph_visualization(
     if scope.unrestricted:
         return _visualization(db, scope, owner_id, limit, edge_limit)
 
-    if not graph_client.is_available():
+    if relationship and relationship not in RELATIONSHIP_TYPES:
+        raise HTTPException(422, "Unsupported relationship type.")
+    if not graph_client.status(probe=False)["available"]:
         raise HTTPException(503, "Neo4j is unavailable. Check /graph/health.")
     revision = db.query(func.max(GraphSyncOutbox.synced_at)).join(
         LogEntry, LogEntry.id == GraphSyncOutbox.log_id,
     ).filter(LogEntry.upload_id.in_(scope.upload_ids)).scalar()
     return ttl_cache.cached(
-        f"graph-view:{scope.key}:{limit}:{edge_limit}:{revision}", 10,
-        lambda: _visualization(db, scope, owner_id, limit, edge_limit),
+        f"graph-view:{scope.key}:{limit}:{edge_limit}:{revision}:{before}:{severity}:{relationship}:{search}", 10,
+        lambda: _portal_visualization(db, scope, owner_id, limit, edge_limit, before, search, severity, relationship),
         force=refresh,
     )
+
+
+def _portal_visualization(db, scope, owner_id, limit, edge_limit, before, search, severity, relationship):
+    """Page authorized event IDs first, then read their actual graph neighborhood."""
+    pending_event = select(GraphSyncOutbox.id).where(
+        GraphSyncOutbox.log_id == LogEntry.id, GraphSyncOutbox.alert_id.is_(None),
+        GraphSyncOutbox.status != "synced",
+    ).exists()
+    logs = select(LogEntry.id).where(LogEntry.upload_id.in_(scope.upload_ids), ~pending_event)
+    alerts = select(Alert.id).where(Alert.upload_id.in_(scope.upload_ids), Alert.log_id == LogEntry.id)
+    if before:
+        logs = logs.where(LogEntry.id < before)
+    if term := search.strip():
+        def contains(column):
+            return column.icontains(term, autoescape=True)
+
+        logs = logs.where(or_(
+            *(contains(column) for column in (LogEntry.ip_address, LogEntry.username, LogEntry.device,
+                                             LogEntry.event_type, LogEntry.platform, LogEntry.raw_log,
+                                             cast(LogEntry.id, String))),
+            alerts.where(or_(contains(Alert.alert_type), contains(cast(Alert.id, String)),
+                             Alert.mitre_technique.has(or_(contains(MitreTechnique.technique_id),
+                                                           contains(MitreTechnique.name),
+                                                           contains(MitreTechnique.tactic))))).exists(),
+        ))
+    if severity:
+        logs = logs.where(or_(func.lower(LogEntry.severity) == severity.lower(),
+                              alerts.where(func.lower(Alert.severity) == severity.lower()).exists()))
+    if relationship in {"MAPPED_TO", "BELONGS_TO"}:
+        logs = logs.where(alerts.where(Alert.mitre_technique_fk.isnot(None)).exists())
+    elif relationship == "TRIGGERED":
+        logs = logs.where(alerts.exists())
+    elif relationship == "GENERATED":
+        logs = logs.where(LogEntry.ip_address.isnot(None), LogEntry.ip_address != "0.0.0.0")
+    elif relationship == "PERFORMED":
+        logs = logs.where(LogEntry.username.isnot(None), LogEntry.username != "unknown")
+    elif relationship == "INVOLVED_IN":
+        logs = logs.where(LogEntry.device.isnot(None))
+    elif relationship == "SENT_TO":
+        logs = logs.where(or_(*(LogEntry.raw_log.icontains(key, autoescape=True)
+                                for key in ("dst", "destination_ip", "destination.address"))))
+
+    ids = db.scalars(logs.order_by(LogEntry.id.desc()).limit(limit + 1)).all()
+    log_ids = ids[:limit]
+    next_before = log_ids[-1] if len(ids) > limit else None
+    if not log_ids:
+        return {"nodes": [], "edges": [], "links": [], "next_before": None}
+    pending_alert = select(GraphSyncOutbox.id).where(
+        GraphSyncOutbox.alert_id == Alert.id, GraphSyncOutbox.status != "synced",
+    ).exists()
+    alert_ids = db.scalars(select(Alert.id).where(
+        Alert.upload_id.in_(scope.upload_ids), Alert.log_id.in_(log_ids), ~pending_alert,
+    ).order_by(Alert.id.desc()).limit(edge_limit)).all()
+
+    rows = graph_client.run_read("""
+        MATCH (e:Event) WHERE e.log_id IN $log_ids
+            AND (e.owner_id IS NULL OR e.owner_id = $owner_id)
+        OPTIONAL MATCH (e)-[near]-(neighbor)
+        WHERE (type(near) IN ['GENERATED','SENT_TO','PERFORMED','INVOLVED_IN']
+               AND (neighbor:IP OR neighbor:User OR neighbor:Device OR neighbor:Host))
+            OR (type(near) = 'TRIGGERED' AND neighbor:Alert AND neighbor.alert_id IN $alert_ids
+                AND (neighbor.owner_id IS NULL OR neighbor.owner_id = $owner_id))
+        OPTIONAL MATCH (neighbor:Alert)-[mapped:MAPPED_TO]->(technique:MitreTechnique)
+        OPTIONAL MATCH (technique)-[belongs:BELONGS_TO]->(tactic:MitreTactic)
+        WITH collect(DISTINCT e) + collect(DISTINCT neighbor) + collect(DISTINCT technique)
+                + collect(DISTINCT tactic) AS nodes,
+             collect(DISTINCT near) + collect(DISTINCT mapped) + collect(DISTINCT belongs) AS relationships
+        WITH nodes, [r IN relationships WHERE $relationship = '' OR type(r) = $relationship][..$edge_limit] AS edges
+        WITH edges, CASE WHEN $relationship = '' THEN nodes ELSE
+             reduce(result = [], r IN edges | result + [startNode(r), endNode(r)]) END AS candidates
+        UNWIND CASE WHEN size(candidates) = 0 THEN [null] ELSE candidates END AS n
+        WITH DISTINCT n, edges
+        RETURN collect(CASE WHEN n IS NULL THEN null ELSE
+                   {id: elementId(n), labels: labels(n), properties: properties(n)} END) AS nodes,
+               [r IN edges | {id: elementId(r), source: elementId(startNode(r)), target: elementId(endNode(r)),
+                              type: type(r), properties: properties(r)}] AS edges
+    """, {"log_ids": log_ids, "alert_ids": alert_ids, "owner_id": owner_id,
+          "relationship": relationship, "edge_limit": edge_limit})
+    if rows is None:
+        raise HTTPException(503, "Failed to read the selected projection from Neo4j.")
+    graph = rows[0] if rows else {"nodes": [], "edges": []}
+    for node in graph["nodes"]:
+        node["properties"].pop("session_id", None)
+        node["properties"].pop("owner_id", None)
+    return {**graph, "links": graph["edges"], "next_before": next_before}
 
 
 def _visualization(db: Session, scope: DataScope, owner_id: int | None, limit: int, edge_limit: int):

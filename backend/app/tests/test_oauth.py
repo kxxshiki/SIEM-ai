@@ -267,3 +267,17 @@ def test_google_profile_is_read_from_userinfo(monkeypatch):
     _mock_http(monkeypatch, handler)
     prof = oa.fetch_profile("google", "code")
     assert (prof.subject, prof.email, prof.email_verified) == ("s1", "a@b.com", True)
+
+
+def test_github_uses_verified_private_email_when_primary_is_unusable(monkeypatch):
+    def handler(request):
+        if request.url.path.endswith("/access_token"):
+            return httpx.Response(200, json={"access_token": "t"})
+        if request.url.path == "/user":
+            return httpx.Response(200, json={"id": 42, "email": "public@example.com"})
+        return httpx.Response(200, json=[
+            {"email": "alias@users.noreply.github.com", "primary": True, "verified": True},
+            {"email": "private@example.com", "visibility": "private", "verified": True},
+        ])
+    _mock_http(monkeypatch, handler)
+    assert oa.fetch_profile("github", "code").email == "private@example.com"

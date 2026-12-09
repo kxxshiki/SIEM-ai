@@ -171,7 +171,12 @@ it("keeps the existing admin spam popup separate from User Portal notifications"
   const nativeShow = HTMLDialogElement.prototype.showModal;
   HTMLDialogElement.prototype.showModal = function () { this.setAttribute("open", ""); };
   const alert = { id: 83, alert_type: "Spam Detected", created_at: "2026-12-07T10:00:00Z", status: "NEW", severity: "medium" };
-  mocks.get.mockResolvedValueOnce({ data: { alerts: [] } }).mockResolvedValue({ data: { alerts: [alert] } });
+  let spamReads = 0;
+  mocks.get.mockImplementation(async (path: string) => ({
+    data: path === "/notifications"
+      ? { items: [], unread_count: 1, next_before: null, popups: [] }
+      : { alerts: spamReads++ ? [alert] : [] },
+  }));
   const portal = () => <MemoryRouter><Routes><Route element={<AppLayout />}>
     <Route index element={<p>Workspace</p>} />
     <Route path="/spam/*" element={<Spam />} />
@@ -180,6 +185,7 @@ it("keeps the existing admin spam popup separate from User Portal notifications"
     const page = render(portal());
     expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
     const notice = await screen.findByRole("alertdialog", { name: "Spam detected" }, { timeout: 5500 });
+    expect(screen.getByRole("link", { name: "New feedback notifications" })).toBeVisible();
     expect(fireEvent(notice, new Event("cancel", { cancelable: true }))).toBe(false);
     await userEvent.click(within(notice).getByRole("button", { name: "Review spam alerts" }));
     expect(await screen.findByRole("heading", { name: "Spam Alerts" })).toBeVisible();
@@ -188,7 +194,7 @@ it("keeps the existing admin spam popup separate from User Portal notifications"
     expect(localStorage.getItem(storageKey)).toBe("[83]");
     page.unmount();
     render(portal());
-    await waitFor(() => expect(mocks.get).toHaveBeenCalledTimes(3));
+    await waitFor(() => expect(spamReads).toBe(3));
     expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
   } finally {
     HTMLDialogElement.prototype.showModal = nativeShow;
@@ -247,6 +253,7 @@ it("streams notifications, highlights the linked row, and persists explicit read
     <Routes><Route element={<AppLayout />}>
       <Route index element={<p>Workspace</p>} />
       <Route path="/notifications" element={<Notifications />} />
+      <Route path="/alerts" element={<p>Alert destination</p>} />
     </Route></Routes>
   </MemoryRouter>);
 
@@ -267,13 +274,16 @@ it("streams notifications, highlights the linked row, and persists explicit read
     expect(navLink).toHaveClass("font-semibold");
     expect(within(navLink).getByLabelText("2 unread notifications")).toBeVisible();
     await userEvent.click(within(newPopup).getByRole("link"));
+    expect(await screen.findByText("Alert destination")).toBeVisible();
+    page.unmount();
+    const notifications = renderPortal("/notifications?notice=35");
     const heading = await screen.findByRole("heading", { name: critical.title });
     expect(heading.closest("li")).toHaveClass("ring-1");
     expect(screen.getByText("2 unread")).toBeVisible();
     await userEvent.click(screen.getByRole("button", { name: "Mark Critical alerts detected as read" }));
     expect(await screen.findByText("1 unread")).toBeVisible();
 
-    page.unmount();
+    notifications.unmount();
     renderPortal("/notifications");
     expect(await screen.findByText("1 unread")).toBeVisible();
     await userEvent.click(screen.getByRole("button", { name: "Unread" }));

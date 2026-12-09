@@ -5,7 +5,7 @@ const MESSAGES: Record<string, string> = {
   provider_error: "Could not complete sign-in with the provider. Please try again.",
   provider_unavailable: "This sign-in option is not configured.",
   no_verified_email:
-    "Your provider account has no verified email address, so we cannot create an account.",
+    "Allow access to a verified email with your provider, or register and verify your email here, then link the provider in Connected accounts.",
   account_exists:
     "An account with this email already exists. Sign in with your password, then connect Google or GitHub from Connected accounts.",
   role_mismatch: "This account belongs to a different sign-in portal. Use the matching portal to continue.",

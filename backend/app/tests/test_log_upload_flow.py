@@ -87,7 +87,7 @@ def test_admin_upload_acknowledges_before_processing_and_keeps_deduplication(cli
     headers = bearer(login_portal(client, admin.username, GOOD_PW, "admin").json()["access_token"])
     member_headers = bearer(login(client, member.username, GOOD_PW).json()["access_token"])
     entered, release = Event(), Event()
-    parse = log_processing_service.parse_file_content
+    parse = log_processing_service.iter_file_records
     file = ("access.log", b"Dec  7 11:05:01 host sshd[42]: Accepted publickey for demo from 192.0.2.80 port 53022 ssh2")
     endpoint = "/api/v1/logs/admin/upload"
 
@@ -96,7 +96,7 @@ def test_admin_upload_acknowledges_before_processing_and_keeps_deduplication(cli
         assert release.wait(10), "Upload was not acknowledged before processing"
         return parse(*args)
 
-    monkeypatch.setattr(log_processing_service, "parse_file_content", blocked_parser)
+    monkeypatch.setattr(log_processing_service, "iter_file_records", blocked_parser)
     assert client.post(endpoint, headers=member_headers, files={"file": file}).status_code == 403
     try:
         started = perf_counter()

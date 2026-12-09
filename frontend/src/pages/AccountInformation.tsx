@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { ArrowLeft, Mail, Shield } from "lucide-react";
 import { useAuth } from "@/context/AuthContext";
@@ -7,8 +7,15 @@ import { Input } from "@/components/ui/input";
 import { changePasswordWithCurrent, changeUsername, toProblem } from "@/lib/authApi";
 
 export default function AccountInformation() {
-  const { user } = useAuth();
   const auth = useAuth();
+  const { user, refreshUser } = auth;
+  const [emailError, setEmailError] = useState(false);
+  useEffect(() => {
+    if (!user || user.email) return;
+    let active = true;
+    void refreshUser().then((ok) => { if (active && !ok) setEmailError(true); });
+    return () => { active = false; };
+  }, [user?.username, user?.email, refreshUser]);
   const navigate = useNavigate();
   const [username, setUsername] = useState(user?.username ?? "");
   const [password, setPassword] = useState("");
@@ -40,7 +47,10 @@ export default function AccountInformation() {
       <Link to="/settings" className="inline-flex items-center gap-2 text-sm text-muted-foreground hover:text-foreground"><ArrowLeft size={16} /> Account preferences</Link>
       <header><h1 className="text-2xl font-bold">Your information and permissions</h1><p className="mt-1 text-sm text-muted-foreground">Account details and access are managed securely by SIEM.</p></header>
       <div className="divide-y rounded-2xl border bg-card px-5 shadow-lg">
-        <div className="flex items-center gap-3 py-4"><Mail size={18} className="text-primary" /><div><p className="text-xs text-muted-foreground">Registered email</p><p className="font-medium">{user?.email ?? "Not available"}</p></div></div>
+        <div className="flex items-center gap-3 py-4"><Mail size={18} className="text-primary" /><div><p className="text-xs text-muted-foreground">Registered email</p><p className="font-medium">{user?.email ?? (emailError ? "Could not load registered email" : "Loading registered email?")}</p>{!user?.email && emailError && <Button variant="ghost" size="sm" onClick={() => {
+          setEmailError(false);
+          void refreshUser().then((ok) => setEmailError(!ok));
+        }}>Retry</Button>}</div></div>
         <div className="flex items-center gap-3 py-4"><Shield size={18} className="text-primary" /><div><p className="text-xs text-muted-foreground">Access role</p><p className="font-medium capitalize">{user?.role ?? "Not available"}</p></div></div>
       </div>
       <form onSubmit={(event) => void submit(event)} className="space-y-3 rounded-2xl border bg-card p-5 shadow-lg">

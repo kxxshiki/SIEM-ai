@@ -285,7 +285,8 @@ def _queue_uploads(files: list[UploadFile], db: Session, user: User, background_
                     result["upload_id"] = existing.get(key, 0)
             logger.info("Staged upload batch files=%s queued=%s staging=%.3fs database=%.3fs",
                         len(files), len(jobs), staged_at - started, time.perf_counter() - staged_at)
-        register_batch(db, user, [job[0] for job in jobs], sum(result["status"] == "failed" for result in results))
+        register_batch(db, user, [job[0] for job in jobs], sum(result["status"] == "failed" for result in results),
+                       session_id=session_id)
         db.commit()
         if jobs:
             cleanup_paths.difference_update(path for _, path, _, _ in jobs)
@@ -573,7 +574,7 @@ async def upload_logs(
 
     register_batch(db, current_user, [
         item["upload_id"] for item in file_results if item.get("upload_id") and item["status"] != "duplicate"
-    ], sum(item["status"] != "duplicate" and not item.get("upload_id") for item in file_results), finished=True)
+    ], sum(item["status"] != "duplicate" and not item.get("upload_id") for item in file_results), finished=True, session_id=session_id)
     db.commit()
     if total_saved:
         graph_sync_worker.notify()
@@ -645,6 +646,7 @@ def list_uploads(
     time_range: TimeRange = "all",
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    ids: Annotated[list[int] | None, Query(max_length=512)] = None,
     timeline: Timeline | None = None,
     date_from: date | None = None,
     date_to: date | None = None,
@@ -660,6 +662,8 @@ def list_uploads(
     start = range_start(time_range)
     if start:
         query = query.filter(Upload.created_at >= start)
+    if ids:
+        return query.filter(Upload.id.in_(ids)).all()
     return query.order_by(Upload.created_at.desc(), Upload.id.desc()).limit(limit).all()
 
 

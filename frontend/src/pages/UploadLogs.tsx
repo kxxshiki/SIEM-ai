@@ -93,11 +93,11 @@ function UserUploadLogs() {
   const onDrop = (event: DragEvent<HTMLDivElement>) => {
     event.preventDefault();
     setDragging(false);
-    if (!uploading) addFiles(event.dataTransfer.files);
+    addFiles(event.dataTransfer.files);
   };
 
   const upload = async () => {
-    if (!files.length || uploading) return;
+    if (!files.length) return;
     setError("");
     setFailureAlert("");
     try {
@@ -198,14 +198,13 @@ function UserUploadLogs() {
           </CardHeader>
           <CardContent className="p-4 sm:p-5">
         <div
-          onDragOver={(event) => { event.preventDefault(); if (!uploading) setDragging(true); }}
+          onDragOver={(event) => { event.preventDefault(); setDragging(true); }}
           onDragLeave={() => setDragging(false)}
           onDrop={onDrop}
-          onClick={() => { if (!uploading) inputRef.current?.click(); }}
+          onClick={() => { inputRef.current?.click(); }}
           className={cn(
             "flex min-h-32 cursor-pointer items-center gap-4 rounded-xl border border-dashed px-5 py-6 text-left transition-colors sm:px-7",
-            dragging ? "border-primary bg-primary/10" : "border-border bg-card hover:border-primary/70 hover:bg-accent",
-            uploading && "pointer-events-none opacity-60"
+            dragging ? "border-primary bg-primary/10" : "border-border bg-card hover:border-primary/70 hover:bg-accent"
           )}
         >
           <input
@@ -214,7 +213,7 @@ function UserUploadLogs() {
             accept={ALLOWED.join(",")}
             multiple
             hidden
-            disabled={uploading}
+
             onChange={(event) => { addFiles(event.target.files); event.currentTarget.value = ""; }}
           />
           <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl border border-primary/25 bg-primary/10 text-primary">
@@ -225,7 +224,7 @@ function UserUploadLogs() {
             <p className="mt-1 text-sm text-muted-foreground">Select files from your device or drop them here</p>
             {files.length > 0 && <p className="mt-2 truncate text-xs font-medium text-primary">{files.length} selected · {files.map((file) => file.name).join(", ")}</p>}
           </div>
-          <Button type="button" variant="outline" className="shrink-0" disabled={uploading} onClick={(event) => { event.stopPropagation(); inputRef.current?.click(); }}>
+          <Button type="button" variant="outline" className="shrink-0" onClick={(event) => { event.stopPropagation(); inputRef.current?.click(); }}>
             Browse files
           </Button>
         </div>
@@ -244,7 +243,7 @@ function UserUploadLogs() {
                     <p className="truncate text-sm font-medium">{file.name}</p>
                     <p className="text-xs text-muted-foreground">{(file.size / 1024).toFixed(1)} KB</p>
                   </div>
-                  <Button type="button" variant="ghost" size="icon" aria-label={`Remove ${file.name}`} disabled={uploading}
+                  <Button type="button" variant="ghost" size="icon" aria-label={`Remove ${file.name}`}
                     onClick={(event) => { event.stopPropagation(); setFiles((current) => current.filter((_, fileIndex) => fileIndex !== index)); }}>
                     <Trash2 size={16} />
                   </Button>
@@ -261,7 +260,7 @@ function UserUploadLogs() {
         )}
 
         <div className="flex flex-wrap items-center justify-end gap-4 border-t border-border pt-4">
-          <Button variant="gradient" onClick={() => void upload()} disabled={!files.length || uploading}>
+          <Button variant="gradient" onClick={() => void upload()} disabled={!files.length}>
             {uploading ? <><Loader2 size={16} className="animate-spin" />Uploading files…</> : <><UploadCloud size={16} />Upload</>}
           </Button>
         </div>

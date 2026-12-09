@@ -71,6 +71,7 @@ export default function AdminFeedback() {
   const [page, setPage] = useState(0);
   const [selected, setSelected] = useState<FeedbackRecord | null>(null);
   const [note, setNote] = useState("");
+  const [response, setResponse] = useState("");
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState("");
   const reviewRef = useRef<HTMLDivElement>(null);
@@ -86,7 +87,7 @@ export default function AdminFeedback() {
     async () => (await api.get<FeedbackPage>("/feedback/admin", { params: {
       time_range: range, status: status || undefined, category: category || undefined, search, offset: page * pageSize, limit: pageSize,
     } })).data,
-    { pollMs: 30000 },
+    { pollMs: 3000 },
   );
   const total = data ? Object.values(data.counts).reduce((sum, count) => sum + count, 0) : undefined;
   const pageCount = Math.max(1, Math.ceil((data?.total ?? 0) / pageSize));
@@ -100,7 +101,7 @@ export default function AdminFeedback() {
     setSaving(true);
     setSaveError("");
     try {
-      await api.patch(`/feedback/admin/${selected.id}`, { status: selected.status, priority: selected.priority, note });
+      await api.patch(`/feedback/admin/${selected.id}`, { status: selected.status, priority: selected.priority, note, ...(response.trim() ? { response } : {}) });
       invalidateCachedQueries(cachePrefix);
       setSelected(null);
       await refresh();
@@ -228,6 +229,10 @@ export default function AdminFeedback() {
         <label className="block space-y-1.5 text-sm">Internal response or resolution note
           <textarea value={note} onChange={(event) => setNote(event.target.value)} disabled={saving} maxLength={4000} rows={3} className={cn(fieldClass, "h-auto resize-y py-2")} />
         </label>
+        <label className="block space-y-1.5 text-sm">Response to user
+          <textarea value={response} onChange={(event) => setResponse(event.target.value)} disabled={saving}
+            maxLength={4000} rows={3} className={cn(fieldClass, "h-auto resize-y py-2")} />
+        </label>
         {saveError && <p role="alert" className="text-sm text-rose-300">{saveError}</p>}
         <div className="flex justify-end gap-2">
           <Button type="button" variant="outline" disabled={saving} onClick={() => setSelected(null)}>Cancel</Button>
@@ -255,7 +260,7 @@ export default function AdminFeedback() {
               <td className="whitespace-nowrap py-3 pr-4 text-muted-foreground">{formatDateTime(record.created_at)}</td>
               <td className="py-3 pr-4"><StatusBadge status={record.status} /></td>
               <td className="py-3"><Button type="button" size="sm" variant="outline" aria-label={`Review feedback ${record.id}`} disabled={saving}
-                onClick={() => { setSelected(record); setNote(""); setSaveError(""); }}><Eye size={15} aria-hidden="true" /> Review</Button></td>
+                onClick={() => { setSelected(record); setNote(""); setResponse(""); setSaveError(""); }}><Eye size={15} aria-hidden="true" /> Review</Button></td>
             </tr>)}
             {!data?.records.length && <tr><td colSpan={9} className="py-10 text-center text-muted-foreground">
               {error ? "Feedback records are unavailable." : data ? (data.has_feedback === false ? "No feedback received yet" : "No feedback matches these filters.") : "Loading feedback…"}
