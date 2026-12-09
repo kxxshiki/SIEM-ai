@@ -54,8 +54,8 @@ export default function AdminLogManagement() {
   const [severity, setSeverity] = useState("");
   const [eventType, setEventType] = useState("");
   const [uploader, setUploader] = useState("");
-  const [directoryRange, setDirectoryRange] = useState<TimeRange>("all");
-  const [historyRange, setHistoryRange] = useState<TimeRange>("all");
+  const [directoryRange, setDirectoryRange] = useState<TimeRange>("24h");
+  const [historyRange, setHistoryRange] = useState<TimeRange>("24h");
   const [page, setPage] = useState(1);
   const [selectedLog, setSelectedLog] = useState<LogEntry | null>(null);
   const [deletingId, setDeletingId] = useState<number | "all" | null>(null);
@@ -354,7 +354,7 @@ export default function AdminLogManagement() {
             <div className="mb-2 flex items-center justify-between gap-2">
               <h3 className="text-xs font-medium text-muted-foreground">Upload History</h3>
               <div className="flex flex-wrap items-center gap-2">
-                <TimeRangeSelect label="Upload history time range" className={FIELD} value={historyRange} onChange={setHistoryRange} />
+                <TimeRangeSelect label="Upload history time range" includeMonth className={FIELD} value={historyRange} onChange={setHistoryRange} />
                 <Button type="button" size="sm" variant="outline" disabled={deletingId !== null || !history.data?.length}
                   onClick={() => setBulkConfirm(true)}>Delete All</Button>
               </div>
@@ -377,7 +377,7 @@ export default function AdminLogManagement() {
             <Search size={15} className="absolute left-3 top-2.5 text-muted-foreground" />
             <input aria-label="Search logs" maxLength={200} value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search logs" className="h-9 w-full rounded-md border border-border bg-card pl-9 pr-3 text-sm outline-none focus:border-cyan-500" />
           </label>
-          <TimeRangeSelect label="Log directory time range" className={FIELD} value={directoryRange}
+          <TimeRangeSelect label="Log directory time range" includeMonth className={FIELD} value={directoryRange}
             onChange={(value) => { setDirectoryRange(value); setPage(1); }} />
           <select aria-label="Filter by log source" className={FIELD} value={source}
             onChange={(event) => { setSource(event.target.value); setPage(1); }}>

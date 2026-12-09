@@ -114,7 +114,7 @@ export default function AdminAuditLogs({ revision }: { revision: number }) {
         </div>
       </header>
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <TimeRangeSelect label="Audit time range" className={field} value={range} onChange={(value) => { setRange(value); setPage(1); }} />
+        <TimeRangeSelect label="Audit time range" includeMonth className={field} value={range} onChange={(value) => { setRange(value); setPage(1); }} />
         <div className="flex gap-2">
           <select aria-label="Audit export format" className={field} value={exportFormat}
             onChange={(event) => setExportFormat(event.target.value as "csv" | "print")}>

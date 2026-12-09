@@ -8,6 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import get_db, get_current_user
 from app.core.security import require_admin
+from app.core.time_range import TimeRange, range_start
 from app.ml.models.user import User
 from app.models.feedback import Feedback, FeedbackHistory
 
@@ -75,6 +76,7 @@ class FeedbackRatingPoint(BaseModel):
 class FeedbackAdminPage(BaseModel):
     records: list[FeedbackRecord]
     total: int
+    has_feedback: bool
     counts: dict[str, int]
     average_rating: float | None
     average_resolution_days: float | None
@@ -112,8 +114,11 @@ def list_feedback(
     search: str = Query(default="", max_length=160),
     offset: int = Query(default=0, ge=0),
     limit: int = Query(default=25, ge=1, le=100),
+    time_range: TimeRange = "24h",
 ):
-    filters = []
+    start = range_start(time_range)
+    period = (Feedback.created_at >= start,) if start is not None else ()
+    filters = list(period)
     if status:
         filters.append(Feedback.status == status)
     if category:
@@ -121,27 +126,29 @@ def list_feedback(
     if term := search.strip():
         filters.append(or_(*(column.icontains(term, autoescape=True)
                              for column in (Feedback.username, Feedback.email, Feedback.reason))))
-    counts = dict(db.execute(select(Feedback.status, func.count()).group_by(Feedback.status)).all())
+    counts = dict(db.execute(select(Feedback.status, func.count()).where(*period).group_by(Feedback.status)).all())
     categories = db.execute(select(Feedback.category, func.count().label("count"))
+                            .where(*period)
                             .group_by(Feedback.category).order_by(func.count().desc(), Feedback.category)).all()
     average_rating, average_resolution = db.execute(select(
         func.avg(Feedback.rating),
         func.avg(extract("epoch", Feedback.resolved_at - Feedback.created_at)) / 86400,
-    )).one()
+    ).where(*period)).one()
     day = func.date(Feedback.created_at)
     first_day = datetime.now(timezone.utc).date() - timedelta(days=13)
-    trend = db.execute(select(day, func.avg(Feedback.rating)).where(day >= first_day)
+    trend = db.execute(select(day, func.avg(Feedback.rating)).where(*period, day >= first_day)
                        .group_by(day).order_by(day)).all()
     return {
         "records": db.scalars(select(Feedback).where(*filters)
                              .order_by(Feedback.created_at.desc(), Feedback.id.desc()).offset(offset).limit(limit)).all(),
         "total": db.scalar(select(func.count()).select_from(Feedback).where(*filters)),
+        "has_feedback": bool(counts) or (start is not None and bool(db.scalar(select(Feedback.id).limit(1)))),
         "counts": counts,
         "average_rating": average_rating,
         "average_resolution_days": average_resolution,
         "categories": [{"name": name, "count": count} for name, count in categories],
         "rating_trend": [{"date": date.isoformat(), "value": round(float(value), 2)} for date, value in trend],
-        "history": db.scalars(select(FeedbackHistory).order_by(
+        "history": db.scalars(select(FeedbackHistory).join(Feedback).where(*period).order_by(
             FeedbackHistory.created_at.desc(), FeedbackHistory.id.desc()).limit(10)).all(),
     }
 

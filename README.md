@@ -141,6 +141,10 @@ The project has undergone backend unit and integration testing, frontend unit te
 
 Recommended validation includes authorization boundaries, log processing, database connectivity, graph projection, alert visibility and AI evidence validation.
 
+### Admin Portal performance target
+
+Target 50 ms from navigation, filtering, search, chart range changes, or history retrieval to the browser rendering the corresponding data. Measure cold and warm interactions separately and report p50, p95, and p99. Bulk deletion, report generation, Neo4j synchronization, and new Gemini investigations may take longer. Track when the operation is accepted and when the work actually completes.
+
 ## Future Enhancements
 
 - Continuous ingestion from external security data sources.

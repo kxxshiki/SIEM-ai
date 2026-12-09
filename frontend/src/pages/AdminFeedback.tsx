@@ -4,9 +4,10 @@ import { useEffect, useRef, useState, type FormEvent, type ReactNode } from "rea
 import { ArrowLeft, ArrowRight, Clock3, Eye, MessageSquare, Search, Star } from "lucide-react";
 import { Area, CartesianGrid, ResponsiveContainer, XAxis, YAxis } from "recharts";
 import { Button } from "@/components/ui/button";
+import { TimeRangeSelect, type TimeRange } from "@/components/TimeRangeSelect";
 import { Input } from "@/components/ui/input";
 import { api, getErrorMessage } from "@/lib/api";
-import { useCachedQuery } from "@/lib/queryCache";
+import { invalidateCachedQueries, useCachedQuery } from "@/lib/queryCache";
 import { cn, formatDateTime } from "@/lib/utils";
 
 const statuses = { pending: "Pending review", in_progress: "In progress", resolved: "Resolved" } as const;
@@ -36,6 +37,7 @@ interface Review {
 interface FeedbackPage {
   records: FeedbackRecord[];
   total: number;
+  has_feedback: boolean;
   counts: Partial<Record<Status, number>>;
   average_rating: number | null;
   average_resolution_days: number | null;
@@ -45,6 +47,7 @@ interface FeedbackPage {
 }
 
 const pageSize = 25;
+const cachePrefix = "admin-feedback:";
 const statusTone = { pending: "bg-amber-500/15 text-amber-300", in_progress: "bg-sky-500/15 text-sky-300", resolved: "bg-emerald-500/15 text-emerald-300" };
 const priorityTone = { low: "bg-muted text-muted-foreground", medium: "bg-amber-500/15 text-amber-300", high: "bg-rose-500/15 text-rose-300" };
 const panelClass = "min-w-0 rounded-2xl border border-border bg-card p-5 shadow-lg shadow-primary/5";
@@ -62,6 +65,7 @@ export default function AdminFeedback() {
   const chart = useChartTheme();
   const [status, setStatus] = useState<Status | "">("");
   const [category, setCategory] = useState("");
+  const [range, setRange] = useState<TimeRange>("24h");
   const [draftSearch, setDraftSearch] = useState("");
   const [search, setSearch] = useState("");
   const [page, setPage] = useState(0);
@@ -78,9 +82,9 @@ export default function AdminFeedback() {
     }
   }, [selectedId]);
   const { data, error, refresh } = useCachedQuery(
-    JSON.stringify(["admin-feedback", status, category, search, page]),
+    cachePrefix + JSON.stringify([range, status, category, search, page]),
     async () => (await api.get<FeedbackPage>("/feedback/admin", { params: {
-      status: status || undefined, category: category || undefined, search, offset: page * pageSize, limit: pageSize,
+      time_range: range, status: status || undefined, category: category || undefined, search, offset: page * pageSize, limit: pageSize,
     } })).data,
     { pollMs: 30000 },
   );
@@ -97,6 +101,7 @@ export default function AdminFeedback() {
     setSaveError("");
     try {
       await api.patch(`/feedback/admin/${selected.id}`, { status: selected.status, priority: selected.priority, note });
+      invalidateCachedQueries(cachePrefix);
       setSelected(null);
       await refresh();
     } catch (err) {
@@ -132,6 +137,10 @@ export default function AdminFeedback() {
       <Panel title="Filter Feedback">
         <form onSubmit={(event) => { event.preventDefault(); setPage(0); setSearch(draftSearch.trim()); }}
               className="grid gap-3 sm:grid-cols-2">
+          <label className="space-y-1.5 text-sm font-medium">Time range
+            <TimeRangeSelect label="Feedback time range" includeMonth className={fieldClass} value={range}
+              onChange={(value) => { setPage(0); setCategory(""); setRange(value); }} />
+          </label>
           <label className="space-y-1.5 text-sm font-medium">Status
             <select className={fieldClass} value={status} onChange={(event) => { setPage(0); setStatus(event.target.value as Status | ""); }}>
               <option value="">All statuses</option>
@@ -249,7 +258,7 @@ export default function AdminFeedback() {
                 onClick={() => { setSelected(record); setNote(""); setSaveError(""); }}><Eye size={15} aria-hidden="true" /> Review</Button></td>
             </tr>)}
             {!data?.records.length && <tr><td colSpan={9} className="py-10 text-center text-muted-foreground">
-              {error ? "Feedback records are unavailable." : data ? "No feedback matches these filters." : "Loading feedback…"}
+              {error ? "Feedback records are unavailable." : data ? (data.has_feedback === false ? "No feedback received yet" : "No feedback matches these filters.") : "Loading feedback…"}
             </td></tr>}
           </tbody>
         </table>
