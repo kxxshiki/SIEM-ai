@@ -36,6 +36,7 @@ def detections(
     db: Session = Depends(get_db),
     _: User = Depends(require_staff),
     scope: DataScope = Depends(get_data_scope),
+    refresh: bool = False,
 ):
     key = sha256(repr((scope.mode, scope.upload_ids, filters)).encode()).hexdigest()
 
@@ -57,7 +58,7 @@ def detections(
                 "tactic_severity": tactic_severity,
                 "timeline": security_evidence.timeline(db, evidence, filters[0])}
 
-    return ttl_cache.cached(f"summary:mitre-detections:{key}", 15, build)
+    return ttl_cache.cached(f"summary:mitre-detections:{key}", 15, build, force=refresh)
 
 
 @router.get("/detections/evidence")

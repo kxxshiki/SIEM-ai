@@ -27,7 +27,7 @@ def cached(
     value = builder()
 
     with _lock:
-        if revision != _revision:
+        if revision != _revision or (not force and _store.get(key) is not hit):
             return value
         _store[key] = (time.time(), value)
 

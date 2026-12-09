@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from contextlib import nullcontext
 
 from app.graph import graph_client, graph_sync_service
 
@@ -8,10 +9,14 @@ def test_neo4j_driver_retries_after_a_failed_check(monkeypatch):
         def __init__(self):
             self.checks = 0
 
-        def verify_connectivity(self):
+        def session(self, **_kwargs):
+            return nullcontext(self)
+
+        def run(self, _query):
             self.checks += 1
             if self.checks == 1:
                 raise OSError("temporarily unavailable")
+            return SimpleNamespace(consume=lambda: None)
 
     driver = RecoveringDriver()
     monkeypatch.setattr(graph_client, "_driver", driver)

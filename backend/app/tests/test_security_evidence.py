@@ -77,6 +77,11 @@ def test_monitor_and_mitre_use_linked_event_times_and_ip(client):
     detail = client.get(f"{mitre}/evidence", params=params, headers=admin).json()["alerts"][-1]
     assert detail["id"] == old_id and detail["recommended_action"] == "Review access controls."
 
+    alerts_with_evidence()
+    refreshed = client.get(mitre, params={**params, "refresh": True}, headers=admin).json()
+    assert refreshed["history"][0]["count"] == 6
+    assert client.get(mitre, params={**params, "refresh": True}, headers=regular).status_code == 403
+
 
 def test_staff_history_reads_stored_notes_and_only_own_provider_runs(client, monkeypatch):
     author = login(client, "history-author", UserRole.admin)

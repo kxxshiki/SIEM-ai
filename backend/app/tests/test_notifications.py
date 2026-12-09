@@ -4,9 +4,8 @@ from time import monotonic, sleep
 from fastapi.testclient import TestClient
 
 from app.config import settings
-from app.db.postgres import SessionLocal, engine
+from app.db.postgres import engine
 from app.main import app
-from app.models.graph_sync_outbox import GraphSyncOutbox
 from app.services import graph_sync_worker
 from app.services.ai_investigation import InvestigationResult
 from app.services import log_processing_service
@@ -69,10 +68,8 @@ def test_upload_notifications_and_read_state_are_durable_and_private(client, mon
     # Exercise the graph worker's completion path with a successful Neo4j adapter.
     monkeypatch.setattr(graph_sync_worker.graph_sync_service, "sync_event_to_graph", lambda log: True)
     monkeypatch.setattr(graph_sync_worker.graph_sync_service, "sync_alert_to_graph", lambda alert, log: True)
-    with SessionLocal() as db:
-        projections = db.query(GraphSyncOutbox.id, GraphSyncOutbox.generation).all()
-    for row in projections:
-        graph_sync_worker._process(row.id, row.generation)
+    while (projection := graph_sync_worker._claim_one()) is not None:
+        graph_sync_worker._process(*projection)
     assert [item["title"] for item in client.get(FEED, headers=headers).json()["items"]].count("Neo4j graph synchronized") == 2
 
     from app.api.v1 import alerts

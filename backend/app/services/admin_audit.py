@@ -29,6 +29,11 @@ ACTIONS = {
     "delete_log_upload": ("Deleted log upload", "Log Management", "Success"),
     "delete_log_uploads": ("Deleted log uploads", "Log Management", "Success"),
     "delete_log_upload_graph": ("Removed graph records", "Log Management", "Success"),
+    "rule_created": ("Created detection rule", "Detection Rules", "Success"),
+    "rule_modified": ("Modified detection rule", "Detection Rules", "Success"),
+    "rule_activated": ("Activated detection rule", "Detection Rules", "Success"),
+    "rule_deactivated": ("Deactivated detection rule", "Detection Rules", "Success"),
+    "rule_deleted": ("Deleted detection rule", "Detection Rules", "Success"),
 }
 
 MODULES = sorted({item[1] for item in ACTIONS.values()} | {"Security Alerts", "Other Activity"})

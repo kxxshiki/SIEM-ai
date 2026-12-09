@@ -70,9 +70,9 @@ export default function AIAnalysis({ userPortal = false }: { userPortal?: boolea
   const [search, setSearch] = useState("");
 
   const appliedSearch = useDeferredValue(search.trim());
-  const workspace = useCachedQuery(`ai-workspace:${userPortal ? "user" : appliedSearch}`, () => userPortal
+  const workspace = useCachedQuery(`ai-workspace:${userPortal ? "user" : appliedSearch}`, (fresh) => userPortal
     ? api.get<Workspace>("/alerts", { params: { limit: 500 } }).then(({ data }) => data)
-    : api.get<Workspace>("/ai/workspace", { params: { search: appliedSearch } }).then(({ data }) => data),
+    : api.get<Workspace>("/ai/workspace", { params: { search: appliedSearch, refresh: fresh || undefined } }).then(({ data }) => data),
     { staleMs: 15_000 });
   const saved = useCachedQuery(`ai-history:${userPortal}:${historyRange}:${historyPage}`, () => userPortal
     ? Promise.resolve(null)
@@ -163,7 +163,7 @@ export default function AIAnalysis({ userPortal = false }: { userPortal?: boolea
           <div className="flex items-center gap-2"><BrainCircuit className="text-sky-300" size={21} /><h1 className="text-2xl font-semibold tracking-tight">{userPortal ? "AI Assistant" : "AI Security Analysis"}</h1></div>
           <p className="mt-1 text-sm text-muted-foreground">Analyze threats and generate evidence-based security insights</p>
         </div>
-        <button type="button" onClick={() => { void workspace.refresh(); if (!userPortal) void saved.refresh(); }} disabled={loadingAlerts} className="inline-flex items-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-sm text-foreground hover:border-sky-500/60 disabled:opacity-60">
+        <button type="button" onClick={() => { if (userPortal) void workspace.refresh(); else { void workspace.refetch(); void saved.refetch(); } }} disabled={loadingAlerts} className="inline-flex items-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-sm text-foreground hover:border-sky-500/60 disabled:opacity-60">
           <RefreshCw size={15} className={loadingAlerts ? "animate-spin" : ""} /> Refresh data
         </button>
       </header>

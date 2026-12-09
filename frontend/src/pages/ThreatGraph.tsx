@@ -1,5 +1,5 @@
 import { CHART_COLORS, chartPaint, radialChartGradient, severityColor } from "@/components/ui/chartTheme";
-import { useEffect, useId, useMemo, useState } from "react";
+import { useId, useMemo, useState } from "react";
 import {
   Activity, AlertTriangle, Boxes, CircleHelp, Clock3,
   Filter, GitBranch, LayoutGrid, Loader2, Minus, Network, Plus, RefreshCw,
@@ -9,6 +9,8 @@ import { api, getErrorMessage } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { cn } from "@/lib/utils";
+import { useCachedQuery } from "@/lib/queryCache";
+import { usePageRefresh } from "@/lib/pageRefresh";
 
 interface GraphNode {
   id: string;
@@ -176,13 +178,9 @@ function GraphCanvas({ nodes, edges, selectedId, onSelect, layout, zoom }: {
   </svg>;
 }
 
+const EMPTY_GRAPH: GraphPayload = { nodes: [], edges: [] };
+
 export default function ThreatGraph() {
-  const [connection, setConnection] = useState<{ available: boolean; checked: boolean; message: string } | null>(null);
-  const [connectionError, setConnectionError] = useState(false);
-  const [health, setHealth] = useState<GraphHealth | null>(null);
-  const [graph, setGraph] = useState<GraphPayload>({ nodes: [], edges: [] });
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState("");
   const [search, setSearch] = useState("");
   const [severityFilter, setSeverityFilter] = useState("all");
   const [relationshipFilter, setRelationshipFilter] = useState("all");
@@ -190,70 +188,32 @@ export default function ThreatGraph() {
   const [layout, setLayout] = useState<LayoutMode>("force");
   const [zoom, setZoom] = useState(1);
 
-  const [refreshKey, setRefreshKey] = useState(0);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    let timer: number;
-    const check = async () => {
-      try {
-        const { data } = await api.get<{ available: boolean; checked: boolean; message: string }>("/graph/connection", {
-          signal: controller.signal, timeout: 5000,
-        });
-        if (controller.signal.aborted) return;
-        setConnection(data);
-        setConnectionError(false);
-      } catch {
-        if (controller.signal.aborted) return;
-        setConnectionError(true);
-      } finally {
-        if (!controller.signal.aborted) timer = window.setTimeout(check, 2500);
-      }
-    };
-    void check();
-    return () => {
-      controller.abort();
-      window.clearTimeout(timer);
-    };
-  }, [refreshKey]);
-
+  const connectionQuery = useCachedQuery("graph-connection", () =>
+    api.get<{ available: boolean; checked: boolean; message: string }>("/graph/connection", { timeout: 5000 })
+      .then(({ data }) => data), { pollMs: 2500, registerRefresh: false });
+  const connection = connectionQuery.data;
+  const connectionError = Boolean(connectionQuery.error);
   const connected = connection?.available === true && !connectionError;
 
-  useEffect(() => {
-    if (!connected) {
-      setLoading(false);
-      setHealth(null);
-      setGraph({ nodes: [], edges: [] });
-      return;
-    }
-    const controller = new AbortController();
-    let timer: number;
-    setLoading(true);
-    setError("");
-    const load = async () => {
-      const options = { signal: controller.signal, timeout: 15000 };
-      const healthRequest = api.get<GraphHealth>("/graph/health", options).then(({ data }) => {
-        if (!controller.signal.aborted) setHealth(data);
-      }).catch(() => undefined);
-      try {
-        const { data } = await api.get<GraphPayload>("/graph/visualization", { ...options, params: { limit: 300, edge_limit: 1200 } });
-        if (controller.signal.aborted) return;
-        setGraph({ nodes: data.nodes ?? [], edges: data.edges ?? [] });
-        setError("");
-      } catch (err) {
-        if (!controller.signal.aborted) setError(getErrorMessage(err, "Could not load the graph."));
-      } finally {
-        if (!controller.signal.aborted) setLoading(false);
-      }
-      await healthRequest;
-      if (!controller.signal.aborted) timer = window.setTimeout(load, 12000);
-    };
-    void load();
-    return () => {
-      controller.abort();
-      window.clearTimeout(timer);
-    };
-  }, [connected, refreshKey]);
+  const graphOptions = { enabled: connected, pollMs: 12000, registerRefresh: false };
+  const healthQuery = useCachedQuery("graph-health", () =>
+    api.get<GraphHealth>("/graph/health", { timeout: 15000 }).then(({ data }) => data), graphOptions);
+  const graphQuery = useCachedQuery("graph-visualization", () =>
+    api.get<GraphPayload>("/graph/visualization", {
+      timeout: 15000, params: { limit: 300, edge_limit: 1200 },
+    }).then(({ data }) => data), graphOptions);
+
+  const health = connected ? healthQuery.data : undefined;
+  const graph = connected && graphQuery.data ? graphQuery.data : EMPTY_GRAPH;
+  const loading = connected && !graphQuery.data && !graphQuery.error;
+  const error = graphQuery.error ? getErrorMessage(graphQuery.error, "Could not load the graph.") : "";
+
+  async function refreshGraph() {
+    const results = await Promise.all([connectionQuery.refetch(), healthQuery.refetch(), graphQuery.refetch()]);
+    return results.every(Boolean);
+  }
+
+  usePageRefresh(refreshGraph);
 
   const relationshipTypes = useMemo(() => [...new Set(graph.edges.map((edge) => edge.type))].sort(), [graph.edges]);
   const filteredNodes = useMemo(() => graph.nodes.filter((node) => {
@@ -286,7 +246,7 @@ export default function ThreatGraph() {
       <div><p className="text-[11px] font-semibold uppercase tracking-widest text-muted-foreground">Investigation</p><h1 className="text-2xl font-bold tracking-tight">Graph Visualization</h1></div>
       <div className="flex items-center gap-2">
         <span className={cn("inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs", connected ? "border-emerald-500/25 bg-emerald-500/10 text-emerald-600 dark:text-emerald-300" : "border-amber-500/25 bg-amber-500/10 text-amber-700 dark:text-amber-300")}><span className={cn("h-1.5 w-1.5 rounded-full", connected ? "bg-emerald-500" : "bg-amber-500")} />{connectionLabel}</span>
-        <Button variant="outline" size="sm" onClick={() => setRefreshKey((value) => value + 1)}><RefreshCw size={13} className={loading ? "animate-spin" : ""} />Refresh</Button>
+        <Button variant="outline" size="sm" onClick={() => void refreshGraph()}><RefreshCw size={13} className={loading ? "animate-spin" : ""} />Refresh</Button>
       </div>
     </div>
 

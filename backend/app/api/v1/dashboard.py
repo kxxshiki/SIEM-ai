@@ -142,10 +142,13 @@ def dashboard_summary(
 def _command_overview(db: Session, days: int, threat_type: str, country: str, status: str) -> dict:
     now = datetime.utcnow()
     since = now - timedelta(days=days)
-    logs = db.query(LogEntry.id).filter(LogEntry.created_at >= since, LogEntry.created_at <= now)
+    logs = db.query(LogEntry.id).filter(LogEntry.created_at <= now)
     alerts = db.query(Alert.id).select_from(Alert).filter(
-        Alert.created_at >= since.replace(tzinfo=timezone.utc), Alert.created_at <= now.replace(tzinfo=timezone.utc),
+        Alert.created_at <= now.replace(tzinfo=timezone.utc),
     )
+    if days:
+        logs = logs.filter(LogEntry.created_at >= since)
+        alerts = alerts.filter(Alert.created_at >= since.replace(tzinfo=timezone.utc))
     if country:
         logs = logs.filter(LogEntry.country == country)
         alerts = alerts.join(LogEntry, LogEntry.id == Alert.log_id).filter(LogEntry.country == country)
@@ -170,16 +173,17 @@ def _command_overview(db: Session, days: int, threat_type: str, country: str, st
     step = timedelta(hours=1) if hourly else timedelta(days=1)
     start = since.replace(minute=0, second=0, microsecond=0) if hourly else datetime.combine(since.date(), datetime.min.time())
     trend = {}
-    for index in range(25 if hourly else days + 1):
+    for index in range((25 if hourly else days + 1) if days else 0):
         bucket = start + index * step
         date = bucket.isoformat(timespec="minutes") if hourly else bucket.date().isoformat()
         trend[date] = {"date": date, "critical": 0, "high": 0, "medium": 0, "low": 0, "other": 0}
-    bucket_columns = [day, hour] if hourly else [day]
+    bucket_columns = [day, hour] if hourly else [day if days else func.date_trunc("month", utc_created)]
     severity_totals: dict[str, int] = {}
     for *bucket, severity, value in alerts.with_entities(*bucket_columns, Alert.severity, count).group_by(*bucket_columns, Alert.severity):
-        key = f"{bucket[0]}T{int(bucket[1]):02}:00" if hourly else str(bucket[0])
+        key = f"{bucket[0]}T{int(bucket[1]):02}:00" if hourly else str(bucket[0])[:10]
+        point = trend.setdefault(key, {"date": key, "critical": 0, "high": 0, "medium": 0, "low": 0, "other": 0})
         level = severity.lower()
-        trend[key][level if level in ("critical", "high", "medium", "low") else "other"] += value
+        point[level if level in ("critical", "high", "medium", "low") else "other"] += value
         severity_totals[severity] = severity_totals.get(severity, 0) + value
 
     users = (
@@ -207,7 +211,7 @@ def _command_overview(db: Session, days: int, threat_type: str, country: str, st
         "severity": [{"name": name, "count": value} for name, value in
                      sorted(severity_totals.items(), key=lambda item: (-item[1], item[0]))[:12]],
         "threat_types": counts(Alert.alert_type, 5),
-        "trend": list(trend.values()),
+        "trend": [trend[key] for key in sorted(trend)],
         "users": [{"name": name, "count": value, "risk": risk} for name, value, risk in users],
         "mitre": [{"tactic": tactic, "id": technique, "name": name, "count": value} for tactic, technique, name, value in mitre],
         "recent": [dict(row._mapping) for row in recent],
@@ -216,34 +220,38 @@ def _command_overview(db: Session, days: int, threat_type: str, country: str, st
 
 @router.get("/command-overview")
 def command_overview(
-    days: int = Query(1, ge=1, le=90),
+    days: int = Query(1, ge=0, le=90),
     threat_type: str = Query("", max_length=100),
     country: str = Query("", max_length=150),
     status: Literal["", "active", "NEW", "UNDER_INVESTIGATION", "CONFIRMED_THREAT", "FALSE_POSITIVE", "RESOLVED"] = "",
     _: User = Depends(require_admin),
     db: Session = Depends(get_db),
+    refresh: bool = False,
 ):
     if threat_type or country or status:
         signature = sha256(json.dumps([days, threat_type, country, status]).encode()).hexdigest()
         return ttl_cache.cached(
             f"summary:command-filtered:{signature}", min(settings.SUMMARY_CACHE_SECONDS, 15),
             lambda: _command_overview(db, days, threat_type, country, status),
+            force=refresh,
         )
-    return command_overview_snapshot(db, days)
+    return command_overview_snapshot(db, days, refresh)
 
 
-def command_overview_snapshot(db: Session, days: int = 1) -> dict:
+def command_overview_snapshot(db: Session, days: int = 1, refresh: bool = False) -> dict:
     return ttl_cache.cached(
         f"summary:command-overview:{days}", settings.SUMMARY_CACHE_SECONDS,
         lambda: _command_overview(db, days, "", "", ""),
+        force=refresh,
     )
 
 
 @router.get("/command-filters")
-def command_filters(_: User = Depends(require_admin), db: Session = Depends(get_db)):
+def command_filters(_: User = Depends(require_admin), db: Session = Depends(get_db), refresh: bool = False):
     def values(column):
         return [value for (value,) in db.query(column).filter(column.isnot(None), column != "").distinct().order_by(column)]
     return ttl_cache.cached(
         "summary:command-filters", settings.SUMMARY_CACHE_SECONDS,
         lambda: {"threat_types": values(Alert.alert_type), "countries": values(LogEntry.country)},
+        force=refresh,
     )

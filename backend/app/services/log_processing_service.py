@@ -291,7 +291,8 @@ def _process_single_upload(
                 )
                 ml_seconds = time.perf_counter() - ml_started
 
-                all_alerts = rule_alerts + ml_alerts
+                custom_alerts = rule_engine_service.evaluate_custom_rules(db, normalized_batch, log_ids)
+                all_alerts = rule_alerts + ml_alerts + custom_alerts
                 logger.info(
                     "Detection timing upload_id=%s batch_rows=%s "
                     "rule_seconds=%.3f ml_seconds=%.3f",

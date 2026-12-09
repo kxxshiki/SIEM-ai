@@ -58,6 +58,7 @@ def workspace(
     _: User = Depends(require_staff),
     scope: DataScope = Depends(get_data_scope),
     db: Session = Depends(get_db),
+    refresh: bool = False,
 ):
     query = security_evidence.evidence_query(("all", "", None, "", search.strip(), "", "", ""),
                                              upload_ids=scope.upload_ids)
@@ -78,7 +79,7 @@ def workspace(
         return {"reviewed": reviewed, "risky": risky, "open": open_alerts, "pending": pending,
                 "timeline": security_evidence.timeline(db, recent, "7d")}
 
-    stats = ttl_cache.cached(f"summary:ai-workspace:{scope.mode}:{scope.upload_ids}", 15, summary)
+    stats = ttl_cache.cached(f"summary:ai-workspace:{scope.mode}:{scope.upload_ids}", 15, summary, force=refresh)
     return {"alerts": rows, "summary": stats}
 
 

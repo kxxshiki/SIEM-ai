@@ -7,7 +7,11 @@ rules and builds alert dictionaries compatible with the Alert model.
 """
 
 import logging
+from collections import defaultdict
 from typing import Any, Dict, List, Optional, Tuple
+from sqlalchemy import select
+
+from app.models.detection_rule import DetectionRule
 
 from app.core.redis_client import (
     increment_and_get_count,
@@ -18,6 +22,30 @@ from app.services.normalization_service import EXECUTION_AUDIT_TYPES, has_suspic
 
 
 logger = logging.getLogger(__name__)
+
+
+def evaluate_custom_rules(db, rows, log_ids):
+    """Evaluate active administrator-defined exact matches on normalized event fields."""
+    rules = db.scalars(select(DetectionRule).where(DetectionRule.active.is_(True))).all()
+    by_field = defaultdict(lambda: defaultdict(list))
+    for rule in rules:
+        by_field[rule.field][rule.value.casefold()].append(rule)
+    scores = {"low": 25, "medium": 50, "high": 75, "critical": 90}
+    return [
+        {
+            "log_id": log_id,
+            "alert_type": rule.title,
+            "rule_name": f"custom:{rule.id}",
+            "severity": rule.severity,
+            "risk_score": scores[rule.severity],
+            "ip_address": row.get("ip_address"),
+            "description": rule.description,
+            "detected_by": "rule_engine",
+        }
+        for row, log_id in zip(rows, log_ids)
+        for field, matches in by_field.items()
+        for rule in matches.get(str(row.get(field) or "").strip().casefold(), ())
+    ]
 
 
 SIGNATURE_RULES: Dict[str, Dict[str, Any]] = {

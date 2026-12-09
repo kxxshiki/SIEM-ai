@@ -18,13 +18,14 @@ export function useSpamAlerts(user: User | null) {
   const [snapshot, setSnapshot] = useState<{ key: string; alerts: Alert[]; pending: Alert[] }>();
   const [reviewed, setReviewed] = useState(() => ({ key, ids: readReviewed(key) }));
   const [error, setError] = useState(false);
+  const refresh = useRef<() => Promise<boolean>>(async () => true);
 
   useEffect(() => {
     if (!key) return;
     setReviewed({ key, ids: readReviewed(key) });
     const controller = new AbortController();
     let timer: number;
-    const poll = async () => {
+    async function load() {
       try {
         const { data } = await api.get<AlertListResponse>("/alerts/spam", {
           signal: controller.signal, timeout: 8000,
@@ -38,12 +39,22 @@ export function useSpamAlerts(user: User | null) {
           });
           setError(false);
         }
+        return true;
       } catch {
         if (!controller.signal.aborted) setError(true);
-      } finally {
-        if (!controller.signal.aborted) timer = window.setTimeout(poll, 3000);
+        return false;
       }
-    };
+    }
+    let pending: Promise<boolean> | undefined;
+    function poll() {
+      window.clearTimeout(timer);
+      pending ??= load().finally(() => {
+        pending = undefined;
+        if (!controller.signal.aborted) timer = window.setTimeout(poll, 3000);
+      });
+      return pending;
+    }
+    refresh.current = poll;
     void poll();
     return () => {
       controller.abort();
@@ -65,7 +76,8 @@ export function useSpamAlerts(user: User | null) {
     }
   };
 
-  return { alerts, unread, acknowledge, error, loading: Boolean(key) && snapshot?.key !== key && !error };
+  return { alerts, unread, acknowledge, error, refresh: () => refresh.current(),
+    loading: Boolean(key) && snapshot?.key !== key && !error };
 }
 
 export default function SpamAlertNotice({ count, onReview }: { count: number; onReview: () => void }) {

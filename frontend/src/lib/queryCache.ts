@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { usePageRefresh } from "@/lib/pageRefresh";
 
 const store = new Map<string, { value: unknown; updated: number }>();
-type Pending = { promise: Promise<unknown>; invalidated: boolean };
+type Pending = { promise: Promise<unknown>; invalidated: boolean; fresh: boolean };
 const pending = new Map<string, Pending>();
 let cacheRevision = 0;
 
@@ -32,23 +33,30 @@ export function invalidateCachedQueries(prefix: string): void {
 interface Options {
   pollMs?: number;
   staleMs?: number;
+  enabled?: boolean;
+  registerRefresh?: boolean;
 }
 
-export function useCachedQuery<T>(key: string, fetcher: () => Promise<T>, options: Options = {}) {
-  const { pollMs = 0, staleMs = 0 } = options;
+export function useCachedQuery<T>(key: string, fetcher: (fresh: boolean) => Promise<T>, options: Options = {}) {
+  const { pollMs = 0, staleMs = 0, enabled = true, registerRefresh = true } = options;
   const [result, setResult] = useState<{ key: string; value?: T; error?: unknown }>();
   const fetcherRef = useRef(fetcher);
   const keyRef = useRef(key);
   fetcherRef.current = fetcher;
   keyRef.current = key;
 
-  const refresh = useCallback(async () => {
+  const fetchQuery = useCallback(async (fresh: boolean) => {
     const requestKey = keyRef.current;
     const revision = cacheRevision;
     let request = pending.get(requestKey);
+    if (fresh && request && !request.fresh) {
+      request.invalidated = true;
+      pending.delete(requestKey);
+      request = undefined;
+    }
     try {
       if (!request) {
-        const started = { promise: fetcherRef.current(), invalidated: false };
+        const started = { promise: fetcherRef.current(fresh), invalidated: false, fresh };
         request = started;
         pending.set(requestKey, started);
         const release = () => { if (pending.get(requestKey) === started) pending.delete(requestKey); };
@@ -58,12 +66,17 @@ export function useCachedQuery<T>(key: string, fetcher: () => Promise<T>, option
       if (revision !== cacheRevision || request.invalidated) return;
       seedQueryCache(requestKey, value);
       if (keyRef.current === requestKey) setResult({ key: requestKey, value });
+      return true;
     } catch (err) {
       if (revision === cacheRevision && !request?.invalidated && keyRef.current === requestKey) {
         setResult({ key: requestKey, value: store.get(requestKey)?.value as T | undefined, error: err });
       }
+      return false;
     }
   }, []);
+  const refresh = useCallback(() => fetchQuery(false), [fetchQuery]);
+  const refetch = useCallback(() => fetchQuery(true), [fetchQuery]);
+  usePageRefresh(refetch, enabled && registerRefresh);
 
   const mutate = useCallback((update: (prev: T | undefined) => T | undefined) => {
     const currentKey = keyRef.current;
@@ -74,18 +87,19 @@ export function useCachedQuery<T>(key: string, fetcher: () => Promise<T>, option
   }, []);
 
   useEffect(() => {
+    if (!enabled) return;
     const cached = store.get(key);
     if (!cached || Date.now() - cached.updated >= staleMs) void refresh();
-  }, [key, refresh, staleMs]);
+  }, [enabled, key, refresh, staleMs]);
 
   useEffect(() => {
-    if (!pollMs) return;
+    if (!enabled || !pollMs) return;
     const id = window.setInterval(() => {
       if (!document.hidden) void refresh();
     }, pollMs);
     return () => window.clearInterval(id);
-  }, [key, pollMs, refresh]);
+  }, [enabled, key, pollMs, refresh]);
 
   const current = result?.key === key ? result : undefined;
-  return { data: store.get(key)?.value as T | undefined, error: current?.error, refresh, mutate };
+  return { data: store.get(key)?.value as T | undefined, error: current?.error, refresh, refetch, mutate };
 }

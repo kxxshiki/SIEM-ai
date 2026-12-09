@@ -80,7 +80,7 @@ export default function App() {
                       </div>
                     </div>
                   }>
-                    <Reports />
+                    <Reports admin={user?.role === "admin"} />
                   </Suspense>
                 } />
                 <Route path="/threat-graph" element={<ThreatGraph />} />

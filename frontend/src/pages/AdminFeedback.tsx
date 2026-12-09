@@ -62,7 +62,7 @@ function StatusBadge({ status }: { status: Status }) {
 }
 
 export default function AdminFeedback() {
-  const chart = useChartTheme();
+  const chart = useChartTheme(false);
   const [status, setStatus] = useState<Status | "">("");
   const [category, setCategory] = useState("");
   const [range, setRange] = useState<TimeRange>("24h");
@@ -177,11 +177,11 @@ export default function AdminFeedback() {
             </ul>
           </div>
           <div className="min-w-0">
-            <h3 className="mb-3 text-sm font-medium">Average rating · Last 14 days</h3>
-            {data?.rating_trend.length ? <div className="h-36" role="img" aria-label="Daily average feedback rating, out of five">
+            <h3 className="mb-3 text-sm font-medium">Average rating in selected period</h3>
+            {data?.rating_trend.length ? <div className="h-36" role="img" aria-label="Average feedback rating by time bucket, out of five">
               <ResponsiveContainer width="100%" height="100%">
                 <AreaPlot data={data.rating_trend} margin={{ top: 8, right: 10, left: -26, bottom: 0 }}>{chartGradients(chart.id + "-ratings", [CHART_COLORS.green])}
-                  <CartesianGrid {...CHART_GRID} vertical={false} /><XAxis dataKey="date" tickFormatter={(date: string) => date.slice(5)} tick={{ ...CHART_AXIS, fontSize: 10 }} />
+                  <CartesianGrid {...CHART_GRID} vertical={false} /><XAxis dataKey="date" tickFormatter={(date: string) => range === "24h" ? date.slice(11, 16) : range === "all" ? date.slice(0, 7) : date.slice(5, 10)} tick={{ ...CHART_AXIS, fontSize: 10 }} />
                   <YAxis domain={[1, 5]} allowDecimals={false} tick={{ ...CHART_AXIS, fontSize: 10 }} axisLine={false} tickLine={false} />
                   <Area dataKey="value" name="Average rating" {...chartArea(chart.id + "-ratings", CHART_COLORS.green)} {...chart.animation} />
                 </AreaPlot>

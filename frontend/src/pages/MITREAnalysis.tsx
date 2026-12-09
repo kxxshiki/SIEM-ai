@@ -49,8 +49,8 @@ export default function MITREAnalysis() {
   const signature = JSON.stringify(filters);
   const catalog = useCachedQuery("mitre-catalog", () =>
     api.get<TechniquePayload>("/mitre/techniques").then(({ data }) => data), { staleMs: 300_000 });
-  const detections = useCachedQuery(`mitre-detections:${signature}`, () =>
-    api.get<Detections>("/mitre/detections", { params: filters }).then(({ data }) => data), { staleMs: 15_000 });
+  const detections = useCachedQuery(`mitre-detections:${signature}`, (fresh) =>
+    api.get<Detections>("/mitre/detections", { params: { ...filters, refresh: fresh || undefined } }).then(({ data }) => data), { staleMs: 15_000 });
   const selectedTechnique = selectedId && (!technique || selectedId === technique) ? selectedId : "";
   const evidence = useCachedQuery(`mitre-evidence:${signature}:${selectedTechnique}:${page}`, () =>
     selectedTechnique ? api.get<AlertPage>("/mitre/detections/evidence", {
@@ -94,7 +94,7 @@ export default function MITREAnalysis() {
   return <section className="space-y-4 text-foreground">
     <header className="flex flex-wrap items-start justify-between gap-3">
       <div><div className="flex items-center gap-2"><Shield className="text-sky-300" size={21} /><h1 className="text-2xl font-semibold tracking-tight">MITRE ATT&amp;CK Analysis</h1></div><p className="mt-1 text-sm text-muted-foreground">Threat detection and mapping based on the ATT&amp;CK framework</p></div>
-      <button onClick={() => { void catalog.refresh(); void detections.refresh(); void evidence.refresh(); }} disabled={loading} className="inline-flex items-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-sm text-foreground hover:border-sky-500/60 disabled:opacity-60"><RefreshCw size={15} className={loading ? "animate-spin" : ""} /> Refresh data</button>
+      <button onClick={() => { void catalog.refetch(); void detections.refetch(); void evidence.refetch(); }} disabled={loading} className="inline-flex items-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-sm text-foreground hover:border-sky-500/60 disabled:opacity-60"><RefreshCw size={15} className={loading ? "animate-spin" : ""} /> Refresh data</button>
     </header>
 
     {Boolean(error) && <p role="alert" className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm text-rose-200">{getErrorMessage(error, "MITRE evidence could not be loaded.")}</p>}

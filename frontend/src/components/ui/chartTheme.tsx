@@ -54,12 +54,12 @@ export const CHART_TOOLTIP = {
   cursor: { fill: "hsl(var(--accent) / 0.45)", stroke: "hsl(var(--border))" },
 };
 
-export function useChartTheme() {
+export function useChartTheme(allowAnimation = true) {
   const id = useId();
   const { animate } = useMotionPreference();
   return {
     id: id.replace(/:/g, ""),
-    animation: { isAnimationActive: animate, animationDuration: 600, animationEasing: "ease-out" as const },
+    animation: { isAnimationActive: allowAnimation && animate, animationDuration: 600, animationEasing: "ease-out" as const },
   };
 }
 

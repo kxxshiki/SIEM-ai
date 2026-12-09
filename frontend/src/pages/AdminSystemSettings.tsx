@@ -6,6 +6,7 @@ import {
 } from "lucide-react";
 import { Link } from "react-router-dom";
 import { api, getErrorMessage } from "@/lib/api";
+import { usePageRefresh } from "@/lib/pageRefresh";
 
 type HealthStatus = { status: string };
 type AIStatus = { provider?: string; status: string; model: string };
@@ -41,26 +42,29 @@ export default function AdminSystemSettings() {
     setError("");
     const apiUrl = import.meta.env.VITE_API_URL ?? "http://localhost:8000/api/v1";
     const healthUrl = `${String(apiUrl).replace(/\/api\/v1\/?$/, "")}/health`;
-    try {
-      const response = await fetch(healthUrl, { headers: { Accept: "application/json" } });
-      if (!response.ok) throw new Error(`Health endpoint returned ${response.status}`);
-      const health = await response.json() as HealthStatus;
-      setApiState(health.status === "ok" ? "online" : "unavailable");
-    } catch { setApiState("unavailable"); }
-    try {
-      const response = await api.get<AIStatus>("/ai/health");
-      setAiState(response.data.status === "configured" ? "online" : "unavailable");
-      setProvider(response.data.provider ?? "?");
-      setModel(response.data.model || "Model name not reported");
-    } catch (err) {
+    const [health, ai] = await Promise.allSettled([
+      fetch(healthUrl, { headers: { Accept: "application/json" } }).then((response) => {
+        if (!response.ok) throw new Error(`Health endpoint returned ${response.status}`);
+        return response.json() as Promise<HealthStatus>;
+      }),
+      api.get<AIStatus>("/ai/health").then(({ data }) => data),
+    ]);
+    setApiState(health.status === "fulfilled" && health.value.status === "ok" ? "online" : "unavailable");
+    if (ai.status === "fulfilled") {
+      setAiState(ai.value.status === "configured" ? "online" : "unavailable");
+      setProvider(ai.value.provider ?? "?");
+      setModel(ai.value.model || "Model name not reported");
+    } else {
       setAiState("unavailable");
       setModel("AI status is unavailable");
-      setError(getErrorMessage(err, "AI configuration status could not be loaded."));
+      setError(getErrorMessage(ai.reason, "AI configuration status could not be loaded."));
     }
     setLastCheck(new Date());
+    return health.status === "fulfilled" && ai.status === "fulfilled";
   }, []);
 
   useEffect(() => { void refresh(); }, [refresh]);
+  usePageRefresh(refresh);
 
   const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone || "Browser default";
   const language = navigator.language || "Browser default";

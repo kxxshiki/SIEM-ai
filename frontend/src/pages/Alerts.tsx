@@ -1,5 +1,6 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { usePageRefresh } from "@/lib/pageRefresh";
 import { useSearchParams } from "react-router-dom";
 import {
   Search,
@@ -130,12 +131,21 @@ export default function Alerts() {
         if (!current) return null;
         return data.find((alert) => alert.id === current.id) ?? current;
       });
+      return true;
     } catch (error) {
       setPageError(getErrorMessage(error));
+      return false;
     } finally {
       if (showLoader) setIsLoading(false);
     }
   }, []);
+  usePageRefresh(async () => {
+    const [ok] = await Promise.all([
+      loadAlerts(),
+      api.get<UploadHistoryItem[]>("/logs/uploads").then(({ data }) => setRecentUploads(data.slice(0, 5))),
+    ]);
+    return ok;
+  });
 
   // Load actual alerts when the page opens.
   useEffect(() => {

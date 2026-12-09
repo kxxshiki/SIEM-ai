@@ -78,6 +78,36 @@ it("renders an empty Admin Dashboard for an administrator", async () => {
   expect(mocks.get).toHaveBeenCalledWith("/dashboard/command-overview", expect.any(Object));
 });
 
+it("refreshes the active admin page with its current filters and reports failures", async () => {
+  mocks.role = "admin";
+  let fail = false;
+  mocks.get.mockImplementation(async (path: string) => {
+    if (path !== "/feedback/admin") return { data: [] };
+    if (fail) throw new Error("offline");
+    return { data: {
+      records: [], total: 0, has_feedback: false, counts: {}, categories: [], rating_trend: [], history: [],
+    } };
+  });
+  render(<MemoryRouter initialEntries={["/admin/feedback"]}><Routes>
+    <Route element={<AppLayout />}><Route path="/admin/feedback" element={<AdminFeedback />} /></Route>
+  </Routes></MemoryRouter>);
+
+  expect(await screen.findByText("No feedback received yet")).toBeVisible();
+  const range = screen.getByRole("combobox", { name: "Feedback time range" });
+  await userEvent.selectOptions(range, "7d");
+  expect(await screen.findByText("No feedback received yet")).toBeVisible();
+  const refresh = screen.getByRole("button", { name: "Refresh page data" });
+  mocks.get.mockClear();
+  fail = true;
+  await userEvent.click(refresh);
+  expect(await screen.findByText("Some page data could not be refreshed. Try again.")).toBeVisible();
+  expect(mocks.get).toHaveBeenCalledWith("/feedback/admin", { params: expect.objectContaining({ time_range: "7d" }) });
+  expect(range).toHaveValue("7d");
+  fail = false;
+  await userEvent.click(refresh);
+  await waitFor(() => expect(screen.queryByText("Some page data could not be refreshed. Try again.")).toBeNull());
+});
+
 it("reports an unavailable graph and reconnects automatically", async () => {
   let ready = false;
   mocks.get.mockImplementation(async (path: string) => ({

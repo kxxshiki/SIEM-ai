@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type DragEvent } from "react";
+import { startTransition, useEffect, useRef, useState, type DragEvent } from "react";
 import {
   Activity, AlertCircle, CheckCircle2, Clock3, Copy, Download, Eye, FileDown, FileText,
   Loader2, RefreshCw, Search, Trash2, UploadCloud, X,
@@ -65,19 +65,19 @@ export default function AdminLogManagement() {
   const [exporting, setExporting] = useState(false);
   const deleteInFlight = useRef(false);
 
-  useEffect(() => {
-    const timer = window.setTimeout(() => {
+  function changeSearch(value: string) {
+    setSearch(value);
+    startTransition(() => {
       setPage(1);
-      setAppliedSearch(search.trim());
-    }, 60);
-    return () => window.clearTimeout(timer);
-  }, [search]);
+      setAppliedSearch(value.trim());
+    });
+  }
 
   const dataVersion = `${revision}:${latestReceipt ?? ""}`;
   const summaryQuery = useCachedQuery(`admin-log-summary:${dataVersion}`,
     () => api.get<AdminLogSummary>("/logs/admin/summary").then((response) => response.data), { staleMs: 15_000 });
   const optionQuery = useCachedQuery(`admin-log-options:${dataVersion}`,
-    () => api.get<DirectoryFilters>("/logs/admin/directory-filters").then((response) => response.data), { staleMs: 30_000 });
+    (fresh) => api.get<DirectoryFilters>("/logs/admin/directory-filters", { params: { refresh: fresh || undefined } }).then((response) => response.data), { staleMs: 30_000 });
   const uploadsQuery = useCachedQuery(`admin-log-uploads:${dataVersion}`,
     () => api.get<UploadHistoryItem[]>("/logs/uploads", { params: { limit: 100 } }).then((response) => response.data),
     { staleMs: 10_000 });
@@ -358,7 +358,7 @@ export default function AdminLogManagement() {
                 <Button type="button" size="sm" variant="outline" disabled={deletingId !== null || !history.data?.length}
                   onClick={() => setBulkConfirm(true)}>Delete All</Button>
               </div>
-              <button type="button" onClick={refresh} className="text-xs text-cyan-300 hover:text-cyan-200">Refresh</button>
+              <button type="button" onClick={() => void history.refetch()} className="text-xs text-cyan-300 hover:text-cyan-200">Refresh</button>
             </div>
             <div className="max-h-36 overflow-auto rounded-md border border-border">
               <table className="w-full text-left text-xs">
@@ -375,7 +375,7 @@ export default function AdminLogManagement() {
         <div className="flex flex-wrap gap-2 p-3">
           <label className="relative min-w-52 flex-1">
             <Search size={15} className="absolute left-3 top-2.5 text-muted-foreground" />
-            <input aria-label="Search logs" maxLength={200} value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search logs" className="h-9 w-full rounded-md border border-border bg-card pl-9 pr-3 text-sm outline-none focus:border-cyan-500" />
+            <input aria-label="Search logs" maxLength={200} value={search} onChange={(event) => changeSearch(event.target.value)} placeholder="Search logs" className="h-9 w-full rounded-md border border-border bg-card pl-9 pr-3 text-sm outline-none focus:border-cyan-500" />
           </label>
           <TimeRangeSelect label="Log directory time range" includeMonth className={FIELD} value={directoryRange}
             onChange={(value) => { setDirectoryRange(value); setPage(1); }} />
@@ -401,7 +401,7 @@ export default function AdminLogManagement() {
         </div>
         <div className="flex items-center justify-between border-t border-border px-3 py-2 text-xs text-muted-foreground">
           <span role="status">{loading || searchPending ? "Loading logs..." : `${total.toLocaleString()} log(s)`} · Page {page} of {pages}</span>
-          <div className="flex gap-2"><Button type="button" size="sm" variant="outline" disabled={page <= 1 || loading} onClick={() => setPage((value) => value - 1)}>Previous</Button><Button type="button" size="sm" variant="outline" disabled={page >= pages || loading} onClick={() => setPage((value) => value + 1)}>Next</Button><Button type="button" size="sm" variant="ghost" aria-label="Refresh logs" disabled={loading} onClick={refresh}><RefreshCw size={14} className={loading ? "animate-spin" : ""} /></Button></div>
+          <div className="flex gap-2"><Button type="button" size="sm" variant="outline" disabled={page <= 1 || loading} onClick={() => setPage((value) => value - 1)}>Previous</Button><Button type="button" size="sm" variant="outline" disabled={page >= pages || loading} onClick={() => setPage((value) => value + 1)}>Next</Button><Button type="button" size="sm" variant="ghost" aria-label="Refresh logs" disabled={loading} onClick={() => void directory.refetch()}><RefreshCw size={14} className={loading ? "animate-spin" : ""} /></Button></div>
         </div>
       </section>
 

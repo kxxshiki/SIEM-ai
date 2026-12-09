@@ -4,6 +4,7 @@ import { ArrowLeft, Monitor, Smartphone } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useAuth } from "@/context/AuthContext";
 import { listAccountSessions, revokeAccountSession, toProblem, type AccountSession } from "@/lib/authApi";
+import { usePageRefresh } from "@/lib/pageRefresh";
 
 function deviceName(userAgent: string | null): string {
   if (!userAgent) return "Unknown device";
@@ -22,10 +23,11 @@ export default function AccountSessions() {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const load = useCallback(async () => {
-    try { setSessions(await listAccountSessions()); setError(""); }
-    catch (err) { setError(toProblem(err).message); }
+    try { setSessions(await listAccountSessions()); setError(""); return true; }
+    catch (err) { setError(toProblem(err).message); return false; }
   }, []);
   useEffect(() => { void load(); }, [load]);
+  usePageRefresh(load);
 
   async function revoke(session: AccountSession) {
     setBusy(session.id);

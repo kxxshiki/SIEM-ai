@@ -15,6 +15,7 @@ interface AuthContextValue {
   loginWithToken: (res: LoginResponse) => void;
   updateUsername: (res: LoginResponse) => void;
   dismissWelcome: () => void;
+  refreshUser: () => Promise<boolean>;
   logout: () => void;
 }
 
@@ -113,6 +114,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const dismissWelcome = useCallback(() => setShowWelcome(false), []);
 
+  const refreshUser = useCallback(async () => {
+    const revision = sessionRevision.current;
+    try {
+      const { data } = await api.get<User>("/auth/me", { timeout: AUTH_REQUEST_TIMEOUT_MS });
+      if (revision !== sessionRevision.current) return false;
+      setUser(data);
+      remember(data);
+      return true;
+    } catch {
+      return false;
+    }
+  }, []);
+
   const logout = useCallback(() => {
     discardUploadQueue();
     sessionRevision.current += 1;
@@ -131,8 +145,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const value = useMemo(
-    () => ({ user, loading, showWelcome, loginWithToken, updateUsername, dismissWelcome, logout }),
-    [user, loading, showWelcome, loginWithToken, updateUsername, dismissWelcome, logout]
+    () => ({ user, loading, showWelcome, loginWithToken, updateUsername, dismissWelcome, refreshUser, logout }),
+    [user, loading, showWelcome, loginWithToken, updateUsername, dismissWelcome, refreshUser, logout]
   );
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }

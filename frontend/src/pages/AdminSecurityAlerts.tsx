@@ -11,6 +11,7 @@ import { TimeRangeSelect, type TimeRange } from "@/components/TimeRangeSelect";
 import { useSearchParams } from "react-router-dom";
 import { bucketLabel, type EvidenceBucket } from "@/lib/evidenceTimeline";
 import { invalidateCachedQueries, useCachedQuery } from "@/lib/queryCache";
+import { usePageRefresh } from "@/lib/pageRefresh";
 import { formatDateTime } from "@/lib/utils";
 import { api, getErrorMessage } from "@/lib/api";
 import { alertsApi } from "@/api/alertsApi";
@@ -56,12 +57,12 @@ export default function AdminSecurityAlerts() {
   const filters = { time_range: dateWindow, severity, status: status || undefined, threat_type: threatType, search: term, ip: sourceIp };
   const signature = JSON.stringify(filters);
   const key = `admin-alert-workspace:${signature}:${page}`;
-  const workspace = useCachedQuery(key, () => api.get<Workspace>("/alerts/admin/workspace", {
-    params: { ...filters, table_only: true, skip: (page - 1) * PAGE_SIZE, limit: PAGE_SIZE },
+  const workspace = useCachedQuery(key, (fresh) => api.get<Workspace>("/alerts/admin/workspace", {
+    params: { ...filters, table_only: true, skip: (page - 1) * PAGE_SIZE, limit: PAGE_SIZE, refresh: fresh || undefined },
   }).then(({ data }) => data), { staleMs: 15_000, pollMs: 30_000 });
   const loading = !workspace.data && !workspace.error;
-  const monitoring = useCachedQuery(`admin-monitoring:${signature}`, () =>
-    api.get<Summary>("/alerts/admin/monitoring", { params: filters }).then(({ data }) => data),
+  const monitoring = useCachedQuery(`admin-monitoring:${signature}`, (fresh) =>
+    api.get<Summary>("/alerts/admin/monitoring", { params: { ...filters, refresh: fresh || undefined } }).then(({ data }) => data),
     { staleMs: 15_000, pollMs: 30_000 });
   const summary = monitoring.data;
   const visible = workspace.data?.alerts ?? [];
@@ -70,10 +71,18 @@ export default function AdminSecurityAlerts() {
   const typeOptions = useRef<string[]>([]);
   if (workspace.data) typeOptions.current = workspace.data.threat_types;
   const linked = useCachedQuery(`admin-alert-detail:${alertLink ?? ""}`, () =>
-    alertLink && /^\d+$/.test(alertLink) ? alertsApi.getAlertById(alertLink) : Promise.resolve(null), { staleMs: 15_000 });
+    alertLink && /^\d+$/.test(alertLink) ? alertsApi.getAlertById(alertLink) : Promise.resolve(null),
+    { staleMs: 15_000, registerRefresh: false });
   useEffect(() => { if (linked.data) setSelected(linked.data); }, [linked.data]);
 
   const selectedId = selected?.id;
+  async function refreshSelected() {
+    if (!selectedId) return linked.error ? linked.refetch() : true;
+    const alert = await alertsApi.getAlertById(String(selectedId));
+    setSelected((current) => current?.id === selectedId ? { ...current, ...alert } : current);
+    return true;
+  }
+  usePageRefresh(refreshSelected);
   const needsInvestigationPoll = selected?.status === "UNDER_INVESTIGATION" && !selected.investigation_reason;
   useEffect(() => {
     if (!selectedId || !needsInvestigationPoll) return;
@@ -112,6 +121,7 @@ export default function AdminSecurityAlerts() {
       invalidateCachedQueries("mitre-");
       invalidateCachedQueries("ai-workspace:");
       invalidateCachedQueries("admin-monitoring:");
+      invalidateCachedQueries("admin-report:");
       setSelected((current) => current?.id === updated.id ? { ...current, ...updated } : current);
       await Promise.all([workspace.refresh(), monitoring.refresh()]);
     } catch (err) {
@@ -129,7 +139,7 @@ export default function AdminSecurityAlerts() {
   ];
 
   return <main className="w-full min-w-0 space-y-4 border border-transparent p-3 text-foreground sm:p-5">
-    <header className="flex flex-wrap items-end justify-between gap-3"><div><p className="text-xs font-semibold uppercase tracking-[.2em] text-sky-300">Admin Portal</p><h1 className="mt-1 text-2xl font-bold">Security Alerts</h1><p className="text-sm text-muted-foreground">Monitor detections, review evidence, and manage investigations.</p></div><Button variant="outline" onClick={() => { void workspace.refresh(); void monitoring.refresh(); }} className="border-border bg-card text-foreground">Refresh</Button></header>
+    <header className="flex flex-wrap items-end justify-between gap-3"><div><p className="text-xs font-semibold uppercase tracking-[.2em] text-sky-300">Admin Portal</p><h1 className="mt-1 text-2xl font-bold">Security Alerts</h1><p className="text-sm text-muted-foreground">Monitor detections, review evidence, and manage investigations.</p></div><Button variant="outline" onClick={() => { void workspace.refetch(); void monitoring.refetch(); void refreshSelected().catch(() => setError("The selected alert could not be refreshed.")); }} className="border-border bg-card text-foreground">Refresh</Button></header>
     {Boolean(workspace.error || linked.error) && <p role="alert" className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-sm text-rose-200">{getErrorMessage(workspace.error ?? linked.error, "Security evidence could not be loaded.")}</p>}
     {error && <div role="alert" className="flex items-center justify-between rounded-lg border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-sm text-rose-200">{error}<button aria-label="Dismiss error" onClick={() => setError("")}><X size={16} /></button></div>}
     <section className="grid gap-2 sm:grid-cols-2 xl:grid-cols-5">{cards.map(({ label, value, icon: Icon, color }) => <div key={label} className="flex min-h-[82px] items-center justify-between rounded-lg border border-border bg-card px-4 py-3"><div><p className="text-xs text-muted-foreground">{label}</p><p className={`mt-1 text-2xl font-bold ${color}`}>{value}</p></div><Icon className={color} size={23} /></div>)}</section>

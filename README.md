@@ -145,6 +145,8 @@ Recommended validation includes authorization boundaries, log processing, databa
 
 Target 50 ms from navigation, filtering, search, chart range changes, or history retrieval to the browser rendering the corresponding data. Measure cold and warm interactions separately and report p50, p95, and p99. Bulk deletion, report generation, Neo4j synchronization, and new Gemini investigations may take longer. Track when the operation is accepted and when the work actually completes.
 
+See the [Admin Portal browser baseline](ADMIN_PORTAL_PERFORMANCE.md) for measured latency and verification limits.
+
 ## Future Enhancements
 
 - Continuous ingestion from external security data sources.

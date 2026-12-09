@@ -7,6 +7,7 @@ import {
   type OAuthIdentity, type OAuthProvider,
 } from "@/lib/authApi";
 import { oauthMessage, PROVIDER_NAMES } from "@/lib/oauthMessages";
+import { usePageRefresh } from "@/lib/pageRefresh";
 
 const ALL: OAuthProvider[] = ["google", "github"];
 type Msg = { type: "ok" | "error"; text: string } | null;
@@ -25,10 +26,13 @@ export default function ConnectedAccounts() {
       const [a, i] = await Promise.all([getOAuthProviders(), listIdentities()]);
       setAvailable(a);
       setLinked(i);
+      return true;
     } catch (err) {
       setMessage({ type: "error", text: toProblem(err).message });
+      return false;
     }
   }, []);
+  usePageRefresh(load);
 
   useEffect(() => {
     if (started.current) return;

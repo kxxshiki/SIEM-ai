@@ -71,11 +71,11 @@ export default function AdminCommandDashboard() {
   const [refreshing, setRefreshing] = useState(false);
   const key = adminOverviewKey(days, type, country, status);
   const pollMs = autoRefresh ? POLL_MS : 0;
-  const overview = useCachedQuery(key, async () => {
-    const response = await api.get<AdminDashboardOverview>("/dashboard/command-overview", { params: { days, threat_type: type, country, status } });
+  const overview = useCachedQuery(key, async (fresh) => {
+    const response = await api.get<AdminDashboardOverview>("/dashboard/command-overview", { params: { days, threat_type: type, country, status, refresh: fresh || undefined } });
     return { key, value: response.data };
   }, { pollMs, staleMs: POLL_MS });
-  const filters = useCachedQuery("admin-command-filters", () => api.get<Filters>("/dashboard/command-filters").then((response) => response.data), { pollMs, staleMs: POLL_MS });
+  const filters = useCachedQuery("admin-command-filters", (fresh) => api.get<Filters>("/dashboard/command-filters", { params: { refresh: fresh || undefined } }).then((response) => response.data), { pollMs, staleMs: POLL_MS });
   const services = useCachedQuery("admin-command-services", loadServices, { pollMs, staleMs: POLL_MS });
   const data = overview.data?.key === key ? overview.data.value : undefined;
   const emptyText = overview.error ? "Dashboard data unavailable." : data ? "No data for these filters." : "Loading dashboard data…";
@@ -98,7 +98,7 @@ export default function AdminCommandDashboard() {
   async function refresh() {
     setRefreshing(true);
     try {
-      await Promise.all([overview.refresh(), filters.refresh(), services.refresh()]);
+      await Promise.all([overview.refetch(), filters.refetch(), services.refetch()]);
     } finally {
       setRefreshing(false);
     }
@@ -117,7 +117,7 @@ export default function AdminCommandDashboard() {
 
     <div className="command-grid">
       <Panel title="Global dashboard filters" className="command-filters">
-        <Filter label="Time range" value={days} onChange={setDays}><option value="1">Last 24 hours</option><option value="7">Last 7 days</option><option value="30">Last 30 days</option><option value="90">Last 90 days</option></Filter>
+        <Filter label="Time range" value={days} onChange={setDays}><option value="1">Last 24 hours</option><option value="7">Last 7 days</option><option value="30">Last 30 days</option><option value="90">Last 90 days</option><option value="0">All Time</option></Filter>
         <Filter label="Threat type" value={type} onChange={setType}><option value="">All types</option>{filters.data?.threat_types.map((item) => <option key={item} value={item}>{titleCase(item)}</option>)}</Filter>
         <Filter label="Region" value={country} onChange={setCountry}><option value="">Global</option>{filters.data?.countries.map((item) => <option key={item} value={item}>{item}</option>)}</Filter>
         <Filter label="Status" value={status} onChange={setStatus}><option value="">All statuses</option><option value="active">Active</option>{ALERT_STATUSES.map((item) => <option key={item} value={item}>{statusLabel(item)}</option>)}</Filter>
@@ -136,12 +136,12 @@ export default function AdminCommandDashboard() {
         </div> : <Empty>{emptyText}</Empty>}
       </Panel>
 
-      <Panel title="Threat trend analysis" className="command-trend" action={<span className="command-trend-unit">{days === "1" ? "Hourly · UTC" : "Daily · UTC"}</span>}>
+      <Panel title="Threat trend analysis" className="command-trend" action={<span className="command-trend-unit">{days === "0" ? "Monthly (UTC)" : days === "1" ? "Hourly · UTC" : "Daily · UTC"}</span>}>
         {activeSeries.length ? <>
           <div className="command-legend">{activeSeries.map(([level, color]) => <span key={level}><i style={{ background: color }} />{titleCase(level)}</span>)}</div>
           <ResponsiveContainer width="100%" height={145} minWidth={0}><AreaPlot data={trend} margin={{ left: 0, right: 12, top: 4, bottom: 0 }}>{chartGradients(chart.id + "-trend", Object.values(CHART_SEVERITY))}
 
-            <CartesianGrid {...CHART_GRID} vertical={false} /><XAxis dataKey="date" tick={CHART_AXIS} tickFormatter={(date: string) => days === "1" ? date.slice(11) : date.slice(5)} minTickGap={12} /><YAxis width={40} tick={CHART_AXIS} allowDecimals={false} axisLine={false} tickLine={false} />
+            <CartesianGrid {...CHART_GRID} vertical={false} /><XAxis dataKey="date" tick={CHART_AXIS} tickFormatter={(date: string) => days === "1" ? date.slice(11) : days === "0" ? date.slice(0, 7) : date.slice(5)} minTickGap={12} /><YAxis width={40} tick={CHART_AXIS} allowDecimals={false} axisLine={false} tickLine={false} />
             {activeSeries.map(([level, color]) => <Area key={level} dataKey={level} name={titleCase(level)} {...chartArea(chart.id + "-trend", color)} isAnimationActive={false} />)}
           </AreaPlot></ResponsiveContainer>
         </> : <Empty>{emptyText}</Empty>}

@@ -20,6 +20,7 @@ from app.models.upload import Upload
 from app.models.graph_sync_outbox import GraphSyncOutbox
 from app.models.login_limit import LoginLimit
 from app.models.feedback import Feedback, FeedbackHistory
+from app.models.detection_rule import DetectionRule
 
 # Import these models if these files/classes exist in your project.
 # They were previously reported as existing tables by Alembic.

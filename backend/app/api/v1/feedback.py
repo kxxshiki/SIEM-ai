@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -134,10 +134,9 @@ def list_feedback(
         func.avg(Feedback.rating),
         func.avg(extract("epoch", Feedback.resolved_at - Feedback.created_at)) / 86400,
     ).where(*period)).one()
-    day = func.date(Feedback.created_at)
-    first_day = datetime.now(timezone.utc).date() - timedelta(days=13)
-    trend = db.execute(select(day, func.avg(Feedback.rating)).where(*period, day >= first_day)
-                       .group_by(day).order_by(day)).all()
+    bucket = func.date_trunc({"24h": "hour", "all": "month"}.get(time_range, "day"), Feedback.created_at)
+    trend = db.execute(select(bucket, func.avg(Feedback.rating)).where(*period)
+                       .group_by(bucket).order_by(bucket)).all()
     return {
         "records": db.scalars(select(Feedback).where(*filters)
                              .order_by(Feedback.created_at.desc(), Feedback.id.desc()).offset(offset).limit(limit)).all(),

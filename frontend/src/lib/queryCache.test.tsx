@@ -37,4 +37,17 @@ describe("useCachedQuery", () => {
     expect(result.current.data).toBe("ok");
     expect(result.current.error).toBeTruthy();
   });
+
+  it("replaces a pending background request when the user refreshes", async () => {
+    let finishBackground!: (data: string) => void;
+    const background = new Promise<string>((resolve) => { finishBackground = resolve; });
+    const fetcher = vi.fn((fresh: boolean) => fresh ? Promise.resolve("fresh") : background);
+    const { result } = renderHook(() => useCachedQuery("k", fetcher));
+
+    await act(async () => { await result.current.refetch(); });
+    await act(async () => { finishBackground("old"); await background; });
+
+    expect(fetcher.mock.calls).toEqual([[false], [true]]);
+    expect(result.current.data).toBe("fresh");
+  });
 });

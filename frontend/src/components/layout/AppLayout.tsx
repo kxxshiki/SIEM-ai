@@ -1,9 +1,9 @@
-import { Suspense, useEffect, useState } from "react";
-import { NavLink, Outlet, useNavigate } from "react-router-dom";
+import { Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import {
   Bell, BrainCircuit, CheckCircle2, FileText, LayoutDashboard, LogOut, Menu,
   MessageSquare, Network, Shield, ShieldCheck, Upload, UserCheck, MailWarning,
-  Settings, type LucideIcon,
+  RefreshCw, Settings, type LucideIcon,
 } from "lucide-react";
 import Brand from "@/components/Brand";
 import PageSkeleton from "@/components/PageSkeleton";
@@ -15,6 +15,7 @@ import { useAuth } from "@/context/AuthContext";
 import { cn } from "@/lib/utils";
 import { portalPreloads, preloadAIAnalysis, preloadReports } from "@/lib/prefetch";
 import { startUploadQueue, useUploadQueue } from "@/lib/uploadQueue";
+import { PageRefreshContext, type RefreshTask } from "@/lib/pageRefresh";
 
 interface NavItem {
   to: string;
@@ -56,9 +57,16 @@ export default function AppLayout() {
 
 function PortalLayout() {
   const [open, setOpen] = useState(false);
-  const { user, logout, showWelcome, dismissWelcome } = useAuth();
+  const { user, logout, showWelcome, dismissWelcome, refreshUser } = useAuth();
   const { unread } = useNotifications();
   const navigate = useNavigate();
+  const { key: locationKey, pathname } = useLocation();
+  const refreshTasks = useRef(new Set<RefreshTask>());
+  const [refreshState, setRefreshState] = useState<{ key: string; status: "pending" | "failed" }>();
+  const registerRefresh = useCallback((task: RefreshTask) => {
+    refreshTasks.current.add(task);
+    return () => { refreshTasks.current.delete(task); };
+  }, []);
   const navItems = user?.role === "admin"
     ? [{ ...STAFF_NAV_ITEMS[0], to: "/admin/dashboard", end: false },
       { to: "/admin/approvals", label: "User Management", icon: UserCheck, end: false },
@@ -71,6 +79,21 @@ function PortalLayout() {
       ]
     : user?.role === "analyst" ? STAFF_NAV_ITEMS : USER_NAV_ITEMS;
   const spam = useSpamAlerts(user);
+  const refreshing = refreshState?.key === locationKey && refreshState.status === "pending";
+
+  async function refreshPage() {
+    if (refreshing) return;
+    const run = { key: locationKey, status: "pending" } as const;
+    setRefreshState(run);
+    const tasks = [...refreshTasks.current];
+    if (pathname.startsWith("/spam")) tasks.push(spam.refresh);
+    if (!tasks.length) tasks.push(refreshUser);
+    const results = await Promise.allSettled(tasks.map(async (task) => task()));
+    const failed = results.some((result) => result.status === "rejected" || result.value === false);
+    setRefreshState((current) => current === run
+      ? failed ? { key: locationKey, status: "failed" } : undefined
+      : current);
+  }
   const transferring = useUploadQueue().filter((file) => file.state === "queued" || file.state === "uploading").length;
   useEffect(() => {
     if (user?.role === "admin") void preloadReports().catch(() => undefined);
@@ -109,6 +132,13 @@ function PortalLayout() {
         </div>
 
         <div className="flex-1" />
+
+        {user?.role === "admin" && <button type="button" aria-label="Refresh page data"
+          aria-busy={refreshing} disabled={refreshing} onClick={() => void refreshPage()}
+          className="inline-flex items-center gap-1.5 rounded-md p-2 text-xs text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-60">
+          <RefreshCw size={16} aria-hidden="true" className={refreshing ? "animate-spin" : ""} />
+          <span className="hidden sm:inline">Refresh data</span>
+        </button>}
 
         {transferring > 0 && <NavLink to="/upload-logs" className="inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-xs text-primary" aria-label={`View upload queue, ${transferring} files`}>
           <Upload size={14} aria-hidden="true" /><span>{transferring}</span>
@@ -195,9 +225,13 @@ function PortalLayout() {
       {/* Page content */}
       <main className="pt-14">
         <div className={cn("mx-auto w-full min-w-0 px-4 py-6 sm:px-6", user?.role === "analyst" ? "max-w-[1400px]" : "min-h-[calc(100vh-3.5rem)]")}>
-          <Suspense fallback={<PageSkeleton />}>
-            <Outlet context={spam} />
-          </Suspense>
+          {refreshState?.key === locationKey && refreshState.status === "failed" &&
+            <p role="alert" className="mb-3 text-sm text-rose-300">Some page data could not be refreshed. Try again.</p>}
+          <PageRefreshContext.Provider value={user?.role === "admin" ? registerRefresh : null}>
+            <Suspense fallback={<PageSkeleton />}>
+              <Outlet context={spam} />
+            </Suspense>
+          </PageRefreshContext.Provider>
         </div>
       </main>
 

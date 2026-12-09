@@ -108,9 +108,10 @@ def _process_normalized_events(
                 skip_ids=already_flagged,
             )
 
+            custom_alerts = rule_engine_service.evaluate_custom_rules(db, event_batch, log_ids)
             all_alerts = [
                 {**alert, "upload_id": upload_id}
-                for alert in rule_alerts + ml_alerts
+                for alert in rule_alerts + ml_alerts + custom_alerts
             ]
             new_alert_ids = []
             if all_alerts:
@@ -732,13 +733,13 @@ def delete_upload(
 
 
 @router.get("/admin/directory-filters")
-def directory_filters(db: Session = Depends(get_db), _: User = Depends(require_admin)):
+def directory_filters(db: Session = Depends(get_db), _: User = Depends(require_admin), refresh: bool = False):
     def distinct(column):
         return list(db.scalars(select(column).where(column.isnot(None), column != "").distinct().order_by(column)))
     return ttl_cache.cached("summary:log-directory-filters", settings.SUMMARY_CACHE_SECONDS, lambda: {
         "sources": distinct(LogEntry.source), "event_types": distinct(LogEntry.event_type),
         "severities": distinct(LogEntry.severity), "uploaders": distinct(Upload.username),
-    })
+    }, force=refresh)
 
 
 @router.get("", response_model=LogListResponse)

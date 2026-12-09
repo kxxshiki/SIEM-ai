@@ -111,7 +111,7 @@ def _clean(monkeypatch):
     with engine.begin() as conn:
         conn.execute(text(
             "TRUNCATE TABLE login_limits, auth_challenges, signup_email_codes, uploads, alerts, "
-            "log_entries, users RESTART IDENTITY CASCADE"
+            "log_entries, users, audit_logs, detection_rules RESTART IDENTITY CASCADE"
         ))
 
     limiter._mem.clear()
