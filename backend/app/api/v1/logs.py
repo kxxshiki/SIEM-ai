@@ -1,7 +1,9 @@
 import hashlib
 import logging
 import os
+import shutil
 import tempfile
+import threading
 import time
 from datetime import date, datetime, timedelta, timezone
 from uuid import uuid4
@@ -20,7 +22,7 @@ from fastapi import (
     UploadFile,
 )
 from fastapi.responses import JSONResponse
-from sqlalchemy import delete, func, insert, literal_column, or_, select, tuple_
+from sqlalchemy import delete, func, insert, literal_column, or_, select, text, tuple_
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
@@ -52,6 +54,8 @@ LOG_BATCH_SIZE = 10000
 INVESTIGATION_BATCH_SIZE = 500
 ALLOWED_EXTENSIONS = (".csv", ".json", ".jsonl", ".txt", ".log", ".syslog")
 MAX_UPLOAD_BATCH_BYTES = 256 * 1024 * 1024
+_staging_lock = threading.Lock()
+_staging_reservations = 0
 
 
 def _decode_file(content_bytes: bytes) -> str:
@@ -198,6 +202,7 @@ def queue_log_batch(
 
 def _queue_uploads(files: list[UploadFile], db: Session, user: User, background_tasks: BackgroundTasks, retry_failed: bool = True,
                    session_id: str | None = None):
+    global _staging_reservations
     started = time.perf_counter()
     staging_dir = Path(settings.UPLOAD_STAGING_DIR).resolve()
     cleanup_paths: set[str] = set()
@@ -208,12 +213,35 @@ def _queue_uploads(files: list[UploadFile], db: Session, user: User, background_
     session_id = session_id if user.role == UserRole.user else None
     bytes_read = 0
     fingerprint_results = []
+    reserved_bytes = 0
 
     if sum(file.size or 0 for file in files) > MAX_UPLOAD_BATCH_BYTES:
         raise HTTPException(413, "Upload requests can contain up to 256 MiB.")
 
     try:
+        if _database_upload_budget_reached(db):
+            raise HTTPException(507, "Database storage is temporarily unavailable for new uploads.")
         staging_dir.mkdir(parents=True, exist_ok=True)
+        incoming = sum(file.size if file.size is not None else MAX_UPLOAD_BATCH_BYTES for file in files)
+        incoming = min(incoming, MAX_UPLOAD_BATCH_BYTES)
+        with _staging_lock:
+            staged_bytes = 0
+            with os.scandir(staging_dir) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_file(follow_symlinks=False):
+                            staged_bytes += entry.stat(follow_symlinks=False).st_size
+                    except FileNotFoundError:
+                        continue  # The upload worker finished and removed its payload.
+            free_bytes = shutil.disk_usage(staging_dir).free
+            requested = _staging_reservations + incoming
+            if staged_bytes + requested > settings.UPLOAD_STAGING_MAX_BYTES or (
+                free_bytes - requested < settings.UPLOAD_MIN_FREE_BYTES
+            ):
+                logger.warning("Upload staging storage limit reached (staged=%s, free=%s bytes)", staged_bytes, free_bytes)
+                raise HTTPException(507, "Upload storage is temporarily unavailable. Try again after pending uploads finish.")
+            reserved_bytes = incoming
+            _staging_reservations += reserved_bytes
         for file in files:
             filename = file.filename or "unnamed_file"
             result = {"filename": filename, "upload_id": 0, "logs_parsed": 0, "logs_failed": 0,
@@ -224,7 +252,7 @@ def _queue_uploads(files: list[UploadFile], db: Session, user: User, background_
 
             digest = hashlib.sha256()
             size = 0
-            with tempfile.NamedTemporaryFile(dir=staging_dir, delete=False) as staged:
+            with tempfile.NamedTemporaryFile(dir=staging_dir, prefix="siem-upload-", suffix=".stage", delete=False) as staged:
                 path = staged.name
                 cleanup_paths.add(path)
                 while chunk := file.file.read(1024 * 1024):
@@ -298,6 +326,27 @@ def _queue_uploads(files: list[UploadFile], db: Session, user: User, background_
                 os.unlink(path)
             except OSError:
                 logger.exception("Could not remove an unqueued upload from staging")
+        with _staging_lock:
+            _staging_reservations -= reserved_bytes
+
+
+def _database_upload_budget_reached(db: Session) -> bool:
+    def usage():
+        database = db.scalar(text("SELECT pg_database_size(current_database())")) if settings.POSTGRES_UPLOAD_BUDGET_BYTES else 0
+        wal = db.scalar(text("SELECT COALESCE(sum(size), 0) FROM pg_ls_waldir()")) if settings.POSTGRES_WAL_BUDGET_BYTES else 0
+        return database, wal
+
+    if not (settings.POSTGRES_UPLOAD_BUDGET_BYTES or settings.POSTGRES_WAL_BUDGET_BYTES):
+        return False
+    database, wal = ttl_cache.cached("upload-database-disk-usage", 5, usage)
+    for label, used, limit in (
+        ("database including indexes", database, settings.POSTGRES_UPLOAD_BUDGET_BYTES),
+        ("WAL", wal, settings.POSTGRES_WAL_BUDGET_BYTES),
+    ):
+        if limit and used >= limit:
+            logger.warning("PostgreSQL upload budget reached for %s (%s/%s bytes)", label, used, limit)
+            return True
+    return False
 
 
 @router.post("/upload")
@@ -323,6 +372,8 @@ async def upload_logs(
             status_code=400,
             detail="Please upload at least one log file.",
         )
+    if _database_upload_budget_reached(db):
+        raise HTTPException(507, "Database storage is temporarily unavailable for new uploads.")
 
     started_at = time.perf_counter()
     file_results = []

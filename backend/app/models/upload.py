@@ -43,6 +43,7 @@ class Upload(Base):
     error_message = Column(Text, nullable=True)
     # Local staged payload path used by the upload worker outbox.
     staging_path = Column(Text, nullable=True)
+    graph_compacted_at = Column(DateTime, nullable=True)
 
     created_at = Column(
         DateTime,

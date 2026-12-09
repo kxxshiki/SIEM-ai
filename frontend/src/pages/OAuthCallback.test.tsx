@@ -52,9 +52,12 @@ describe("OAuthCallback page", () => {
     expect(mocks.exchange).not.toHaveBeenCalled();
   });
 
-  it("shows a readable message for an error code", async () => {
-    renderAt("?error=account_exists");
-    expect(await screen.findByRole("alert")).toHaveTextContent("already exists");
+  it.each([
+    ["account_exists", "already exists"],
+    ["account_disabled", "Your account is suspended. Contact an administrator to restore access."],
+  ])("shows a readable message for %s", async (code, message) => {
+    renderAt(`?error=${code}`);
+    expect(await screen.findByRole("alert")).toHaveTextContent(message);
     expect(mocks.exchange).not.toHaveBeenCalled();
   });
 

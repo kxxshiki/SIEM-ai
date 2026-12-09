@@ -7,7 +7,7 @@ from app.db.base import Base
 class LogEntry(Base):
     __tablename__ = "log_entries"
 
-    id = Column(Integer, primary_key=True, index=True)
+    id = Column(Integer, primary_key=True)
     upload_id = Column(Integer, ForeignKey("uploads.id", ondelete="SET NULL"), nullable=True, index=True)
     timestamp = Column(DateTime, index=True)
     source = Column(String, index=True)          # e.g. "linux_auth", "apache", "firewall"

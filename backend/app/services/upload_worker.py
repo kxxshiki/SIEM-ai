@@ -3,7 +3,10 @@
 import logging
 import queue
 import threading
+import time
+from pathlib import Path
 
+from app.config import settings
 from app.services.log_processing_service import process_uploaded_logs_batch
 from app.db.postgres import SessionLocal
 from app.models.upload import Upload
@@ -20,6 +23,7 @@ _reserved: set[int] = set()
 _STOP = object()
 _stopping = threading.Event()
 _WORKER_COUNT = 2
+_next_cleanup = 0.0
 
 
 def _run() -> None:
@@ -29,6 +33,7 @@ def _run() -> None:
         except queue.Empty:
             if not _stopping.is_set():
                 _recover_available()
+                _cleanup_staged_files()
             continue
         try:
             if job is _STOP:
@@ -102,6 +107,33 @@ def _recover_available() -> None:
 def recover_queued() -> None:
     """Start the durable queue consumer without delaying application readiness."""
     start()
+
+
+def _cleanup_staged_files() -> None:
+    global _next_cleanup
+    with _lock:
+        now = time.monotonic()
+        if now < _next_cleanup:
+            return
+        _next_cleanup = now + 3600
+    cutoff = time.time() - settings.UPLOAD_ORPHAN_RETENTION_HOURS * 3600
+    staging = Path(settings.UPLOAD_STAGING_DIR).resolve()
+    try:
+        candidates = {}
+        for path in staging.glob("siem-upload-*.stage"):
+            try:
+                if not path.is_symlink() and path.is_file() and path.stat().st_mtime < cutoff:
+                    candidates[str(path)] = path
+            except FileNotFoundError:
+                continue
+        if not candidates:
+            return
+        with SessionLocal() as db:
+            referenced = set(db.scalars(select(Upload.staging_path).where(Upload.staging_path.is_not(None))))
+        for name in candidates.keys() - referenced:
+            candidates[name].unlink(missing_ok=True)
+    except Exception:
+        logger.exception("Could not clean orphaned upload staging files")
 
 
 def stop() -> None:

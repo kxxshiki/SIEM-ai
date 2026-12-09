@@ -1,5 +1,6 @@
 param(
     [switch]$Run,
+    [switch]$RunWhenSignedOut,
     [string]$Neo4jHome,
     [string]$JavaHome
 )
@@ -29,11 +30,19 @@ if ($Run) {
     exit $LASTEXITCODE
 }
 
-$account = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+$existingTask = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+$account = if ($existingTask) { $existingTask.Principal.UserId } else {
+    [Security.Principal.WindowsIdentity]::GetCurrent().Name
+}
+$taskCredential = $null
+if ($RunWhenSignedOut) {
+    throw 'Unattended startup is deferred for this local development setup. Use the interactive Windows sign-in task.'
+}
 $principal = New-ScheduledTaskPrincipal -UserId $account -LogonType Interactive -RunLevel Limited
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $account
 $arguments = '-NoProfile -NonInteractive -WindowStyle Hidden -File "{0}" -Run -Neo4jHome "{1}" -JavaHome "{2}"' -f $PSCommandPath, $Neo4jHome, $JavaHome
 $action = New-ScheduledTaskAction -Execute "$PSHOME\powershell.exe" -Argument $arguments -WorkingDirectory $Neo4jHome
-$settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description 'Starts the existing SIEM Neo4j Desktop database after Windows sign-in.' | Out-Null
+$settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal `
+    -Settings $settings -Description 'Starts the existing SIEM Neo4j Desktop database.' -Force | Out-Null
 Start-ScheduledTask -TaskName $taskName

@@ -6,6 +6,8 @@ Processes uploaded log files, normalizes records, stores logs, generates
 rule-based and ML alerts, and schedules alert investigations.
 """
 
+from datetime import datetime
+from io import StringIO
 from itertools import islice
 import logging
 import os
@@ -14,7 +16,7 @@ import tempfile
 import time
 from typing import Any, Sequence
 
-from sqlalchemy import delete, insert, select, update
+from sqlalchemy import delete, insert, select, text, update
 from sqlalchemy.orm import Session
 
 from app.core import ttl_cache
@@ -146,6 +148,55 @@ def process_uploaded_logs(
     )
 
 
+_LOG_COPY_FIELDS = (
+    "timestamp", "source", "event_type", "username", "ip_address", "device",
+    "severity", "platform", "country", "raw_log", "source_file",
+)
+_LOG_COPY_SQL = (
+    "COPY log_entries (id, upload_id, " + ", ".join(_LOG_COPY_FIELDS)
+    + ", created_at) FROM STDIN WITH (FORMAT csv, NULL '\\N')"
+)
+
+
+def _persist_log_batch(db: Session, upload_id: int, records: list[dict[str, Any]]) -> list[int]:
+    if len(records) < 512 or db.get_bind().dialect.driver != "psycopg2":
+        ids = list(db.scalars(
+            insert(LogEntry).returning(LogEntry.id, sort_by_parameter_order=True),
+            [{**row, "upload_id": upload_id} for row in records],
+        ))
+        db.execute(insert(GraphSyncOutbox), [
+            {"sync_key": f"log:{log_id}", "log_id": log_id} for log_id in ids
+        ])
+        return ids
+
+    # Allocate IDs in input order so detection still sees the exact source row
+    # for every alert. The COPY and projection jobs share the ORM transaction.
+    ids = list(db.scalars(text("""
+        SELECT nextval(pg_get_serial_sequence('log_entries', 'id'))
+        FROM generate_series(1, :count)
+    """), {"count": len(records)}))
+    now = datetime.utcnow()
+
+    def cell(value):
+        if value is None:
+            return r"\N"
+        return '"' + str(value).replace('"', '""') + '"'
+
+    with StringIO() as buffer:
+        for log_id, record in zip(ids, records, strict=True):
+            values = (log_id, upload_id, *(record.get(key) for key in _LOG_COPY_FIELDS), now)
+            buffer.write(",".join(cell(value) for value in values) + "\n")
+        buffer.seek(0)
+        with db.connection().connection.driver_connection.cursor() as cursor:
+            cursor.copy_expert(_LOG_COPY_SQL, buffer)
+    db.execute(text("""
+        INSERT INTO graph_sync_outbox (sync_key, log_id, next_attempt_at, created_at)
+        SELECT 'log:' || id, id, :created_at, :created_at
+        FROM unnest(CAST(:ids AS integer[])) AS source(id)
+    """), {"ids": ids, "created_at": now})
+    return ids
+
+
 def _process_single_upload(
     upload_id: int,
     stored_path: str,
@@ -189,8 +240,14 @@ def _process_single_upload(
 
         parse_started = time.perf_counter()
         records = iter_file_records(Path(stored_path), filename)
-        while parsed_batch := list(islice(records, BATCH_SIZE)):
+        while True:
+            batch_start = time.perf_counter()
+            parsed_batch = list(islice(records, BATCH_SIZE))
+            if not parsed_batch:
+                break
+            parse_batch_seconds = time.perf_counter() - batch_start
             total_parsed += len(parsed_batch)
+            normalize_start = time.perf_counter()
 
             normalized_batch: list[dict[str, Any]] = []
 
@@ -214,32 +271,14 @@ def _process_single_upload(
                         exc_info=True,
                     )
 
+            normalize_seconds = time.perf_counter() - normalize_start
             if normalized_batch:
-                # Keep returned IDs aligned with the inserted row order.
-                inserted_logs = db.execute(
-                    insert(LogEntry).returning(
-                        LogEntry.id,
-                        sort_by_parameter_order=True,
-                    ),
-                    [
-                        {**row, "upload_id": upload_id}
-                        for row in normalized_batch
-                    ],
-                )
-
-                log_ids = [result[0] for result in inserted_logs]
-
+                persist_start = time.perf_counter()
+                log_ids = _persist_log_batch(db, upload_id, normalized_batch)
                 if len(log_ids) != len(normalized_batch):
-                    raise RuntimeError(
-                        "Database returned an unexpected number of log IDs"
-                    )
-
-                # Save each event and its projection job atomically, then release
-                # the PostgreSQL connection while CPU-bound detection runs.
-                db.execute(insert(GraphSyncOutbox), [
-                    {"sync_key": f"log:{log_id}", "log_id": log_id} for log_id in log_ids
-                ])
+                    raise RuntimeError("Database returned an unexpected number of log IDs")
                 db.commit()
+                persist_seconds = time.perf_counter() - persist_start
 
                 saved += len(log_ids)
 
@@ -270,11 +309,10 @@ def _process_single_upload(
                 all_alerts = rule_alerts + ml_alerts + custom_alerts
                 logger.info(
                     "Detection timing upload_id=%s batch_rows=%s "
+                    "parse_seconds=%.3f normalize_seconds=%.3f postgres_seconds=%.3f "
                     "rule_seconds=%.3f ml_seconds=%.3f",
-                    upload_id,
-                    len(normalized_batch),
-                    rule_seconds,
-                    ml_seconds,
+                    upload_id, len(normalized_batch), parse_batch_seconds, normalize_seconds,
+                    persist_seconds, rule_seconds, ml_seconds,
                 )
 
                 # Validate alert-to-log references before insertion.

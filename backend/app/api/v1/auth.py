@@ -235,7 +235,9 @@ def _authenticate_password(
             },
         )
 
-    if user.status in (UserStatus.disabled.value, UserStatus.deleted.value):
+    if user.status == UserStatus.disabled.value:
+        raise HTTPException(403, vs.suspended_sign_in_detail())
+    if user.status == UserStatus.deleted.value:
         raise HTTPException(
             status_code=403,
             detail={
@@ -274,6 +276,8 @@ def _authenticate_password(
     # Lock the user before issuing a login challenge or creating a session.
     previous_hash = user.hashed_password
     user = _lock_login_user(db, user.id)
+    if user and user.role == portal_role and user.status == UserStatus.disabled.value:
+        raise HTTPException(403, vs.suspended_sign_in_detail())
     if not user or user.role != portal_role or user.status != UserStatus.active.value:
         raise HTTPException(403, "This account cannot use this sign-in portal")
     if user.hashed_password != previous_hash:
@@ -370,6 +374,8 @@ def _login_challenge_user(token: str, portal: UserRole, db: Session) -> tuple[Us
     if not parsed or parsed[1] != portal.value:
         raise HTTPException(401, "Verification session expired. Sign in again")
     user = _lock_login_user(db, parsed[0])
+    if user and user.role == portal and user.status == UserStatus.disabled.value:
+        raise HTTPException(403, vs.suspended_sign_in_detail())
     if not user or user.role != portal or user.status != UserStatus.active.value:
         raise HTTPException(403, "This account cannot use this sign-in portal")
     if parsed[3] != user.token_version:
@@ -421,6 +427,8 @@ def resend_login_otp(payload: TokenRequest, request: Request, db: Session = Depe
     if not parsed or parsed[1] not in (UserRole.user.value, UserRole.admin.value):
         raise HTTPException(401, "Verification session expired. Sign in again")
     user = _lock_login_user(db, parsed[0])
+    if user and user.role.value == parsed[1] and user.status == UserStatus.disabled.value:
+        raise HTTPException(403, vs.suspended_sign_in_detail())
     if (not user or user.role.value != parsed[1] or user.status != UserStatus.active.value
             or parsed[3] != user.token_version):
         raise HTTPException(401, "Verification session expired. Sign in again")
@@ -933,12 +941,17 @@ def set_managed_user_status(
         raise HTTPException(409, "The account must verify its email before activation")
     if account.status in (UserStatus.awaiting_approval.value, UserStatus.pending.value, UserStatus.rejected.value):
         raise HTTPException(409, "Use the approval controls for pending or rejected accounts")
+    if account.status == status:
+        return MessageResponse(message=f"{account.username} is already {'suspended' if status == UserStatus.disabled.value else 'active'}")
     account.status = status
-    if status == UserStatus.disabled.value:
-        _revoke_managed_sessions(db, account)
+    _revoke_managed_sessions(db, account)
+    vs.invalidate_active(db, account.id, vs.LOGIN_OTP)
+    if status == UserStatus.active.value:
+        # Discard pre-suspension OAuth exchanges before the account can sign in again.
+        vs.invalidate_active(db, account.id, vs.OAUTH_EXCHANGE)
     db.add(AuditLog(user=admin.username, action=f"user_{status}", target=account.username))
     db.commit()
-    return MessageResponse(message=f"{account.username} {status}")
+    return MessageResponse(message=f"{account.username} {'suspended' if status == UserStatus.disabled.value else 'reactivated'}")
 
 
 @router.get("/admin/analyst-user-candidates", response_model=List[AnalystRoleCandidateOut])

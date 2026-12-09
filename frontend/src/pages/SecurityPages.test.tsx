@@ -124,6 +124,32 @@ it("reports an unavailable graph and reconnects automatically", async () => {
   expect(screen.getByRole("button", { name: /Event:/ })).toBeVisible();
 }, 9000);
 
+it("renders three local layouts, evidence-backed attack paths, and relationship details", async () => {
+  const graph = {
+    nodes: [
+      { id: "ip", labels: ["IP"], properties: { address: "192.0.2.10" } },
+      { id: "event", labels: ["Event"], properties: { event_type: "login_attempt" } },
+      { id: "alert", labels: ["Alert"], properties: { alert_type: "brute force", severity: "high" } },
+    ],
+    edges: [
+      { id: "r1", source: "ip", target: "event", type: "GENERATED", properties: {} },
+      { id: "r2", source: "event", target: "alert", type: "TRIGGERED", properties: {} },
+    ],
+  };
+  mocks.get.mockImplementation(async (path: string) => ({ data: path === "/graph/visualization" ? graph : { available: true, checked: true, pending_syncs: 0 } }));
+  render(<ThreatGraph />);
+  expect((await screen.findAllByRole("img", { name: /interactive graph/i })).length).toBe(2);
+  expect(await screen.findByText(/IP: 192\.0\.2\.10 → Event: login_attempt → Alert: brute force/i)).toBeVisible();
+  const visualizationCalls = () => mocks.get.mock.calls.filter(([path]) => path === "/graph/visualization").length;
+  const initialCalls = visualizationCalls();
+  await userEvent.click(screen.getByRole("button", { name: "Radial" }));
+  await userEvent.click(screen.getByRole("button", { name: "Hierarchical" }));
+  expect(visualizationCalls()).toBe(initialCalls);
+  await userEvent.click(screen.getAllByText("TRIGGERED")[0]);
+  expect(screen.getByText("Selected relationship")).toBeVisible();
+  expect(screen.getAllByText(/login_attempt → TRIGGERED → brute force/i).some((element) => element.tagName === "P")).toBe(true);
+});
+
 it("keeps Neo4j connected when loading visualization fails", async () => {
   mocks.get.mockImplementation(async (path: string) => {
     if (path === "/graph/visualization") throw new Error("Query failed");
@@ -405,6 +431,17 @@ it("requires confirmation before deleting a user and protects administrator acco
   } finally {
     confirm.mockRestore();
   }
+});
+
+it("reactivates a suspended account and reloads its directory row", async () => {
+  const user = { id: 7, username: "member", email: "member@example.com", role: "user", status: "disabled" };
+  mocks.listManagedUsers.mockResolvedValueOnce([user]).mockResolvedValue([{ ...user, status: "active" }]);
+  mocks.listPendingUsers.mockResolvedValue([]);
+  mocks.post.mockResolvedValue({ data: { message: "member reactivated" } });
+  render(<Approvals />);
+  await userEvent.click(await screen.findByRole("button", { name: "Reactivate" }));
+  expect(mocks.post).toHaveBeenCalledWith("/auth/admin/users/7/status", null, { params: { status: "active" } });
+  expect(await screen.findByRole("button", { name: "Suspend" })).toBeVisible();
 });
 
 it("shows submitted feedback and saves an administrative review", async () => {

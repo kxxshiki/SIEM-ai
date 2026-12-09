@@ -186,7 +186,7 @@ def sync_batch(records) -> bool:
         query, params = _alert_projection(alert, log, upload) if alert else _event_projection(log, upload)
         groups[query].append(params)
     statements, parameters = [], {}
-    for index, (query, rows) in enumerate(groups.items()):
+    for index, (query, rows) in enumerate(sorted(groups.items())):
         key = f"rows{index}"
         body = re.sub(r"\$([a-z_]+)", r"row.\1", query)
         statements.append(f"CALL {{ UNWIND ${key} AS row\n{body}\n}}")

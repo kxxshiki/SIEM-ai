@@ -124,9 +124,8 @@ def _timestamp(value: Any) -> Optional[datetime]:
 
 
 def _first(record: Dict[str, Any], *keys: str) -> Any:
-    normalized = {re.sub(r"[^a-z0-9_]", "_", str(k).lower()): v for k, v in record.items()}
     for key in keys:
-        value = normalized.get(re.sub(r"[^a-z0-9_]", "_", key.lower()))
+        value = record.get(key)
         if value not in (None, ""):
             return value
     return None
@@ -135,8 +134,9 @@ def _first(record: Dict[str, Any], *keys: str) -> Any:
 def normalize(parsed_line: Dict[str, Any]) -> Dict[str, Any]:
     raw_log = str(parsed_line.get("raw_log") or parsed_line.get("message") or "")
     platform = str(parsed_line.get("platform") or "Unknown")
+    aliases = {re.sub(r"[^a-z0-9_]", "_", str(key).lower()): value for key, value in parsed_line.items()}
     ip = next((address for key in ("ip_address", "src_ip", "source_ip", "ip")
-               if (address := normalize_ip(_first(parsed_line, key)))), None)
+               if (address := normalize_ip(aliases.get(key)))), None)
     source = str(parsed_line.get("source") or platform.lower())
     timestamp = _timestamp(parsed_line.get("timestamp"))
 
@@ -159,9 +159,9 @@ def normalize(parsed_line: Dict[str, Any]) -> Dict[str, Any]:
         "timestamp": timestamp,
         "source": source,
         "event_type": event_type,
-        "username": _first(parsed_line, "username", "user", "user_name"),
+        "username": _first(aliases, "username", "user", "user_name"),
         "ip_address": ip,
-        "device": _first(parsed_line, "device", "hostname", "host"),
+        "device": _first(aliases, "device", "hostname", "host"),
         "severity": severity,
         "platform": platform,
         "country": parsed_line.get("country") or guess_country(ip),

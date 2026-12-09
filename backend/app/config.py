@@ -35,6 +35,15 @@ class Settings(BaseSettings):
     UPLOAD_STAGING_DIR: str = str(
         Path(__file__).resolve().parents[1] / ".siem_uploads"
     )
+    UPLOAD_STAGING_MAX_BYTES: int = Field(default=2 * 1024**3, gt=0)
+    UPLOAD_MIN_FREE_BYTES: int = Field(default=10 * 1024**3, ge=0)
+    UPLOAD_ORPHAN_RETENTION_HOURS: int = Field(default=48, ge=24)
+    POSTGRES_UPLOAD_BUDGET_BYTES: int = Field(default=4 * 1024**3, ge=0)
+    POSTGRES_WAL_BUDGET_BYTES: int = Field(default=0, ge=0)
+    NEO4J_DATA_DIRECTORY: str = ""
+    NEO4J_PROJECTION_BUDGET_BYTES: int = Field(default=2 * 1024**3, gt=0)
+    GRAPH_PROJECTION_RECEIPT_RETENTION_HOURS: int = Field(default=48, ge=0)
+    GRAPH_DELETE_RECEIPT_RETENTION_DAYS: int = Field(default=0, ge=0)
 
     # JWT
     SECRET_KEY: str = "change-this-secret-key"

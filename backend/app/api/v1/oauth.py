@@ -31,7 +31,7 @@ router = APIRouter(prefix="/auth/oauth", tags=["OAuth"])
 
 NONCE_COOKIE = "oauth_nonce"
 COOKIE_PATH = "/api/v1/auth/oauth"
-EXCHANGE = "oauth_exchange"
+EXCHANGE = vs.OAUTH_EXCHANGE
 LINK_TICKET = "oauth_link_ticket"
 LOGIN_PAGE = "/oauth/callback"
 LINK_PAGE = "/account/connections"
@@ -207,7 +207,7 @@ def _handle_link(db: Session, provider: str, profile: oa.Profile, uid: int) -> R
 def _handle_login(db: Session, provider: str, profile: oa.Profile) -> RedirectResponse:
     expected_role = UserRole.user
     ident = _find_identity(db, provider, profile.subject)
-    user = db.get(User, ident.user_id) if ident else None
+    user = vs.lock_user(db, ident.user_id) if ident else None
 
     if user is not None and user.role != expected_role:
         return _frontend(LOGIN_PAGE, error="role_mismatch")
@@ -218,12 +218,16 @@ def _handle_login(db: Session, provider: str, profile: oa.Profile) -> RedirectRe
             return _frontend(LOGIN_PAGE, error="no_verified_email")
 
         local = db.execute(
-            select(User).where(func.lower(User.email) == profile.email)
+            select(User).where(func.lower(User.email) == profile.email).with_for_update()
         ).scalar_one_or_none()
 
         if local is not None:
             if local.role != expected_role:
                 return _frontend(LOGIN_PAGE, error="role_mismatch")
+            if local.status == UserStatus.disabled.value:
+                return _frontend(LOGIN_PAGE, error="account_disabled")
+            if local.status == UserStatus.deleted.value:
+                return _frontend(LOGIN_PAGE, error="account_not_active")
             # Auto-link only accounts with a previously verified email.
             if not local.email_verified_at:
                 return _frontend(LOGIN_PAGE, error="account_exists")
@@ -245,14 +249,17 @@ def _handle_login(db: Session, provider: str, profile: oa.Profile) -> RedirectRe
             db.add(OAuthIdentity(user_id=user.id, provider=provider, subject=profile.subject,
                                  email=profile.email))
             db.add(AuditLog(user=user.username, action=action, target=provider))
-            db.commit()
+            db.flush()
         except IntegrityError:        # lost a race with a parallel sign-in
             db.rollback()
             return _frontend(LOGIN_PAGE, error="try_again")
 
-    if user.status in (UserStatus.disabled.value, UserStatus.deleted.value):
+    if user.status == UserStatus.disabled.value:
         return _frontend(LOGIN_PAGE, error="account_disabled")
+    if user.status == UserStatus.deleted.value:
+        return _frontend(LOGIN_PAGE, error="account_not_active")
     if user.status != UserStatus.active.value:
+        db.commit()
         return _frontend(LOGIN_PAGE, status="awaiting_approval"
                          if user.status == UserStatus.awaiting_approval.value else "pending")
     if not user.email_verified_at:
@@ -270,16 +277,21 @@ def exchange(payload: TokenRequest, request: Request, db: Session = Depends(get_
     if limiter.hit(f"oauth:ex:{_ip(request)}", 600) > 30:
         raise HTTPException(429, "Too many requests. Please try again later.",
                             headers={"Retry-After": "60"})
-    ch = vs.consume_link(db, EXCHANGE, payload.token)
+    ch = vs.peek_link(db, EXCHANGE, payload.token)
     if ch is None:
         raise HTTPException(400, "This sign-in expired. Please try again")
-    user = db.get(User, ch.user_id)
+    # Lock the account before consuming the challenge, matching the admin lock order.
+    user = vs.lock_user(db, ch.user_id)
+    if user.role == UserRole.user and user.status == UserStatus.disabled.value:
+        raise HTTPException(403, vs.suspended_sign_in_detail())
     portal, _, _provider = (ch.sent_to or "").partition(":")
     expected_role = UserRole.user if portal == "user" else None
     if (user is None or user.status != UserStatus.active.value or user.role != expected_role
             or not user.email_verified_at):
         db.rollback()
         raise HTTPException(403, "This account cannot sign in")
+    if vs.consume_link(db, EXCHANGE, payload.token) is None:
+        raise HTTPException(400, "This sign-in expired. Please try again")
     token = create_user_session(db, user, request)
     db.commit()
     return Token.for_user(token, user)

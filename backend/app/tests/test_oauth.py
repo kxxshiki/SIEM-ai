@@ -165,12 +165,49 @@ def test_fully_verified_local_account_links_and_survives_email_change(client, mo
     assert "code" in q2 and _user_count() == 1
 
 
-def test_disabled_account_cannot_sign_in(client, monkeypatch):
-    make_user("carl", email="carl@example.com")
-    oauth_login(client, monkeypatch, profile(sub="g-carl", email="carl@example.com"))
-    set_user("carl", status="disabled")
-    _, q = oauth_login(client, monkeypatch, profile(sub="g-carl", email="carl@example.com"))
-    assert q == {"error": "account_disabled"}
+@pytest.mark.parametrize("provider", oa.PROVIDERS)
+def test_suspension_and_reactivation_across_sign_in_paths(client, monkeypatch, outbox, provider):
+    admin = make_user("suspension-admin", role=UserRole.admin)
+    user = make_user("carl", email="carl@example.com")
+    headers = bearer(login_portal(client, admin.username, GOOD_PW, "admin").json()["access_token"])
+    original_profile = profile(sub="carl-id", email=user.email)
+    exchange_path = f"{OAUTH}/exchange"
+    status_path = f"{API}/admin/users/{user.id}/status"
+    _, query = oauth_login(client, monkeypatch, original_profile, provider)
+    session = client.post(exchange_path, json={"token": query["code"]}).json()["access_token"]
+    _, pending = oauth_login(client, monkeypatch, original_profile, provider)
+    challenge = client.post(f"{API}/login", data={"username": user.email, "password": GOOD_PW}).json()
+    verify_headers = {"X-Login-Challenge": challenge["challenge_token"]}
+    otp = {"code": outbox.login_code(user.email)}
+
+    assert client.post(status_path, params={"status": "disabled"}, headers=bearer(session)).status_code == 403
+    assert client.post(status_path, params={"status": "disabled"}, headers=headers).status_code == 200
+    assert client.get(f"{API}/me", headers=bearer(session)).status_code == 401
+    _, query = oauth_login(client, monkeypatch, profile(sub="carl-id", email=None, verified=False), provider)
+    assert query == {"error": "account_disabled"}
+    other_provider = next(name for name in oa.PROVIDERS if name != provider)
+    _, query = oauth_login(client, monkeypatch, profile(sub="new-subject", email=user.email), other_provider)
+    assert query == {"error": "account_disabled"}
+    assert [(row.provider, row.subject) for row in _identities()] == [(provider, "carl-id")]
+    for response in (
+        client.post(exchange_path, json={"token": pending["code"]}),
+        login(client, user.email, GOOD_PW),
+        client.post(f"{API}/login/verify", json=otp, headers=verify_headers),
+        client.post(f"{API}/login/resend", json={"token": challenge["challenge_token"]}),
+    ):
+        assert response.status_code == 403
+        assert "suspended" in response.json()["detail"]["message"]
+
+    assert client.post(status_path, params={"status": "active"}, headers=headers).status_code == 200
+    assert client.get(f"{API}/me", headers=bearer(session)).status_code == 401
+    assert client.post(exchange_path, json={"token": pending["code"]}).status_code == 400
+    assert client.post(f"{API}/login/verify", json=otp, headers=verify_headers).status_code == 401
+    assert login(client, user.email, GOOD_PW).status_code == 200
+    _, fresh = oauth_login(client, monkeypatch, original_profile, provider)
+    assert client.post(exchange_path, json={"token": fresh["code"]}).status_code == 200
+    events = client.get(f"{API}/admin/audit-log", headers=headers).json()
+    assert {event["action"] for event in events if event["target"] == user.username
+            and event["user"] == admin.username} == {"user_disabled", "user_active"}
 
 
 @pytest.mark.parametrize("provider", oa.PROVIDERS)

@@ -43,9 +43,8 @@ PLATFORM_KEYS = ("platform", "source_platform", "os", "operating_system", "devic
 
 
 def _first_value(record: Dict[str, Any], keys) -> Any:
-    normalized = {str(k).strip().lower().replace("-", "_"): v for k, v in record.items()}
     for key in keys:
-        value = normalized.get(key.lower().replace("-", "_"))
+        value = record.get(key)
         if value not in (None, ""):
             return value
     return None
@@ -137,12 +136,13 @@ def detect_platform(filename: str, line: str = "") -> str:
 def extract_common_fields(record: Dict[str, Any], filename: str) -> Dict[str, Any]:
     """Convert a structured input row into the parser's common record shape."""
     original = dict(record)
-    raw = _first_value(original, RAW_KEYS)
-    timestamp = parse_timestamp(_first_value(original, TIMESTAMP_KEYS))
+    normalized = {str(key).strip().lower().replace("-", "_"): value for key, value in original.items()}
+    raw = _first_value(normalized, RAW_KEYS)
+    timestamp = parse_timestamp(_first_value(normalized, TIMESTAMP_KEYS))
 
     ip = _structured_source_ip(original, raw)
 
-    username = _first_value(original, USERNAME_KEYS)
+    username = _first_value(normalized, USERNAME_KEYS)
     if username is None:
         text = str(raw or json.dumps(original, default=str))
         for pattern in USERNAME_PATTERNS:
@@ -151,7 +151,7 @@ def extract_common_fields(record: Dict[str, Any], filename: str) -> Dict[str, An
                 username = match.group(1)
                 break
 
-    platform = _first_value(original, PLATFORM_KEYS) or detect_platform(filename, str(raw or original))
+    platform = _first_value(normalized, PLATFORM_KEYS) or detect_platform(filename, str(raw or original))
     raw_log = str(raw) if raw is not None else json.dumps(original, ensure_ascii=False, default=str)
 
     result = {

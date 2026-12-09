@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import String, cast, func, or_, select
+from sqlalchemy import String, cast, func, literal, or_, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_db, get_current_user, require_admin
@@ -125,11 +125,8 @@ def graph_visualization(
         raise HTTPException(422, "Unsupported relationship type.")
     if not graph_client.status(probe=False)["available"]:
         raise HTTPException(503, "Neo4j is unavailable. Check /graph/health.")
-    revision = db.query(func.max(GraphSyncOutbox.synced_at)).join(
-        LogEntry, LogEntry.id == GraphSyncOutbox.log_id,
-    ).filter(LogEntry.upload_id.in_(scope.upload_ids)).scalar()
     return ttl_cache.cached(
-        f"graph-view:{scope.key}:{limit}:{edge_limit}:{revision}:{before}:{severity}:{relationship}:{search}", 10,
+        f"graph-view:{scope.key}:{limit}:{edge_limit}:{before}:{severity}:{relationship}:{search}", 3,
         lambda: _portal_visualization(db, scope, owner_id, limit, edge_limit, before, search, severity, relationship),
         force=refresh,
     )
@@ -137,12 +134,13 @@ def graph_visualization(
 
 def _portal_visualization(db, scope, owner_id, limit, edge_limit, before, search, severity, relationship):
     """Page authorized event IDs first, then read their actual graph neighborhood."""
-    pending_event = select(GraphSyncOutbox.id).where(
-        GraphSyncOutbox.log_id == LogEntry.id, GraphSyncOutbox.alert_id.is_(None),
-        GraphSyncOutbox.status != "synced",
-    ).exists()
-    logs = select(LogEntry.id).where(LogEntry.upload_id.in_(scope.upload_ids), ~pending_event)
-    alerts = select(Alert.id).where(Alert.upload_id.in_(scope.upload_ids), Alert.log_id == LogEntry.id)
+    logs = select(LogEntry.id).where(LogEntry.upload_id.in_(scope.upload_ids))
+    alert_status = select(GraphSyncOutbox.status).where(
+        GraphSyncOutbox.sync_key == literal("alert:") + cast(Alert.id, String),
+    ).correlate(Alert).scalar_subquery()
+    visible_alert = func.coalesce(alert_status, "synced") == "synced"
+    alerts = select(Alert.id).where(Alert.upload_id.in_(scope.upload_ids),
+                                   Alert.log_id == LogEntry.id, visible_alert)
     if before:
         logs = logs.where(LogEntry.id < before)
     if term := search.strip():
@@ -175,22 +173,31 @@ def _portal_visualization(db, scope, owner_id, limit, edge_limit, before, search
         logs = logs.where(or_(*(LogEntry.raw_log.icontains(key, autoescape=True)
                                 for key in ("dst", "destination_ip", "destination.address"))))
 
-    ids = db.scalars(logs.order_by(LogEntry.id.desc()).limit(limit + 1)).all()
+    # Check a bounded page first. This avoids joining the historical outbox for
+    # a fresh upload, while a set-based fallback handles large unsynced gaps.
+    candidates = logs.order_by(LogEntry.id.desc()).limit(max(128, limit * 2)).subquery()
+    ids = db.scalars(select(candidates.c.id).outerjoin(
+        GraphSyncOutbox, GraphSyncOutbox.sync_key == literal("log:") + cast(candidates.c.id, String),
+    ).where(func.coalesce(GraphSyncOutbox.status, "synced") == "synced")
+        .order_by(candidates.c.id.desc()).limit(limit + 1)).all()
+    if len(ids) <= limit:
+        pending_event = select(GraphSyncOutbox.id).where(
+            GraphSyncOutbox.log_id == LogEntry.id, GraphSyncOutbox.alert_id.is_(None),
+            GraphSyncOutbox.status != "synced",
+        ).exists()
+        ids = db.scalars(logs.where(~pending_event).order_by(LogEntry.id.desc()).limit(limit + 1)).all()
     log_ids = ids[:limit]
     next_before = log_ids[-1] if len(ids) > limit else None
     if not log_ids:
         return {"nodes": [], "edges": [], "links": [], "next_before": None}
-    pending_alert = select(GraphSyncOutbox.id).where(
-        GraphSyncOutbox.alert_id == Alert.id, GraphSyncOutbox.status != "synced",
-    ).exists()
     alert_ids = db.scalars(select(Alert.id).where(
-        Alert.upload_id.in_(scope.upload_ids), Alert.log_id.in_(log_ids), ~pending_alert,
+        Alert.upload_id.in_(scope.upload_ids), Alert.log_id.in_(log_ids), visible_alert,
     ).order_by(Alert.id.desc()).limit(edge_limit)).all()
 
     rows = graph_client.run_read("""
         MATCH (e:Event) WHERE e.log_id IN $log_ids
             AND (e.owner_id IS NULL OR e.owner_id = $owner_id)
-        OPTIONAL MATCH (e)-[near]-(neighbor)
+        OPTIONAL MATCH (e)-[near:GENERATED|SENT_TO|PERFORMED|INVOLVED_IN|TRIGGERED]-(neighbor)
         WHERE (type(near) IN ['GENERATED','SENT_TO','PERFORMED','INVOLVED_IN']
                AND (neighbor:IP OR neighbor:User OR neighbor:Device OR neighbor:Host))
             OR (type(near) = 'TRIGGERED' AND neighbor:Alert AND neighbor.alert_id IN $alert_ids

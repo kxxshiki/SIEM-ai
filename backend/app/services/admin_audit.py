@@ -19,7 +19,7 @@ ACTIONS = {
     "session_revoked": ("Revoked a session", "Authentication", "Success"),
     "username_changed": ("Changed username", "User Management", "Success"),
     "admin_account_created": ("Created administrator", "User Management", "Success"),
-    "user_active": ("Activated user", "User Management", "Success"),
+    "user_active": ("Reactivated user", "User Management", "Success"),
     "user_disabled": ("Suspended user", "User Management", "Success"),
     "user_deleted": ("Deleted user", "User Management", "Success"),
     "user_approved": ("Approved user", "User Management", "Success"),

@@ -9,7 +9,7 @@ const MESSAGES: Record<string, string> = {
   account_exists:
     "An account with this email already exists. Sign in with your password, then connect Google or GitHub from Connected accounts.",
   role_mismatch: "This account belongs to a different sign-in portal. Use the matching portal to continue.",
-  account_disabled: "This account is disabled.",
+  account_disabled: "Your account is suspended. Contact an administrator to restore access.",
   account_not_active: "Your account is not active.",
   rate_limited: "Too many attempts. Please wait a few minutes and try again.",
   link_expired: "The connect request expired. Please try again.",

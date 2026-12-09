@@ -17,6 +17,12 @@ from app.models.signup_email_code import SignupEmailCode
 EMAIL_LINK = "email_link"
 EMAIL_OTP = "email_otp"
 PASSWORD_RESET = "password_reset"
+OAUTH_EXCHANGE = "oauth_exchange"
+SUSPENDED_MESSAGE = "Your account is suspended. Contact an administrator to restore access."
+
+
+def suspended_sign_in_detail() -> dict[str, str]:
+    return {"code": "account_disabled", "message": SUSPENDED_MESSAGE}
 
 
 class OtpResult(str, Enum):
@@ -126,7 +132,8 @@ def consume_link(db: Session, purpose: str, token: str) -> Optional[AuthChalleng
 
 
 def lock_user(db: Session, user_id: int) -> User:
-    return db.execute(select(User).where(User.id == user_id).with_for_update()).scalar_one()
+    return db.execute(select(User).where(User.id == user_id).with_for_update()
+                      .execution_options(populate_existing=True)).scalar_one()
 
 
 def mark_verified(db: Session, user_id: int, channel: str) -> User:

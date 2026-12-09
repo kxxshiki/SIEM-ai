@@ -1,13 +1,18 @@
 """Durable PostgreSQL outbox worker for idempotent Neo4j projections."""
 
 import logging
+import os
+import shutil
 import threading
+import time
 from datetime import datetime, timedelta
+from pathlib import Path
 
-from sqlalchemy import and_, case, func, or_, select, text, tuple_, update
+from sqlalchemy import and_, case, delete, func, or_, select, text, tuple_, update
 from sqlalchemy.dialects.postgresql import insert
 
 from app.db.postgres import SessionLocal
+from app.config import settings
 from app.graph import graph_client, graph_schema, graph_sync_service
 from app.models.alert import Alert
 from app.models.graph_sync_outbox import GraphSyncOutbox
@@ -23,7 +28,85 @@ _lock = threading.Lock()
 POLL_SECONDS = 2
 STALE_LOCK_SECONDS = 120
 PROJECTION_BATCH_SIZE = 500
+FRESH_PROJECTION_BATCH_SIZE = 100
 REPAIR_BATCH_SIZE = 500
+
+
+def _projection_storage_available() -> bool:
+    if not settings.NEO4J_DATA_DIRECTORY:
+        return True
+    directory = Path(settings.NEO4J_DATA_DIRECTORY)
+    if not directory.is_dir():
+        logger.error("Configured Neo4j data directory is unavailable.")
+        return False
+    if shutil.disk_usage(directory).free < settings.UPLOAD_MIN_FREE_BYTES:
+        logger.warning("Pausing graph projections to preserve disk headroom.")
+        return False
+    used = 0
+    for root, _, names in os.walk(directory):
+        for name in names:
+            try:
+                used += (Path(root) / name).lstat().st_size
+            except FileNotFoundError:
+                continue
+    if used >= settings.NEO4J_PROJECTION_BUDGET_BYTES:
+        logger.warning("Pausing graph projections at the Neo4j store budget (%s bytes).", used)
+        return False
+    return True
+
+
+def _expire_deletion_receipts() -> None:
+    days = settings.GRAPH_DELETE_RECEIPT_RETENTION_DAYS
+    if not days:
+        return
+    with SessionLocal() as db:
+        expired = select(GraphSyncOutbox.id).where(
+            GraphSyncOutbox.deletion_batch.is_not(None), GraphSyncOutbox.deletion.is_(None),
+            GraphSyncOutbox.status == "synced", GraphSyncOutbox.synced_at < datetime.utcnow() - timedelta(days=days),
+        ).limit(500).with_for_update(skip_locked=True)
+        db.execute(delete(GraphSyncOutbox).where(GraphSyncOutbox.id.in_(expired)))
+        db.commit()
+
+
+def _compact_projection_receipts() -> int:
+    hours = settings.GRAPH_PROJECTION_RECEIPT_RETENTION_HOURS
+    if not hours:
+        return 0
+    cutoff = datetime.utcnow() - timedelta(hours=hours)
+    with SessionLocal() as db:
+        if not db.scalar(text("SELECT pg_try_advisory_xact_lock(18429, 2)")):
+            return 0
+        lock_graph_projection(db)
+        db.execute(text("""
+            UPDATE uploads AS u SET graph_compacted_at = eligible.synced_at
+            FROM (
+                SELECT a.id, max(q.synced_at) AS synced_at
+                FROM uploads AS a JOIN log_entries AS l ON l.upload_id = a.id
+                JOIN graph_sync_outbox AS q ON q.log_id = l.id
+                WHERE a.status = 'completed' AND a.graph_compacted_at IS NULL
+                  AND a.created_at < :cutoff
+                GROUP BY a.id
+                HAVING bool_and(q.status = 'synced' AND q.synced_at IS NOT NULL)
+                  AND max(q.synced_at) < :cutoff
+                  AND count(*) FILTER (WHERE q.alert_id IS NULL) =
+                      (SELECT count(*) FROM log_entries WHERE upload_id = a.id)
+                  AND count(*) FILTER (WHERE q.alert_id IS NOT NULL) =
+                      (SELECT count(*) FROM alerts WHERE upload_id = a.id)
+                ORDER BY a.id LIMIT 1
+            ) AS eligible WHERE u.id = eligible.id
+        """), {"cutoff": cutoff})
+        result = db.execute(text("""
+            WITH expired AS (
+                SELECT q.id FROM uploads AS u JOIN log_entries AS l ON l.upload_id = u.id
+                JOIN graph_sync_outbox AS q ON q.log_id = l.id
+                WHERE u.graph_compacted_at IS NOT NULL AND q.status = 'synced'
+                  AND q.synced_at < :cutoff AND q.deletion_batch IS NULL
+                LIMIT 10000 FOR UPDATE OF q SKIP LOCKED
+            ) DELETE FROM graph_sync_outbox AS q USING expired WHERE q.id = expired.id
+        """), {"cutoff": cutoff})
+        deleted = result.rowcount
+        db.commit()
+        return deleted
 
 
 def _claim_one() -> tuple[int, int] | None:
@@ -42,15 +125,14 @@ def _claim_jobs(limit: int, *, newer_than: int | None = None) -> list[tuple[int,
             .where(LogEntry.id == GraphSyncOutbox.log_id, Upload.session_id.isnot(None),
                    Upload.status != "completed").exists()
         )
-        query = select(GraphSyncOutbox).where(
+        query = select(GraphSyncOutbox.id).where(
             text("graph_sync_outbox.status IN ('queued', 'retry', 'processing')"),
             ~uncommitted_upload,
         )
         if newer_than is not None:
             query = query.where(GraphSyncOutbox.id > newer_than)
-        rows = db.scalars(
-            query
-            .where(or_(
+        eligible = (
+            query.where(or_(
                 ((GraphSyncOutbox.status.in_(("queued", "retry"))) &
                  (GraphSyncOutbox.next_attempt_at <= now)),
                 ((GraphSyncOutbox.status == "processing") &
@@ -59,15 +141,17 @@ def _claim_jobs(limit: int, *, newer_than: int | None = None) -> list[tuple[int,
             .order_by(GraphSyncOutbox.id)
             .limit(limit)
             .with_for_update(skip_locked=True)
+            .cte("eligible_graph_jobs")
+        )
+        claimed = db.execute(
+            update(GraphSyncOutbox)
+            .where(GraphSyncOutbox.id == eligible.c.id)
+            .values(status="processing", locked_at=now, attempts=GraphSyncOutbox.attempts + 1)
+            .returning(GraphSyncOutbox.id, GraphSyncOutbox.generation)
+            .execution_options(synchronize_session=False)
         ).all()
-        claimed = []
-        for row in rows:
-            row.status = "processing"
-            row.locked_at = now
-            row.attempts += 1
-            claimed.append((row.id, row.generation))
         db.commit()
-        return claimed
+        return sorted((row.id, row.generation) for row in claimed)
     except Exception:
         db.rollback()
         logger.exception("Could not claim Neo4j outbox work")
@@ -210,7 +294,7 @@ def _repair_page(kind: str, after: int) -> int | None:
                           .order_by(identity).limit(REPAIR_BATCH_SIZE)).all()
         if not rows:
             return None
-        synced_ids = [row.id for row in rows if row.status == "synced"]
+        synced_ids = [row.id for row in rows]
         observed = graph_client.run_read(cypher, {"ids": synced_ids}) if synced_ids else []
         if observed is None:
             return after
@@ -236,20 +320,35 @@ def _run() -> None:
     repair_type, repair_cursor = "log", 0
     historical_watermark = None
     new_batches = 0
+    next_storage_check = next_receipt_cleanup = next_compaction = 0.0
+    storage_available = True
+    graph_client.request_local_startup()
     while not _stop.is_set():
         try:
-            if not graph_client.is_available():
+            graph_available = graph_client.is_available()
+            if not graph_available:
                 graph_client.request_local_startup()
                 _constraints_ready = False
                 repair_type, repair_cursor = "log", 0
-            elif _constraints_ready or graph_schema.setup_constraints():
+            if historical_watermark is None:
+                # Capture the queue boundary even while Neo4j is unavailable.
+                with SessionLocal() as db:
+                    historical_watermark = db.scalar(select(func.max(GraphSyncOutbox.id))) or 0
+            now = time.monotonic()
+            if now >= next_storage_check:
+                storage_available = _projection_storage_available()
+                next_storage_check = now + 60
+            if now >= next_receipt_cleanup:
+                _expire_deletion_receipts()
+                next_receipt_cleanup = now + 3600
+            if now >= next_compaction:
+                _compact_projection_receipts()
+                next_compaction = now + 3600
+            if graph_available and storage_available and (_constraints_ready or graph_schema.setup_constraints()):
                 _constraints_ready = True
-                if historical_watermark is None:
-                    with SessionLocal() as db:
-                        historical_watermark = db.scalar(select(func.max(GraphSyncOutbox.id))) or 0
                 # Keep a lane open for new work without starving the historical queue.
                 if new_batches < 3:
-                    items = _claim_jobs(PROJECTION_BATCH_SIZE, newer_than=historical_watermark)
+                    items = _claim_jobs(FRESH_PROJECTION_BATCH_SIZE, newer_than=historical_watermark)
                     if items:
                         _process_batch(items)
                         new_batches += 1

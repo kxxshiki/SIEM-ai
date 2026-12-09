@@ -40,7 +40,7 @@ export default function Approvals() {
   const stats = useMemo(() => [
     ["Total users", directory?.length ?? 0, "text-sky-300"],
     ["Active users", directory?.filter((u) => u.status === "active").length ?? 0, "text-emerald-300"],
-    ["Suspended users", directory?.filter((u) => u.status === "disabled" || u.status === "rejected").length ?? 0, "text-rose-300"],
+    ["Suspended users", directory?.filter((u) => u.status === "disabled").length ?? 0, "text-rose-300"],
     ["Pending approvals", pending?.length ?? 0, "text-amber-300"],
   ] as const, [directory, pending]);
 
@@ -107,7 +107,7 @@ export default function Approvals() {
       <div className="overflow-x-auto"><table className="w-full min-w-[780px] text-left text-sm"><thead><tr className="border-b text-xs uppercase tracking-wide text-muted-foreground"><th className="p-3">User</th><th className="p-3">Role</th><th className="p-3">Status</th><th className="p-3">Email verified</th><th className="p-3">Registered</th><th className="p-3">Action</th></tr></thead>
         <tbody>{filtered.slice((page - 1) * 50, page * 50).map((u) => <tr key={u.id} className="border-b last:border-0"><td className="p-3"><div className="font-medium">{u.full_name || u.username}</div><div className="text-xs text-muted-foreground">{u.username} · {u.email}</div></td><td className="p-3 capitalize">{u.role}</td><td className="p-3"><span className={`rounded-full px-2 py-1 text-xs ${badge(u.status)}`}>{u.status.replace(/_/g, " ")}</span></td><td className="p-3">{u.email_verified_at ? "Verified" : "Unverified"}</td><td className="p-3">{u.created_at ? formatDateTime(u.created_at) : "—"}</td>
         <td className="p-3">{u.role === "admin" ? <span className="text-xs text-muted-foreground">Protected admin</span> : <div className="flex flex-wrap items-center gap-2">
-          {u.status === "awaiting_approval" || u.status === "pending" ? <span className="text-xs text-muted-foreground">Review below</span> : u.status === "rejected" ? <span className="text-xs text-muted-foreground">Rejected</span> : <Button size="sm" variant="outline" disabled={busyId === u.id} onClick={() => void statusAction(u)}>{u.status === "active" ? "Suspend" : "Activate"}</Button>}
+          {u.status === "awaiting_approval" || u.status === "pending" ? <span className="text-xs text-muted-foreground">Review below</span> : u.status === "rejected" ? <span className="text-xs text-muted-foreground">Rejected</span> : <Button size="sm" variant="outline" disabled={busyId === u.id} onClick={() => void statusAction(u)}>{u.status === "active" ? "Suspend" : "Reactivate"}</Button>}
           <Button size="sm" variant="destructive" aria-label={`Delete ${u.username}`} disabled={busyId === u.id} onClick={() => void removeUser(u)}>Delete</Button>
         </div>}</td></tr>)}
         {directory && filtered.length === 0 && <tr><td colSpan={6} className="p-8 text-center text-muted-foreground">No accounts match these filters.</td></tr>}
