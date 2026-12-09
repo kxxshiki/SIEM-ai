@@ -10,12 +10,13 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.core import ttl_cache
-from app.core.scope import DataScope, get_data_scope
+from app.core.scope import DataScope, get_timeline_scope
 from app.core.security import require_admin
 from app.db.postgres import get_db
 from app.ml.models.user import User
 from app.models.alert import Alert
 from app.models.log_entry import LogEntry
+from app.models.upload import Upload
 from app.models.mitre_technique import MitreTechnique
 from app.schemas.dashboard import DashboardSummary
 
@@ -103,6 +104,12 @@ def _build_summary(db: Session, scope: DataScope, trend_days: int, chart_offset:
         .all()
     )
 
+    def portal_trend(model, filters):
+        day = func.date(Upload.created_at)
+        rows = (db.query(day, func.count(model.id)).join(Upload, Upload.id == model.upload_id)
+                .filter(*filters).group_by(day).order_by(day))
+        return [{"date": str(value), "count": count} for value, count in rows]
+
     return {
         "total_logs": int(total_logs),
         "total_alerts": int(total_alerts),
@@ -110,8 +117,10 @@ def _build_summary(db: Session, scope: DataScope, trend_days: int, chart_offset:
         "threats_today": int(threats_today),
         "critical_open_alerts": int(critical_open),
         "confirmed_threats": int(confirmed),
-        "threat_trend": _daily_counts(db, Alert.created_at, chart_start, trend_days, alert_f),
-        "log_volume": _daily_counts(db, LogEntry.created_at, chart_start, trend_days, log_f),
+        "threat_trend": _daily_counts(db, Alert.created_at, chart_start, trend_days, alert_f)
+        if scope.unrestricted else portal_trend(Alert, alert_f),
+        "log_volume": _daily_counts(db, LogEntry.created_at, chart_start, trend_days, log_f)
+        if scope.unrestricted else portal_trend(LogEntry, log_f),
         "attack_types": _group_counts(db, Alert.alert_type, chart_alert_f, limit=8),
         "status_breakdown": _group_counts(db, Alert.status, chart_alert_f),
         "severity_breakdown": _group_counts(db, Alert.severity, chart_alert_f),
@@ -126,7 +135,7 @@ def _build_summary(db: Session, scope: DataScope, trend_days: int, chart_offset:
 def dashboard_summary(
     refresh: bool = False,
     days: int = Query(TREND_DAYS, ge=1, le=90),
-    scope: DataScope = Depends(get_data_scope),   # also requires a valid login
+    scope: DataScope = Depends(get_timeline_scope),   # also requires a valid login
     db: Session = Depends(get_db),
     chart_offset: int | None = Query(None, ge=0, le=89, description="UTC days to skip before the chart period. When supplied, it also scopes alert breakdowns to that period."),
 ):

@@ -1,5 +1,7 @@
+import { TimelineFilter, usePortalTimeline } from "@/context/PortalTimeline";
+import { useAuth } from "@/context/AuthContext";
 import { CHART_COLORS, chartPaint, radialChartGradient, severityColor } from "@/components/ui/chartTheme";
-import { useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useState } from "react";
 import {
   Activity, AlertTriangle, Boxes, CircleHelp, Clock3,
   Filter, GitBranch, LayoutGrid, Loader2, Minus, Network, Plus, RefreshCw,
@@ -181,6 +183,11 @@ function GraphCanvas({ nodes, edges, selectedId, onSelect, layout, zoom }: {
 const EMPTY_GRAPH: GraphPayload = { nodes: [], edges: [] };
 
 export default function ThreatGraph() {
+  const { user } = useAuth();
+  const { scopeKey, selection, ready } = usePortalTimeline();
+  const portal = user?.role === "user";
+  const graphKey = portal ? scopeKey : "graph";
+  const params = portal ? selection : {};
   const [search, setSearch] = useState("");
   const [severityFilter, setSeverityFilter] = useState("all");
   const [relationshipFilter, setRelationshipFilter] = useState("all");
@@ -192,23 +199,25 @@ export default function ThreatGraph() {
     api.get<{ available: boolean; checked: boolean; message: string }>("/graph/connection", { timeout: 5000 })
       .then(({ data }) => data), { pollMs: 2500, registerRefresh: false });
   const connection = connectionQuery.data;
+  useEffect(() => setSelected(null), [graphKey]);
   const connectionError = Boolean(connectionQuery.error);
   const connected = connection?.available === true && !connectionError;
 
-  const graphOptions = { enabled: connected, pollMs: 12000, registerRefresh: false };
-  const healthQuery = useCachedQuery("graph-health", () =>
-    api.get<GraphHealth>("/graph/health", { timeout: 15000 }).then(({ data }) => data), graphOptions);
-  const graphQuery = useCachedQuery("graph-visualization", () =>
+  const graphOptions = { enabled: connected && (!portal || ready), pollMs: portal ? 3000 : 12000, registerRefresh: false };
+  const healthQuery = useCachedQuery(`${graphKey}-health`, () =>
+    api.get<GraphHealth>("/graph/health", { timeout: 15000, params }).then(({ data }) => data), graphOptions);
+  const graphQuery = useCachedQuery(`${graphKey}-visualization`, (refresh) =>
     api.get<GraphPayload>("/graph/visualization", {
-      timeout: 15000, params: { limit: 300, edge_limit: 1200 },
+      timeout: portal ? 60000 : 15000, params: { ...params, limit: 300, edge_limit: 1200, refresh },
     }).then(({ data }) => data), graphOptions);
 
   const health = connected ? healthQuery.data : undefined;
   const graph = connected && graphQuery.data ? graphQuery.data : EMPTY_GRAPH;
-  const loading = connected && !graphQuery.data && !graphQuery.error;
+  const loading = (!portal || ready) && connected && !graphQuery.data && !graphQuery.error;
   const error = graphQuery.error ? getErrorMessage(graphQuery.error, "Could not load the graph.") : "";
 
   async function refreshGraph() {
+    if (portal && !ready) return false;
     const results = await Promise.all([connectionQuery.refetch(), healthQuery.refetch(), graphQuery.refetch()]);
     return results.every(Boolean);
   }
@@ -226,9 +235,10 @@ export default function ThreatGraph() {
   const criticalNodes = graph.nodes.filter((node) => primaryLabel(node) === "Alert" && ["critical", "high"].includes(severityOf(node)));
   const events = graph.nodes.filter((node) => primaryLabel(node) === "Event");
   const relationshipsByEntity = new Map<string, Set<string>>();
+  const nodesById = new Map(graph.nodes.map((node) => [node.id, node]));
   graph.edges.forEach((edge) => {
-    const source = graph.nodes.find((node) => node.id === edge.source);
-    const target = graph.nodes.find((node) => node.id === edge.target);
+    const source = nodesById.get(edge.source);
+    const target = nodesById.get(edge.target);
     for (const [entity, connected] of [[source, target], [target, source]] as const) {
       if (!entity || !connected || ["Event", "Alert"].includes(primaryLabel(entity))) continue;
       const values = relationshipsByEntity.get(entity.id) ?? new Set<string>();
@@ -244,7 +254,8 @@ export default function ThreatGraph() {
   return <div className="space-y-4">
     <div className="flex flex-wrap items-end justify-between gap-3">
       <div><p className="text-[11px] font-semibold uppercase tracking-widest text-muted-foreground">Investigation</p><h1 className="text-2xl font-bold tracking-tight">Graph Visualization</h1></div>
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
+        {portal && <TimelineFilter />}
         <span className={cn("inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs", connected ? "border-emerald-500/25 bg-emerald-500/10 text-emerald-600 dark:text-emerald-300" : "border-amber-500/25 bg-amber-500/10 text-amber-700 dark:text-amber-300")}><span className={cn("h-1.5 w-1.5 rounded-full", connected ? "bg-emerald-500" : "bg-amber-500")} />{connectionLabel}</span>
         <Button variant="outline" size="sm" onClick={() => void refreshGraph()}><RefreshCw size={13} className={loading ? "animate-spin" : ""} />Refresh</Button>
       </div>

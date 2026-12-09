@@ -37,6 +37,7 @@ vi.mock("@/lib/authApi", async (original) => ({
 beforeEach(() => {
   vi.resetAllMocks();
   clearQueryCache();
+  sessionStorage.clear();
   discardUploadQueue();
   mocks.role = "user";
   mocks.get.mockImplementation(async (path: string) => ({
@@ -51,7 +52,7 @@ it("shows the dashboard's empty state from a genuine empty summary shape", async
   mocks.get.mockResolvedValue({ data: { has_data: false, total_logs: 0, total_alerts: 0 } });
   render(<Dashboard />);
   expect(await screen.findByRole("status")).toHaveTextContent("No logs uploaded yet");
-  expect(mocks.get).toHaveBeenCalledWith("/dashboard/summary", { params: { days: 7 } });
+  expect(mocks.get).toHaveBeenCalledWith("/dashboard/summary", { params: { timeline: "session", refresh: false } });
   expect(screen.getAllByText("No data yet").length).toBeGreaterThan(0);
 });
 
@@ -228,7 +229,7 @@ it("streams notifications, highlights the linked row, and persists explicit read
   const dismissed = new Set<number>();
   const snapshot = () => ({
     items, unread_count: items.filter((item) => !item.read).length, next_before: null,
-    popup: items.find((item) => !item.read && !dismissed.has(item.id)) ?? null,
+    popups: items.filter((item) => !item.read && !dismissed.has(item.id)),
   });
   let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
   vi.stubGlobal("fetch", vi.fn(async () => new Response(new ReadableStream<Uint8Array>({
@@ -285,17 +286,46 @@ it("streams notifications, highlights the linked row, and persists explicit read
   }
 });
 
+it("suppresses a displayed pop-up after a refresh while keeping its unread notification", async () => {
+  const notice: Notice = {
+    id: 102, kind: "alert", category: "Security", title: "Critical security event", severity: "critical",
+    description: "A new security event arrived.", timestamp: "2026-12-09T10:00:00Z",
+    to: "/alerts?alert=102", action: "View alert", read: false,
+  };
+  mocks.get.mockImplementation(async (path) => ({ data: path === "/notifications"
+    ? { items: [notice], unread_count: 1, next_before: null, popups: [notice] }
+    : [] }));
+  const mount = () => render(<MemoryRouter initialEntries={["/notifications"]}><Routes>
+    <Route element={<AppLayout />}><Route path="/notifications" element={<Notifications />} /></Route>
+  </Routes></MemoryRouter>);
+
+  const first = mount();
+  expect(await screen.findByRole("complementary", { name: "New notification" })).toBeVisible();
+  first.unmount();
+  mount();
+  expect(await screen.findByText("1 unread")).toBeVisible();
+  expect(screen.getByRole("heading", { name: notice.title })).toBeVisible();
+  expect(screen.queryByRole("complementary", { name: "New notification" })).not.toBeInTheDocument();
+});
+
 it("filters server alerts and investigates the selected alert ID", async () => {
   const alert = { id: 9, alert_type: "SSH failure", severity: "high", status: "NEW", rule_name: "signature_match", created_at: "2026-01-01T12:00:00Z", risk_score: 70, confidence: 0.8 };
-  const updated = { ...alert, status: "UNDER_INVESTIGATION" };
-  mocks.getAlerts.mockResolvedValueOnce([alert, { ...alert, id: 10, alert_type: "Port scan" }]).mockResolvedValue([updated]);
+  mocks.get.mockImplementation(async (path, config) => {
+    if (path !== "/alerts") return { data: [] };
+    return { data: config.params.search
+      ? { alerts: [alert], total: 1 }
+      : { alerts: [alert, { ...alert, id: 10, alert_type: "Port scan" }], total: 2 } };
+  });
   mocks.investigateAlert.mockResolvedValue({ analysis: "Review the scoped source event." });
   render(<MemoryRouter><Alerts /></MemoryRouter>);
   const search = await screen.findByPlaceholderText(/search alert/i);
-  const first = await screen.findByRole("button", { name: "View alert 9" });
+  await screen.findByRole("button", { name: "View alert 10" });
   await userEvent.type(search, "SSH");
+  await waitFor(() => expect(mocks.get).toHaveBeenCalledWith("/alerts", {
+    params: expect.objectContaining({ timeline: "session", search: "SSH" }),
+  }));
   expect(screen.queryByRole("button", { name: "View alert 10" })).not.toBeInTheDocument();
-  const row = first.closest("tr")!;
+  const row = (await screen.findByRole("button", { name: "View alert 9" })).closest("tr")!;
   await userEvent.click(within(row).getByRole("button", { name: "Investigate" }));
   await waitFor(() => expect(mocks.investigateAlert).toHaveBeenCalledWith("9"));
   expect(await screen.findByRole("button", { name: "Close alert details" })).toBeVisible();

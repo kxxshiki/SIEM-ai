@@ -9,6 +9,7 @@ from app.db.postgres import SessionLocal
 from app.models.upload import Upload
 from app.ml.models.user import User, UserRole
 from app.services.notifications import reconcile_batches
+from app.services import graph_sync_worker
 from sqlalchemy import select, update
 
 logger = logging.getLogger("siem.upload")
@@ -26,8 +27,9 @@ def _run() -> None:
             if job is _STOP:
                 return
             process_uploaded_logs_batch(job)
+            graph_sync_worker.notify()
             with SessionLocal() as db:
-                owner = db.scalar(select(User.id).join(Upload, Upload.username == User.username)
+                owner = db.scalar(select(User.id).join(Upload, Upload.owner_id == User.id)
                                   .where(Upload.id == job[0][0], User.role == UserRole.user))
                 if owner is not None:
                     reconcile_batches(db, owner)

@@ -50,7 +50,7 @@ def test_upload_notifications_and_read_state_are_durable_and_private(client, mon
         sleep(0.15)
     assert titles.count("Log upload received") == 2
     assert "Spam detected" in titles and "Threats detected" in titles
-    critical = feed["popup"]
+    critical = feed["popups"][0]
     assert critical["severity"] == "critical"
     assert client.get(FEED, headers=other_headers).json()["unread_count"] == 0
     base = f"{FEED}/{critical['id']}"
@@ -60,14 +60,14 @@ def test_upload_notifications_and_read_state_are_durable_and_private(client, mon
     assert client.post(f"{base}/dismiss", headers=headers).status_code == 204
     dismissed = client.get(FEED, headers=headers).json()
     assert dismissed["unread_count"] == feed["unread_count"]
-    assert dismissed["popup"]["id"] != critical["id"]
+    assert all(item["id"] != critical["id"] for item in dismissed["popups"])
     assert client.get(base, headers=headers).json()["read"] is False
 
     alert_id = int(critical["to"].rsplit("=", 1)[1])
     assert client.put(f"/api/v1/alerts/{alert_id}/action", headers=headers, json={"action": "RESOLVED"}).status_code == 200
     # Exercise the graph worker's completion path with a successful Neo4j adapter.
-    monkeypatch.setattr(graph_sync_worker.graph_sync_service, "sync_event_to_graph", lambda log: True)
-    monkeypatch.setattr(graph_sync_worker.graph_sync_service, "sync_alert_to_graph", lambda alert, log: True)
+    monkeypatch.setattr(graph_sync_worker.graph_sync_service, "sync_event_to_graph", lambda log, upload: True)
+    monkeypatch.setattr(graph_sync_worker.graph_sync_service, "sync_alert_to_graph", lambda alert, log, upload: True)
     while (projection := graph_sync_worker._claim_one()) is not None:
         graph_sync_worker._process(*projection)
     assert [item["title"] for item in client.get(FEED, headers=headers).json()["items"]].count("Neo4j graph synchronized") == 2
@@ -89,6 +89,9 @@ def test_upload_notifications_and_read_state_are_durable_and_private(client, mon
     with TestClient(app, raise_server_exceptions=True) as restarted:
         new_headers = bearer(login(restarted, owner.username, GOOD_PW).json()["access_token"])
         reloaded = restarted.get(FEED, headers=new_headers).json()
+        assert not reloaded["popups"]
+        assert reloaded["unread_count"] > 0
+        assert len({item["id"] for item in reloaded["items"]}) == len(reloaded["items"])
         assert any(item["title"] == "Security alert resolved" for item in reloaded["items"])
         assert restarted.get(base, headers=new_headers).json()["read"] is True
         assert restarted.get(f"/api/v1/alerts/{alert_id}", headers=new_headers).status_code == 200

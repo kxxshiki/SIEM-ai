@@ -5,6 +5,7 @@ const store = new Map<string, { value: unknown; updated: number }>();
 type Pending = { promise: Promise<unknown>; invalidated: boolean; fresh: boolean };
 const pending = new Map<string, Pending>();
 let cacheRevision = 0;
+const invalidationListeners = new Set<(prefix: string) => void>();
 
 export function seedQueryCache<T>(key: string, value: T): void {
   store.delete(key);
@@ -19,7 +20,7 @@ export function clearQueryCache(): void {
   pending.clear();
 }
 
-export function invalidateCachedQueries(prefix: string): void {
+export function invalidateCachedQueries(prefix: string, refreshMounted = false): void {
   for (const key of store.keys()) {
     if (key.startsWith(prefix)) store.delete(key);
   }
@@ -28,6 +29,7 @@ export function invalidateCachedQueries(prefix: string): void {
     request.invalidated = true;
     pending.delete(key);
   }
+  if (refreshMounted) invalidationListeners.forEach((listener) => listener(prefix));
 }
 
 interface Options {
@@ -99,6 +101,13 @@ export function useCachedQuery<T>(key: string, fetcher: (fresh: boolean) => Prom
     }, pollMs);
     return () => window.clearInterval(id);
   }, [enabled, key, pollMs, refresh]);
+
+  useEffect(() => {
+    if (!enabled || !key.startsWith("portal:")) return;
+    const onInvalidate = (prefix: string) => { if (key.startsWith(prefix)) void refresh(); };
+    invalidationListeners.add(onInvalidate);
+    return () => { invalidationListeners.delete(onInvalidate); };
+  }, [enabled, key, refresh]);
 
   const current = result?.key === key ? result : undefined;
   return { data: store.get(key)?.value as T | undefined, error: current?.error, refresh, refetch, mutate };

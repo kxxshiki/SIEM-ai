@@ -4,6 +4,7 @@ from typing import Optional, List, Dict, Any
 from app.graph import graph_client
 from app.models.alert import Alert
 from app.models.log_entry import LogEntry
+from app.models.upload import Upload
 
 logger = logging.getLogger("siem.graph")
 
@@ -31,7 +32,15 @@ def delete_projection(payload: dict) -> bool:
     """, payload)
 
 
-def sync_event_to_graph(log: LogEntry) -> bool:
+def _source_metadata(log: LogEntry, upload: Upload | None) -> dict:
+    return {
+        "upload_id": log.upload_id, "owner_id": upload.owner_id if upload else None,
+        "session_id": upload.session_id if upload else None,
+        "ingested_at": upload.created_at.isoformat() if upload else None,
+    }
+
+
+def sync_event_to_graph(log: LogEntry, upload: Upload | None = None) -> bool:
     """Project a PostgreSQL log row and its observed entities idempotently."""
     has_ip = bool(log.ip_address) and log.ip_address != "0.0.0.0"
     has_user = bool(log.username) and log.username != "unknown"
@@ -39,7 +48,7 @@ def sync_event_to_graph(log: LogEntry) -> bool:
     lines = [
         "MERGE (e:Event {log_id: $log_id})",
         "SET e.postgres_id = $log_id, e.event_type = $event_type, e.severity = $severity, "
-        "e.timestamp = $timestamp, e.source_platform = $source_platform",
+        "e.timestamp = $timestamp, e.source_platform = $source_platform, e += $source",
     ]
     if has_ip:
         lines += ["MERGE (ip:IP {address: $ip_address})", "MERGE (ip)-[:GENERATED]->(e)"]
@@ -51,6 +60,7 @@ def sync_event_to_graph(log: LogEntry) -> bool:
         "log_id": log.id, "event_type": log.event_type, "severity": log.severity,
         "timestamp": log.timestamp.isoformat() if log.timestamp else None,
         "source_platform": log.platform,
+        "source": _source_metadata(log, upload),
     }
     if has_ip:
         params["ip_address"] = log.ip_address
@@ -64,10 +74,11 @@ def _build_sync_query(has_ip: bool, has_user: bool, has_device: bool, has_mitre:
     lines = [
         "MERGE (e:Event {log_id: $log_id})",
         "SET e.postgres_id = $log_id, e.event_type = $event_type, e.severity = $event_severity, "
-        "e.timestamp = $timestamp, e.source_platform = $source_platform",
+        "e.timestamp = $timestamp, e.source_platform = $source_platform, e += $source",
         "MERGE (a:Alert {alert_id: $alert_id})",
         "SET a.postgres_id = $alert_id, a.alert_type = $alert_type, a.severity = $alert_severity, "
-        "a.status = $status, a.confidence_score = $confidence_score, a.risk_score = $risk_score",
+        "a.status = $status, a.confidence_score = $confidence_score, a.risk_score = $risk_score, "
+        "a.created_at = $alert_created, a.log_id = $log_id, a += $source",
         "MERGE (e)-[:TRIGGERED]->(a)",
     ]
     if has_ip:
@@ -87,7 +98,7 @@ def _build_sync_query(has_ip: bool, has_user: bool, has_device: bool, has_mitre:
     return "\n".join(lines)
 
 
-def sync_alert_to_graph(alert: Alert, log: LogEntry) -> bool:
+def sync_alert_to_graph(alert: Alert, log: LogEntry, upload: Upload | None = None) -> bool:
     if not graph_client.is_available():
         return False
 
@@ -104,7 +115,9 @@ def sync_alert_to_graph(alert: Alert, log: LogEntry) -> bool:
         "event_severity": log.severity,
         "timestamp": log.timestamp.isoformat() if log.timestamp else None,
         "source_platform": log.platform,
+        "source": _source_metadata(log, upload),
         "alert_id": alert.id,
+        "alert_created": alert.created_at.isoformat() if alert.created_at else None,
         "alert_type": alert.alert_type,
         "alert_severity": alert.severity,
         "status": alert.status,

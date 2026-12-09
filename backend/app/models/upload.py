@@ -22,6 +22,8 @@ class Upload(Base):
     id = Column(Integer, primary_key=True)
 
     username = Column(String, nullable=False)
+    owner_id = Column(Integer, ForeignKey("users.id"), nullable=True)
+    session_id = Column(String(64), nullable=True)
     filename = Column(String, nullable=True)
     size_bytes = Column(Integer, nullable=True)
 
@@ -51,6 +53,8 @@ class Upload(Base):
 
     __table_args__ = (
         Index("ix_uploads_user_created", "username", "created_at"),
+        Index("ix_uploads_owner_created", "owner_id", "created_at"),
+        Index("ix_uploads_owner_session", "owner_id", "session_id"),
     )
 
 

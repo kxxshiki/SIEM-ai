@@ -5,10 +5,12 @@ from sqlalchemy import String, cast, func
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_db, get_current_user, require_admin
-from app.core.scope import DataScope, get_data_scope
+from app.core import ttl_cache
+from app.core.scope import DataScope, get_data_scope, get_timeline_scope
 from app.core.security import require_staff
 from app.models.alert import Alert
 from app.models.log_entry import LogEntry
+from app.models.upload import Upload
 from app.models.graph_sync_outbox import GraphSyncOutbox
 from app.ml.models.user import User
 from app.schemas.graph import (
@@ -40,10 +42,10 @@ def graph_connection(_: User = Depends(get_current_user)):
 def graph_health(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
-    scope: DataScope = Depends(get_data_scope),
+    scope: DataScope = Depends(get_timeline_scope),
 ):
     """Report Neo4j reachability and PostgreSQL-to-graph projection backlog."""
-    status = graph_client.status()
+    status = graph_client.status(probe=scope.unrestricted)
     jobs = db.query(GraphSyncOutbox).filter(GraphSyncOutbox.deletion_batch.is_(None))
     logs = db.query(LogEntry)
     alerts = db.query(Alert)
@@ -75,6 +77,8 @@ def graph_health(
     synchronized = available and pending == 0 and has_postgres_events
     if not available:
         message = f"Neo4j unavailable at {status['uri']}: {status['message']}"
+    elif untracked and not scope.unrestricted:
+        message = f"Graph projection is incomplete for {untracked} record(s). {pending_jobs} projection(s) queued or retrying."
     elif pending:
         message = f"Neo4j connected; {pending} PostgreSQL record(s) are waiting for graph projection."
     elif not has_postgres_events:
@@ -101,27 +105,29 @@ def graph_visualization(
     edge_limit: int = Query(default=500, ge=1, le=2000),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
-    scope: DataScope = Depends(get_data_scope),
+    scope: DataScope = Depends(get_timeline_scope),
+    refresh: bool = False,
 ):
-    """
-    Return Neo4j nodes and relationships for the React graph.
-
-    Response:
-      {
-        "nodes": [...],
-        "edges": [...],
-        "links": [...]
-      }
-
-    The links field supports graph libraries such as
-    react-force-graph-2d.
-    """
-    # PostgreSQL is authoritative. Only graph entities linked to current
-    # PostgreSQL records in this user's data scope may be returned. This hides
-    # stale nodes left in Neo4j after an approved PostgreSQL-only reset.
     if scope.is_empty:
         return {"nodes": [], "edges": [], "links": []}
+    owner_id = None if scope.unrestricted else current_user.id
+    if scope.unrestricted:
+        return _visualization(db, scope, owner_id, limit, edge_limit)
 
+    if not graph_client.is_available():
+        raise HTTPException(503, "Neo4j is unavailable. Check /graph/health.")
+    revision = db.query(func.max(GraphSyncOutbox.synced_at)).join(
+        LogEntry, LogEntry.id == GraphSyncOutbox.log_id,
+    ).filter(LogEntry.upload_id.in_(scope.upload_ids)).scalar()
+    return ttl_cache.cached(
+        f"graph-view:{scope.key}:{limit}:{edge_limit}:{revision}", 10,
+        lambda: _visualization(db, scope, owner_id, limit, edge_limit),
+        force=refresh,
+    )
+
+
+def _visualization(db: Session, scope: DataScope, owner_id: int | None, limit: int, edge_limit: int):
+    """Use PostgreSQL-authorized IDs to read the existing Neo4j projection."""
     logs_query = db.query(LogEntry.id)
     alerts_query = db.query(Alert.id)
     if not scope.unrestricted:
@@ -132,7 +138,7 @@ def graph_visualization(
     if not log_ids:
         return {"nodes": [], "edges": [], "links": []}
 
-    if not graph_client.is_available():
+    if scope.unrestricted and not graph_client.is_available():
         raise HTTPException(
             status_code=503,
             detail="Neo4j is unavailable. Check /graph/health.",
@@ -150,18 +156,26 @@ def graph_visualization(
     log_ids = list(dict.fromkeys([*log_ids, *(row[0] for row in projected_logs)]))
     alert_ids = list(dict.fromkeys([*alert_ids, *(row[0] for row in projected_alerts)]))
 
+    if not scope.unrestricted and alert_ids:
+        alert_sources = alerts_query.with_entities(Alert.log_id).filter(Alert.id.in_(alert_ids))
+        source_ids = db.query(LogEntry.id).filter(
+            LogEntry.upload_id.in_(scope.upload_ids), LogEntry.id.in_(alert_sources.statement),
+        )
+        log_ids = list(dict.fromkeys([*log_ids, *(row[0] for row in source_ids)]))
+
     node_query = """
     MATCH (e:Event)
     WHERE e.log_id IN $log_ids
+      AND ($owner_id IS NULL OR e.owner_id IS NULL OR e.owner_id = $owner_id)
     WITH collect(e) AS events
     UNWIND events AS e
-    OPTIONAL MATCH (e)-[rel]-(related)
+    OPTIONAL MATCH (e)--(related)
     WITH collect(DISTINCT e) + collect(DISTINCT related) AS candidates
     UNWIND candidates AS n
     WITH DISTINCT n
     WHERE CASE
-      WHEN 'Event' IN labels(n) THEN n.log_id IN $log_ids
-      WHEN 'Alert' IN labels(n) THEN n.alert_id IN $alert_ids
+      WHEN 'Event' IN labels(n) THEN n.log_id IN $log_ids AND ($owner_id IS NULL OR n.owner_id IS NULL OR n.owner_id = $owner_id)
+      WHEN 'Alert' IN labels(n) THEN n.alert_id IN $alert_ids AND ($owner_id IS NULL OR n.owner_id IS NULL OR n.owner_id = $owner_id)
       ELSE true
     END
     RETURN
@@ -171,57 +185,58 @@ def graph_visualization(
     LIMIT $limit
     """
 
-    nodes_result = graph_client.run_read(
-        node_query,
-        {"log_ids": log_ids, "alert_ids": alert_ids, "limit": limit},
-    )
-
-    if nodes_result is None:
-        raise HTTPException(
-            status_code=503,
-            detail="Failed to read graph nodes from Neo4j.",
-        )
+    params = {"log_ids": log_ids, "alert_ids": alert_ids, "limit": limit, "owner_id": owner_id}
+    edge_query = """
+    MATCH (a)-[r]->(b)
+    WHERE elementId(a) IN $node_ids AND elementId(b) IN $node_ids
+    RETURN elementId(r) AS id, elementId(a) AS source, elementId(b) AS target,
+           type(r) AS type, properties(r) AS properties
+    LIMIT $edge_limit
+    """
+    if owner_id is None:
+        nodes_result = graph_client.run_read(node_query, params)
+        if nodes_result is None:
+            raise HTTPException(503, "Failed to read graph nodes from Neo4j.")
+        edges_result = graph_client.run_read(edge_query, {
+            "node_ids": [item["id"] for item in nodes_result], "edge_limit": edge_limit,
+        }) if nodes_result else []
+    else:
+        # Fetch nodes and edges in a single read transaction and Bolt round trip.
+        graph_query = f"""
+        CALL {{
+            {node_query}
+        }}
+        WITH collect({{id: id, labels: labels, properties: properties}}) AS nodes
+        CALL {{
+            WITH nodes
+            WITH [node IN nodes | node.id] AS node_ids
+            MATCH (a)-[r]->(b)
+            WHERE elementId(a) IN node_ids AND elementId(b) IN node_ids
+            WITH a, b, r LIMIT $edge_limit
+            RETURN collect({{id: elementId(r), source: elementId(a), target: elementId(b),
+                             type: type(r), properties: properties(r)}}) AS edges
+        }}
+        RETURN nodes, edges
+        """
+        rows = graph_client.run_read(graph_query, {**params, "edge_limit": edge_limit})
+        if rows is None:
+            raise HTTPException(503, "Failed to read the selected projection from Neo4j.")
+        nodes_result = rows[0]["nodes"] if rows else []
+        edges_result = rows[0]["edges"] if rows else []
+    if edges_result is None:
+        raise HTTPException(503, "Failed to read graph relationships from Neo4j.")
 
     nodes = [
         {
             "id": str(record["id"]),
             "labels": record["labels"] or [],
-            "properties": record["properties"] or {},
+            "properties": {
+                key: value for key, value in (record["properties"] or {}).items()
+                if key not in {"session_id", "owner_id"}
+            },
         }
         for record in nodes_result
     ]
-
-    if not nodes:
-        return {"nodes": [], "edges": [], "links": []}
-
-    node_ids = [node["id"] for node in nodes]
-
-    edge_query = """
-    MATCH (a)-[r]->(b)
-    WHERE elementId(a) IN $node_ids
-      AND elementId(b) IN $node_ids
-    RETURN
-        elementId(r) AS id,
-        elementId(a) AS source,
-        elementId(b) AS target,
-        type(r) AS type,
-        properties(r) AS properties
-    LIMIT $edge_limit
-    """
-
-    edges_result = graph_client.run_read(
-        edge_query,
-        {
-            "node_ids": node_ids,
-            "edge_limit": edge_limit,
-        },
-    )
-
-    if edges_result is None:
-        raise HTTPException(
-            status_code=503,
-            detail="Failed to read graph relationships from Neo4j.",
-        )
 
     edges = [
         {
@@ -268,7 +283,7 @@ def sync_alert(
             detail="Related log entry not found",
         )
 
-    synced = graph_sync_service.sync_alert_to_graph(alert, log)
+    synced = graph_sync_service.sync_alert_to_graph(alert, log, db.get(Upload, log.upload_id) if log.upload_id else None)
 
     return GraphSyncResponse(
         alert_id=alert_id,

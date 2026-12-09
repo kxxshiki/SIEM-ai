@@ -5,6 +5,7 @@ import { Alert } from '../types/alert.types';
 export interface AlertsResponse {
   total: number;
   alerts: Alert[];
+  counts?: { high: number; investigating: number; resolved: number };
 }
 
 export const alertsApi = {

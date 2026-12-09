@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { Button } from "@/components/ui/button";
 
 const METRICS = ["Logs uploaded", "Active alerts", "Threats today", "Critical open", "Confirmed threats"];
@@ -5,7 +6,9 @@ const PANELS = ["Threat trend", "Attack types", "Log volume", "Alert status"];
 
 export type EmptyState = "checking" | "empty" | "failed";
 
-export default function EmptyDashboard({ state, onRetry }: { state: EmptyState; onRetry?: () => void }) {
+export default function EmptyDashboard({ state, onRetry, controls, timeline }: {
+  state: EmptyState; onRetry?: () => void; controls?: ReactNode; timeline?: string;
+}) {
   return (
     <div className="w-full min-w-0 space-y-4">
       <div>
@@ -13,9 +16,13 @@ export default function EmptyDashboard({ state, onRetry }: { state: EmptyState; 
         <h1 className="text-2xl font-bold tracking-tight">Security Dashboard</h1>
       </div>
 
+      {controls}
+
       {state === "empty" && (
         <div role="status" className="rounded-lg border border-primary/30 bg-primary/5 px-4 py-3 text-sm text-foreground">
-          No logs uploaded yet. Use <span className="font-semibold text-primary">Upload Logs</span> in the navigation to populate this dashboard.
+          {timeline && timeline !== "session" ? "No logs in the selected timeline." : <>
+            No logs uploaded yet. Use <span className="font-semibold text-primary">Upload Logs</span> in the navigation to populate this dashboard.
+          </>}
         </div>
       )}
 
@@ -33,8 +40,10 @@ export default function EmptyDashboard({ state, onRetry }: { state: EmptyState; 
           <div key={label} className="rounded-lg border bg-card p-4">
             <p className="text-xs font-medium uppercase tracking-wide text-muted-foreground">{label}</p>
             <p className="mt-2 text-3xl font-bold text-muted-foreground">
+              {state === "empty" && timeline ? 0 : <>
               <span aria-hidden="true">—</span>
               <span className="sr-only">No data yet</span>
+              </>}
             </p>
           </div>
         ))}

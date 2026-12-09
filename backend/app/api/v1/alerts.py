@@ -4,14 +4,15 @@ from hashlib import sha256
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
-
 from app.config import settings
 from app.core import ttl_cache
-from app.core.scope import DataScope, get_data_scope
+from app.core.scope import DataScope, get_data_scope, get_timeline_scope, upload_owner
 from app.core.security import require_admin
 from app.api.deps import get_db, get_current_user
 from app.models.alert import Alert
+from app.models.mitre_technique import MitreTechnique
 from app.models.notification import Notification
 from app.models.upload import Upload
 from app.ml.models.audit_log import AuditLog
@@ -21,6 +22,7 @@ from app.schemas.alert import (
     AlertAction,
     AlertOut,
     AlertStatus,
+    TimelineAlertListResponse,
 )
 from app.services.ai_investigation import InvestigationResult, investigate
 from app.services import analysis_history, graph_sync_worker, security_evidence
@@ -32,7 +34,7 @@ router = APIRouter(
 )
 
 
-@router.get("", response_model=AlertListResponse)
+@router.get("", response_model=TimelineAlertListResponse, response_model_exclude_unset=True)
 def get_alerts(
     skip: int = Query(default=0, ge=0),
     limit: int = Query(default=100, ge=1, le=500),
@@ -41,11 +43,13 @@ def get_alerts(
     status: Optional[str] = Query(default=None),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
-    scope: DataScope = Depends(get_data_scope),
+    scope: DataScope = Depends(get_timeline_scope),
     refresh: bool = False,
+    attack_type: str = Query("", max_length=100),
+    search: str = Query("", max_length=200),
 ):
     if not scope.unrestricted and scope.alerts == 0:
-        return AlertListResponse(total=0, alerts=[])
+        return TimelineAlertListResponse(total=0, alerts=[])
 
     query = db.query(Alert)
 
@@ -56,21 +60,33 @@ def get_alerts(
         query = query.filter(Alert.id == alert_id)
 
     if severity:
-        query = query.filter(Alert.severity == severity)
+        predicate = Alert.severity == severity if scope.unrestricted else func.lower(Alert.severity) == severity.lower()
+        query = query.filter(predicate)
 
     if status:
         query = query.filter(Alert.status == status)
 
-    filtered = alert_id is not None or bool(severity) or bool(status)
+    if attack_type:
+        query = query.filter(func.lower(Alert.alert_type) == attack_type.strip().lower())
+    if search.strip():
+        query = query.filter(or_(
+            *(column.icontains(search.strip(), autoescape=True) for column in (
+                Alert.alert_type, Alert.rule_name, Alert.severity, Alert.status, Alert.ip_address,
+                Alert.description, Alert.investigation_reason,
+            )),
+            Alert.upload.has(Upload.filename.icontains(search.strip(), autoescape=True)),
+            Alert.mitre_technique.has(MitreTechnique.name.icontains(search.strip(), autoescape=True)),
+        ))
+    filtered = alert_id is not None or bool(severity or status or attack_type or search.strip())
 
     if not scope.unrestricted and not filtered:
         total = scope.alerts
     else:
         total = ttl_cache.cached(
-            f"alerts-count:{scope.key}:{alert_id}:{severity}:{status}",
+            f"alerts-count:{scope.key}:{sha256(repr((alert_id, severity, status, attack_type, search)).encode()).hexdigest()}",
             settings.SUMMARY_CACHE_SECONDS,
             query.count,
-            force=refresh and current_user.role == UserRole.admin,
+            force=refresh,
         )
 
     alerts = (
@@ -80,7 +96,16 @@ def get_alerts(
         .all()
     )
 
-    return AlertListResponse(total=total, alerts=alerts)
+    response = TimelineAlertListResponse(total=total, alerts=alerts)
+    if not scope.unrestricted and total:
+        count = func.count(Alert.id)
+        high, investigating, resolved = query.with_entities(
+            count.filter(func.lower(Alert.severity).in_(("high", "critical"))),
+            count.filter(Alert.status == AlertStatus.UNDER_INVESTIGATION.value),
+            count.filter(Alert.status == AlertStatus.RESOLVED.value),
+        ).one()
+        response.counts = {"high": high, "investigating": investigating, "resolved": resolved}
+    return response
 
 
 @router.get("/admin", response_model=AlertListResponse)
@@ -176,7 +201,7 @@ def get_alert_by_id(
         ).first()
         if has_notice:
             alert = db.query(Alert).join(Upload, Upload.id == Alert.upload_id).filter(
-                Alert.id == alert_id, Upload.username == current_user.username,
+                Alert.id == alert_id, upload_owner(current_user),
             ).first()
 
     if alert is None:
@@ -260,10 +285,11 @@ def take_action(
         )
     )
 
+    graph_sync_worker.enqueue(db, alert)
     db.commit()
+    graph_sync_worker.notify()
     ttl_cache.invalidate_prefix("summary:")
     ttl_cache.invalidate_prefix("alerts-count:")
     db.refresh(alert)
-    graph_sync_worker.enqueue(alert.id)
 
     return alert

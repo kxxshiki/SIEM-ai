@@ -1,6 +1,11 @@
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import { usePageRefresh } from "@/lib/pageRefresh";
+import { useAuth } from "@/context/AuthContext";
+import { TimelineFilter, usePortalTimeline } from "@/context/PortalTimeline";
+import { invalidateCachedQueries, useCachedQuery } from "@/lib/queryCache";
+import { Select } from "@/components/ui/select";
+import type { AlertsResponse } from "@/api/alertsApi";
 import { useSearchParams } from "react-router-dom";
 import {
   Search,
@@ -78,18 +83,64 @@ function formatDate(value?: string | null): string {
   return date.toLocaleString();
 }
 
+const PAGE_SIZE = 25;
+const NO_ALERTS: Alert[] = [];
+
 export default function Alerts() {
+  const { user } = useAuth();
+  const { scopeKey, selection, ready } = usePortalTimeline();
+  const portal = user?.role === "user";
+  const [severity, setSeverity] = useState("");
+  const [status, setStatus] = useState("");
+  const [attackType, setAttackType] = useState("");
+  const [term, setTerm] = useState("");
+  const [pagination, setPagination] = useState({ key: "", page: 0 });
   const [searchParams, setSearchParams] = useSearchParams();
   const requestedAlert = searchParams.get("alert");
-  const [alerts, setAlerts] = useState<Alert[]>([]);
   const [advice, setAdvice] = useState<{ id: number; analysis: string } | null>(null);
   const [selectedAlert, setSelectedAlert] = useState<Alert | null>(null);
   const [search, setSearch] = useState("");
-  const [isLoading, setIsLoading] = useState(true);
-  const [pageError, setPageError] = useState("");
   const [actionError, setActionError] = useState("");
   const [actionAlertId, setActionAlertId] = useState<number | null>(null);
-  const [recentUploads, setRecentUploads] = useState<UploadHistoryItem[]>([]);
+  const filters = { ...selection, severity, status, attack_type: attackType, search: term };
+  const filterKey = portal ? `${scopeKey}:alerts:${JSON.stringify(filters)}` : "staff:alerts";
+  const page = pagination.key === filterKey ? pagination.page : 0;
+  const setPage = (value: number) => setPagination({ key: filterKey, page: value });
+  const listing = useCachedQuery<AlertsResponse>(
+    `${filterKey}:${page}`,
+    (refresh) => api.get<AlertsResponse>("/alerts", { params: portal
+      ? { ...filters, skip: page * PAGE_SIZE, limit: PAGE_SIZE, refresh } : { refresh } }).then(({ data }) => data),
+    { enabled: !portal || ready, staleMs: 1000, pollMs: 2500, registerRefresh: false },
+  );
+  const uploads = useCachedQuery<UploadHistoryItem[]>(
+    portal ? `${scopeKey}:alert-uploads` : "staff:alert-uploads",
+    () => api.get<UploadHistoryItem[]>("/logs/uploads", { params: {
+      ...(portal ? selection : {}), limit: 5,
+    } }).then(({ data }) => data),
+    { enabled: !portal || ready, staleMs: 1000, pollMs: 2500, registerRefresh: false },
+  );
+  const recentUploads = uploads.data ?? [];
+  const alerts = listing.data?.alerts ?? NO_ALERTS;
+  const isLoading = (!portal || ready) && !listing.data && !listing.error;
+  const pageError = listing.error ? getErrorMessage(listing.error) : "";
+  const resultCount = listing.data?.total ?? 0;
+  const lastPage = Math.max(0, Math.ceil(resultCount / PAGE_SIZE) - 1);
+
+  useEffect(() => {
+    const timeout = window.setTimeout(() => setTerm(search.trim()), 200);
+    return () => window.clearTimeout(timeout);
+  }, [search]);
+
+  useEffect(() => {
+    if (portal && listing.data && page > lastPage) setPagination({ key: filterKey, page: lastPage });
+  }, [filterKey, lastPage, listing.data, page, portal]);
+
+  const loadAlerts = listing.refetch;
+  usePageRefresh(async () => {
+    const [ok] = await Promise.all([listing.refetch(), uploads.refetch()]);
+    return ok;
+  }, !portal || ready);
+
 
   useEffect(() => {
     if (!requestedAlert || !/^\d+$/.test(requestedAlert)) return;
@@ -110,96 +161,14 @@ export default function Alerts() {
   }
 
   useEffect(() => {
-    let active = true;
-    api.get<UploadHistoryItem[]>("/logs/uploads")
-      .then((response) => { if (active) setRecentUploads(response.data.slice(0, 5)); })
-      .catch(() => undefined);
-    return () => { active = false; };
-  }, []);
+    setSelectedAlert((current) => current ? alerts.find((alert) => alert.id === current.id) ?? current : null);
+  }, [alerts]);
 
-  const loadAlerts = useCallback(async (showLoader = false) => {
-    if (showLoader) setIsLoading(true);
-
-    try {
-      const data = await alertsApi.getAlerts();
-
-      setAlerts(data);
-      setPageError("");
-
-      // Keep an open details modal synchronized with the latest server data.
-      setSelectedAlert((current) => {
-        if (!current) return null;
-        return data.find((alert) => alert.id === current.id) ?? current;
-      });
-      return true;
-    } catch (error) {
-      setPageError(getErrorMessage(error));
-      return false;
-    } finally {
-      if (showLoader) setIsLoading(false);
-    }
-  }, []);
-  usePageRefresh(async () => {
-    const [ok] = await Promise.all([
-      loadAlerts(),
-      api.get<UploadHistoryItem[]>("/logs/uploads").then(({ data }) => setRecentUploads(data.slice(0, 5))),
-    ]);
-    return ok;
-  });
-
-  // Load actual alerts when the page opens.
-  useEffect(() => {
-    void loadAlerts(true);
-  }, [loadAlerts]);
-
-  useEffect(() => {
-    if (!recentUploads.some((upload) => upload.status === "queued" || upload.status === "processing")) return;
-    const timer = window.setInterval(() => {
-      api.get<UploadHistoryItem[]>("/logs/uploads")
-        .then((response) => setRecentUploads(response.data.slice(0, 5)))
-        .catch(() => undefined);
-      void loadAlerts();
-    }, 2000);
-    return () => window.clearInterval(timer);
-  }, [recentUploads, loadAlerts]);
-
-  // Poll while an AI investigation is running. The backend saves its result
-  // asynchronously, so the first Investigate response may not contain it.
-  const hasRunningInvestigation = alerts.some(
-    (alert) => alert.status === "UNDER_INVESTIGATION",
+  const filteredAlerts = portal || !term ? alerts : alerts.filter((alert) =>
+    [alert.alert_type, alert.source_filename, alert.rule_name, alert.severity, alert.status,
+      alert.ip_address, alert.description, alert.investigation_reason, alert.mitre_technique_name]
+      .some((value) => value?.toLowerCase().includes(term.toLowerCase())),
   );
-
-  useEffect(() => {
-    if (!hasRunningInvestigation) return;
-
-    const timer = window.setInterval(() => {
-      void loadAlerts();
-    }, 3000);
-
-    return () => window.clearInterval(timer);
-  }, [hasRunningInvestigation, loadAlerts]);
-
-  const filteredAlerts = useMemo(() => {
-    const query = search.trim().toLowerCase();
-
-    if (!query) return alerts;
-
-    return alerts.filter((alert) =>
-      [
-        alert.alert_type,
-        alert.source_filename,
-        alert.rule_name,
-        alert.severity,
-        alert.status,
-        alert.ip_address,
-        alert.description,
-        alert.investigation_reason,
-        alert.mitre_technique_name,
-      ]
-        .filter(Boolean)
-        .some((value) => String(value).toLowerCase().includes(query)),
-    );
-  }, [alerts, search]);
 
   const resolvedCount = alerts.filter(
     (alert) => alert.status === "RESOLVED",
@@ -235,9 +204,8 @@ export default function Alerts() {
     try {
       const updated = await alertsApi.resolveAlert(String(alert.id));
 
-      setAlerts((current) =>
-        current.map((item) => (item.id === alert.id ? updated : item)),
-      );
+      if (portal) invalidateCachedQueries(`${scopeKey.split(":").slice(0, 2).join(":")}:`);
+      void listing.refetch();
       setSelectedAlert(updated);
     } catch (error) {
       setActionError(getErrorMessage(error));
@@ -264,7 +232,7 @@ export default function Alerts() {
           variant="outline"
           size="sm"
           disabled={isLoading}
-          onClick={() => void loadAlerts(true)}
+          onClick={() => void loadAlerts()}
           className="gap-2 border-border bg-card text-foreground hover:bg-accent"
         >
           <RefreshCw
@@ -274,6 +242,8 @@ export default function Alerts() {
           Refresh
         </Button>
       </div>
+
+      {portal && <TimelineFilter />}
 
       {pageError && (
         <div className="flex items-start gap-2 rounded-lg border border-red-500/30 bg-red-500/10 p-4 text-sm text-red-300">
@@ -288,7 +258,7 @@ export default function Alerts() {
           <Button
             size="sm"
             variant="outline"
-            onClick={() => void loadAlerts(true)}
+            onClick={() => void loadAlerts()}
             className="border-red-500/30 text-red-200"
           >
             Retry
@@ -313,7 +283,7 @@ export default function Alerts() {
         <Card className="flex flex-col justify-between border-border bg-card p-5">
           <span className="text-sm text-muted-foreground">Total Alerts</span>
           <span className="mt-4 text-3xl font-bold">
-            {isLoading ? "—" : alerts.length}
+            {isLoading ? "—" : portal ? resultCount : alerts.length}
           </span>
           <span className="mt-2 text-xs text-muted-foreground">
             Retrieved from the backend
@@ -323,7 +293,7 @@ export default function Alerts() {
         <Card className="flex flex-col justify-between border-border bg-card p-5">
           <span className="text-sm text-muted-foreground">High / Critical</span>
           <span className="mt-4 text-3xl font-bold text-red-300">
-            {isLoading ? "—" : highRiskCount}
+            {isLoading ? "—" : listing.data?.counts?.high ?? highRiskCount}
           </span>
           <span className="mt-2 text-xs text-muted-foreground">
             Alerts with elevated severity
@@ -333,7 +303,7 @@ export default function Alerts() {
         <Card className="flex flex-col justify-between border-border bg-card p-5">
           <span className="text-sm text-muted-foreground">Investigating</span>
           <span className="mt-4 text-3xl font-bold text-amber-300">
-            {isLoading ? "—" : investigatingCount}
+            {isLoading ? "—" : listing.data?.counts?.investigating ?? investigatingCount}
           </span>
           <span className="mt-2 text-xs text-muted-foreground">
             AI analysis may still be running
@@ -343,7 +313,7 @@ export default function Alerts() {
         <Card className="flex flex-col justify-between border-border bg-card p-5">
           <span className="text-sm text-muted-foreground">Resolved Alerts</span>
           <span className="mt-4 text-3xl font-bold text-emerald-300">
-            {isLoading ? "—" : resolvedCount}
+            {isLoading ? "—" : listing.data?.counts?.resolved ?? resolvedCount}
           </span>
           <span className="mt-2 text-xs text-muted-foreground">
             Resolved in the current alert list
@@ -379,13 +349,26 @@ export default function Alerts() {
           />
           <Input
             value={search}
+            maxLength={200}
             onChange={(event) => setSearch(event.target.value)}
             placeholder="Search alert, severity, IP, or AI findings..."
             className="border-border bg-card pl-9 text-foreground placeholder:text-muted-foreground focus-visible:ring-purple-500"
           />
         </div>
+        {portal && <>
+          <Select aria-label="Severity" className="w-auto" value={severity} onChange={(event) => setSeverity(event.target.value)}>
+            <option value="">All severities</option>
+            {["critical", "high", "medium", "low", "info"].map((level) => <option key={level}>{level}</option>)}
+          </Select>
+          <Select aria-label="Status" className="w-auto" value={status} onChange={(event) => setStatus(event.target.value)}>
+            <option value="">All statuses</option>
+            {Object.entries(statusLabels).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+          </Select>
+          <Input aria-label="Attack type" placeholder="Attack type" className="w-auto" maxLength={100}
+            value={attackType} onChange={(event) => setAttackType(event.target.value)} />
+        </>}
         <span className="text-sm text-muted-foreground">
-          {filteredAlerts.length} result(s)
+          {portal ? resultCount : filteredAlerts.length} result(s)
         </span>
       </div>
 
@@ -542,6 +525,11 @@ export default function Alerts() {
             )}
           </TableBody>
         </Table>
+        {portal && lastPage > 0 && <nav aria-label="Alert pages" className="flex items-center justify-end gap-3 p-4">
+          <Button size="sm" variant="outline" disabled={page === 0} onClick={() => setPage(page - 1)}>Previous</Button>
+          <span className="text-sm">Page {page + 1} of {lastPage + 1}</span>
+          <Button size="sm" variant="outline" disabled={page >= lastPage} onClick={() => setPage(page + 1)}>Next</Button>
+        </nav>}
       </Card>
 
       {selectedAlert && (

@@ -4,14 +4,15 @@ import json
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
-from sqlalchemy import func, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
-from app.core.security import _bearer_token, _user_from_access_token, get_current_user
+from app.core.security import _bearer_token, _user_from_access_token, get_access_session_id, get_current_user, get_session_started
 from app.db.postgres import SessionLocal, get_db
 from app.ml.models.user import User, UserRole
 from app.models.notification import Notification
+from app.models.user_session import UserSession
 from app.services.notifications import reconcile_batches
 
 router = APIRouter(prefix="/notifications", tags=["Notifications"])
@@ -44,21 +45,31 @@ def _page(db: Session, user_id: int, before: int | None = None) -> dict:
     }
 
 
-def _snapshot(db: Session, user_id: int) -> dict:
+def _snapshot(db: Session, user_id: int, token: str) -> dict:
+    session_id = get_access_session_id(token)
+    session = db.get(UserSession, session_id) if session_id else None
+    started = session.created_at.replace(tzinfo=timezone.utc) if session else get_session_started(token)
     reconcile_batches(db, user_id)
     unread = Notification.user_id == user_id, Notification.read_at.is_(None)
-    popup = db.scalar(select(Notification).where(*unread, Notification.dismissed_at.is_(None))
-                      .order_by((Notification.severity == "critical").desc().nullslast(), Notification.id).limit(1))
+    recent_security = and_(
+        Notification.category == "Security", Notification.kind.in_(("alert", "resolved")),
+        ~Notification.event_key.like("batch:%"),
+    )
+    eligible = or_(recent_security, Notification.popup_session_id == session_id) if session_id else recent_security
+    popups = db.scalars(select(Notification).where(
+        *unread, Notification.dismissed_at.is_(None), Notification.created_at >= started, eligible,
+    ).order_by((Notification.severity == "critical").desc().nullslast(), Notification.id).limit(PAGE_SIZE)).all()
     return {
         **_page(db, user_id),
         "unread_count": db.scalar(select(func.count()).select_from(Notification).where(*unread)),
-        "popup": _item(popup) if popup else None,
+        "popups": [_item(popup) for popup in popups],
     }
 
 
 @router.get("")
-def feed(before: int | None = Query(None, gt=0), user: User = Depends(_user_portal), db: Session = Depends(get_db)):
-    return _snapshot(db, user.id) if before is None else _page(db, user.id, before)
+def feed(before: int | None = Query(None, gt=0), user: User = Depends(_user_portal),
+         db: Session = Depends(get_db), token: str = Depends(_bearer_token)):
+    return _snapshot(db, user.id, token) if before is None else _page(db, user.id, before)
 
 
 @router.get("/events")
@@ -68,7 +79,7 @@ def events(token: str = Depends(_bearer_token), _: User = Depends(_user_portal),
     def snapshot() -> dict:
         with SessionLocal() as session:
             user = _user_portal(_user_from_access_token(token, session))
-            return _snapshot(session, user.id)
+            return _snapshot(session, user.id, token)
 
     async def stream():
         previous = ""

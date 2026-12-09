@@ -5,12 +5,14 @@ import threading
 from datetime import datetime, timedelta
 
 from sqlalchemy import or_, select, text
+from sqlalchemy.dialects.postgresql import insert
 
 from app.db.postgres import SessionLocal
 from app.graph import graph_client, graph_schema, graph_sync_service
 from app.models.alert import Alert
 from app.models.graph_sync_outbox import GraphSyncOutbox
 from app.models.log_entry import LogEntry
+from app.models.upload import Upload
 
 logger = logging.getLogger("siem.graph")
 _stop = threading.Event()
@@ -27,8 +29,15 @@ def _claim_one() -> tuple[int, int] | None:
     try:
         now = datetime.utcnow()
         stale = now - timedelta(seconds=STALE_LOCK_SECONDS)
+        # User uploads commit in chunks. Wait for the final successful commit so
+        # a later parse failure cannot leave Neo4j nodes for rolled-back uploads.
+        uncommitted_upload = (
+            select(LogEntry.id).join(Upload, Upload.id == LogEntry.upload_id)
+            .where(LogEntry.id == GraphSyncOutbox.log_id, Upload.session_id.isnot(None),
+                   Upload.status != "completed").exists()
+        )
         row = db.execute(
-            select(GraphSyncOutbox)
+            select(GraphSyncOutbox).where(~uncommitted_upload)
             .where(or_(
                 ((GraphSyncOutbox.status.in_(("queued", "retry"))) &
                  (GraphSyncOutbox.next_attempt_at <= now)),
@@ -66,10 +75,13 @@ def _process(outbox_id: int, generation: int) -> None:
         if deletion is None:
             return
         lock_graph_projection(db, exclusive=deletion)
+        # Serialize writes to the same projection, including stale-claim recovery.
+        db.execute(text("SELECT pg_advisory_xact_lock(18430, :id)"), {"id": outbox_id})
         row = db.get(GraphSyncOutbox, outbox_id)
         if row is None or row.status != "processing" or row.generation != generation:
             return
         attempts = row.attempts
+        claimed_at = row.locked_at
         error = None
         try:
             if row.deletion is not None:
@@ -77,13 +89,14 @@ def _process(outbox_id: int, generation: int) -> None:
             else:
                 log = db.get(LogEntry, row.log_id)
                 alert = db.get(Alert, row.alert_id) if row.alert_id is not None else None
+                upload = db.get(Upload, log.upload_id) if log and log.upload_id else None
                 if log is None or (row.alert_id is not None and alert is None):
                     synced = False
                     error = "PostgreSQL source record no longer exists."
                 elif alert is None:
-                    synced = graph_sync_service.sync_event_to_graph(log)
+                    synced = graph_sync_service.sync_event_to_graph(log, upload)
                 else:
-                    synced = graph_sync_service.sync_alert_to_graph(alert, log)
+                    synced = graph_sync_service.sync_alert_to_graph(alert, log, upload)
             if not synced and error is None:
                 error = "Neo4j write failed or Neo4j is unavailable."
         except Exception as exc:
@@ -93,7 +106,7 @@ def _process(outbox_id: int, generation: int) -> None:
 
         row = db.scalar(select(GraphSyncOutbox).where(GraphSyncOutbox.id == outbox_id)
                         .execution_options(populate_existing=True).with_for_update())
-        if row is None:
+        if row is None or row.locked_at != claimed_at:
             return
         row.locked_at = None
         if row.generation != generation:
@@ -153,31 +166,16 @@ def notify() -> None:
     _wake.set()
 
 
-def enqueue(alert_id: int) -> None:
-    """Durably schedule an alert refresh after its PostgreSQL update commits."""
-    db = SessionLocal()
-    try:
-        alert = db.get(Alert, alert_id)
-        if alert is None:
-            return
-        key = f"alert:{alert_id}"
-        row = db.execute(select(GraphSyncOutbox).where(GraphSyncOutbox.sync_key == key)
-                         .with_for_update()).scalar_one_or_none()
-        if row is None:
-            db.add(GraphSyncOutbox(sync_key=key, log_id=alert.log_id, alert_id=alert_id))
-        else:
-            row.status = "queued"
-            row.generation += 1
-            row.next_attempt_at = datetime.utcnow()
-            row.locked_at = None
-            row.last_error = None
-        db.commit()
-    except Exception:
-        db.rollback()
-        logger.exception("Could not enqueue graph sync for alert_id=%s", alert_id)
-    finally:
-        db.close()
-    _wake.set()
+def enqueue(db, alert: Alert) -> None:
+    """Schedule projection in the same transaction as the alert update."""
+    job = insert(GraphSyncOutbox).values(
+        sync_key=f"alert:{alert.id}", log_id=alert.log_id, alert_id=alert.id,
+    )
+    db.execute(job.on_conflict_do_update(
+        index_elements=[GraphSyncOutbox.sync_key],
+        set_=dict(status="queued", generation=GraphSyncOutbox.generation + 1,
+                  next_attempt_at=datetime.utcnow(), locked_at=None, last_error=None),
+    ))
 
 
 def stop() -> None:

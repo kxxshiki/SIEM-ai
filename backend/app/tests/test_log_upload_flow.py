@@ -157,6 +157,14 @@ def test_real_log_upload_flows_through_detection_and_projection_outbox(client, m
     assert visible_alerts["alerts"][0]["rule_name"] == "signature_match"
     assert visible_alerts["alerts"][0]["severity"] == "high"
 
+    params = {"timeline": "session", "severity": "HIGH",
+              "attack_type": visible_alerts["alerts"][0]["alert_type"],
+              "status": visible_alerts["alerts"][0]["status"], "search": "auth.json", "limit": 1}
+    assert client.get("/api/v1/alerts", params=params, headers=headers).json()["total"] == 1
+    paged = client.get("/api/v1/alerts", params={**params, "skip": 1}, headers=headers).json()
+    assert paged["total"] == 1 and paged["alerts"] == []
+    assert client.get("/api/v1/alerts", params={**params, "search": "auth%.json"}, headers=headers).json()["total"] == 0
+
     duplicate = client.post(
         "/api/v1/logs/upload",
         headers=headers,
@@ -204,7 +212,11 @@ def _verify_live_projection(client, monkeypatch, owner, other):
     finally:
         monkeypatch.setattr(settings, "NEO4J_URI", uri)
         graph_client.close_driver()
-    assert graph_client.check_connectivity(force=True)
+    from time import monotonic, sleep
+    deadline = monotonic() + 60
+    while not graph_client.check_connectivity(force=True):
+        assert monotonic() < deadline, graph_client.status(probe=False)["message"]
+        sleep(1)
 
     # Exercise the actual Cypher and worker in a dedicated test database. Keep
     # graph writes in an explicit transaction so failures also roll them back.
@@ -238,6 +250,10 @@ def _verify_live_projection(client, monkeypatch, owner, other):
                 body = client.get("/api/v1/graph/visualization", headers=owner).json()
                 assert sum("Event" in node["labels"] for node in body["nodes"]) == 2
                 assert sum("Alert" in node["labels"] for node in body["nodes"]) == 1
+                historical = client.get("/api/v1/graph/visualization?timeline=all", headers=owner).json()
+                assert {node["id"] for node in historical["nodes"]} == {node["id"] for node in body["nodes"]}
+                for row in tx.run("MATCH (e:Event) RETURN e.owner_id AS owner, e.session_id AS sid, e.upload_id AS upload"):
+                    assert row["owner"] is not None and row["sid"] and row["upload"] is not None
                 edges = {(edge["source"], edge["target"], edge["type"]) for edge in body["edges"]}
                 assert len(edges) == len(body["edges"])
                 assert client.get("/api/v1/graph/visualization", headers=other).json()["nodes"] == []

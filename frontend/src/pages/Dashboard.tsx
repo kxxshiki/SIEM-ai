@@ -14,7 +14,7 @@ import EmptyDashboard from "@/components/EmptyDashboard";
 import StatCard from "@/components/StatCard";
 import { statusLabel } from "@/components/StatusBadge";
 import { Button } from "@/components/ui/button";
-import { Select } from "@/components/ui/select";
+import { TimelineFilter, usePortalTimeline } from "@/context/PortalTimeline";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { useAuth } from "@/context/AuthContext";
 import AdminDashboard from "@/pages/AdminDashboard";
@@ -58,30 +58,21 @@ export default function Dashboard() {
 
 function UserDashboard() {
   const chart = useChartTheme();
-  const [rangeDays, setRangeDays] = useState(7);
-  const { data, error, refresh, mutate } = useCachedQuery<DashboardSummary>(
-    `dashboard-summary-${rangeDays}`,
-    () => api.get<DashboardSummary>("/dashboard/summary", { params: { days: rangeDays } }).then((r) => r.data),
-    { pollMs: 10000 }
+  const { scopeKey, selection, ready } = usePortalTimeline();
+  const { data, error, refetch } = useCachedQuery<DashboardSummary>(
+    `${scopeKey}:dashboard`,
+    (refresh) => api.get<DashboardSummary>("/dashboard/summary", { params: { ...selection, refresh } }).then((r) => r.data),
+    { enabled: ready, pollMs: 2500, staleMs: 1000 },
   );
   const [refreshing, setRefreshing] = useState(false);
-
-  // The Refresh button asks the server to skip its cache
-  const forceRefresh = async () => {
+  async function forceRefresh() {
     setRefreshing(true);
-    try {
-      const res = await api.get<DashboardSummary>("/dashboard/summary", { params: { refresh: true, days: rangeDays } });
-      mutate(() => res.data);
-    } catch {
-      /* the next automatic refresh will show the problem */
-    } finally {
-      setRefreshing(false);
-    }
-  };
+    try { await refetch(); } finally { setRefreshing(false); }
+  }
 
-  // Before the first answer: dashes only, never numbers. After it: empty state or real data.
-  if (!data) return <EmptyDashboard state={error ? "failed" : "checking"} onRetry={() => void refresh()} />;
-  if (!data.has_data) return <EmptyDashboard state="empty" />;
+  if (!data) return <EmptyDashboard state={error ? "failed" : "checking"} onRetry={() => void refetch()}
+    controls={<TimelineFilter />} />;
+  if (!data.has_data) return <EmptyDashboard state="empty" timeline={selection.timeline} controls={<TimelineFilter />} />;
 
   const statusData = data.status_breakdown.map((s) => ({
     key: s.name,
@@ -97,14 +88,7 @@ function UserDashboard() {
           <h1 className="text-2xl font-bold tracking-tight">Security Dashboard</h1>
         </div>
         <div className="flex items-center gap-3">
-          <label className="flex items-center gap-2 text-xs font-medium text-foreground">
-            Chart range
-            <Select aria-label="Chart range" value={String(rangeDays)} onChange={(event) => setRangeDays(Number(event.target.value))} className="w-auto">
-              <option value="7">7 days</option>
-              <option value="30">30 days</option>
-              <option value="90">90 days</option>
-            </Select>
-          </label>
+          <TimelineFilter />
           <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
             <Activity size={12} /> Updated {parseServerDate(data.generated_at).toLocaleTimeString()}
           </span>
@@ -138,7 +122,7 @@ function UserDashboard() {
         <ChartCard
           className="lg:col-span-2"
           title="Threat trend"
-          subtitle={`Alerts created per day, last ${rangeDays} days`}
+          subtitle="Alerts by ingestion date (UTC)"
           empty={data.threat_trend.every((d) => d.count === 0)}
         >
           <ResponsiveContainer width="100%" height="100%">
@@ -171,7 +155,7 @@ function UserDashboard() {
       <div className="grid gap-4 lg:grid-cols-2">
         <ChartCard
           title="Log volume"
-          subtitle={`Logs ingested per day, last ${rangeDays} days`}
+          subtitle="Logs by ingestion date (UTC)"
           empty={data.log_volume.every((d) => d.count === 0)}
         >
           <ResponsiveContainer width="100%" height="100%">

@@ -19,11 +19,11 @@ SPAM = re.compile(r"\bspam\b", re.IGNORECASE)
 
 def record(db: Session, user_id: int, key: str, kind: str, title: str, description: str,
            destination: str, action: str, *, category: str = "System", severity: str | None = None,
-           timestamp: datetime | None = None) -> None:
+           timestamp: datetime | None = None, popup_session_id: str | None = None) -> None:
     db.execute(insert(Notification).values(
         user_id=user_id, event_key=key, kind=kind, title=title, description=description,
         destination=destination, action=action, severity=severity, category=category,
-        created_at=timestamp or datetime.now(timezone.utc),
+        popup_session_id=popup_session_id, created_at=timestamp or datetime.now(timezone.utc),
     ).on_conflict_do_nothing(index_elements=["user_id", "event_key"]))
 
 
@@ -46,7 +46,7 @@ def register_batch(db: Session, user: User, upload_ids: list[int], rejected: int
 
 
 def record_alert_event(db: Session, alert: Alert, key: str, kind: str, title: str, description: str) -> None:
-    owner = db.scalar(select(User.id).join(Upload, Upload.username == User.username)
+    owner = db.scalar(select(User.id).join(Upload, Upload.owner_id == User.id)
                       .where(Upload.id == alert.upload_id, User.role == UserRole.user))
     if owner is not None:
         record(db, owner, f"alert:{alert.id}:{key}", kind, title, description,
@@ -54,17 +54,20 @@ def record_alert_event(db: Session, alert: Alert, key: str, kind: str, title: st
 
 
 def _reconcile_batch(db: Session, batch: NotificationBatch) -> None:
-    uploads = db.execute(select(Upload.id, Upload.status, Upload.logs_parsed, Upload.logs_failed)
+    uploads = db.execute(select(Upload.id, Upload.status, Upload.logs_parsed, Upload.logs_failed, Upload.session_id)
                          .where(Upload.id.in_(batch.upload_ids))).all()
     if any(upload.status in {"queued", "processing"} for upload in uploads):
         return
     key = f"batch:{batch.id}"
     completed = [upload for upload in uploads if upload.status == "completed"]
+    sessions = {upload.session_id for upload in completed}
+    popup_session = next(iter(sessions)) if len(sessions) == 1 else None
     if not batch.analysis_done:
         if completed:
             logs = sum(upload.logs_parsed for upload in completed)
             record(db, batch.user_id, f"{key}:analysis", "upload", "Log analysis completed",
-                   f"{logs:,} log records processed across {len(completed)} file(s).", UPLOADS, "View uploads")
+                   f"{logs:,} log records processed across {len(completed)} file(s).", UPLOADS, "View uploads",
+                   popup_session_id=popup_session)
         failed = sum(upload.status == "failed" for upload in uploads)
         partial = sum(upload.logs_failed for upload in completed)
         if failed or partial:
@@ -88,7 +91,7 @@ def _reconcile_batch(db: Session, batch: NotificationBatch) -> None:
                 alert_id = min(row[3] for row in matches)
                 record(db, batch.user_id, f"{key}:{slug}", "alert", title,
                        f"Analysis identified {count:,} matching alert(s) in this batch.",
-                       f"/alerts?alert={alert_id}", "View alerts", category="Security", severity=severity)
+                       f"/alerts?alert={alert_id}", "View alerts", category="Security", severity=severity, popup_session_id=popup_session)
         batch.analysis_done = True
 
     total, pending, synced_at = db.execute(

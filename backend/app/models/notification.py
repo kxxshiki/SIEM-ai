@@ -23,6 +23,7 @@ class Notification(Base):
     destination = Column(String(200), nullable=False)
     action = Column(String(50), nullable=False)
     created_at = Column(DateTime(timezone=True), nullable=False, default=lambda: datetime.now(timezone.utc))
+    popup_session_id = Column(String(64), nullable=True)
     read_at = Column(DateTime(timezone=True), nullable=True)
     dismissed_at = Column(DateTime(timezone=True), nullable=True)
 

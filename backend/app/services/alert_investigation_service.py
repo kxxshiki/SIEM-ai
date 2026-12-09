@@ -15,6 +15,7 @@ from typing import Dict, Any
 from sqlalchemy import update, func, select
 from sqlalchemy.orm import Session
 
+from app.core import ttl_cache
 from app.db.postgres import SessionLocal
 from app.services import graph_sync_worker
 from app.models.alert import Alert
@@ -294,9 +295,12 @@ def investigate_alert(
         if new_status == "RESOLVED":
             alert.resolved_at = datetime.utcnow()
 
+        graph_sync_worker.enqueue(db, alert)
         db.commit()
+        graph_sync_worker.notify()
+        ttl_cache.invalidate_prefix("summary:")
+        ttl_cache.invalidate_prefix("alerts-count:")
         db.refresh(alert)
-        graph_sync_worker.enqueue(alert_id)
 
         logger.debug(
             "Alert %s investigated -> %s "

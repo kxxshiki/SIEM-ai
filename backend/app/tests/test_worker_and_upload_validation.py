@@ -5,13 +5,14 @@ import pytest
 from app.db.postgres import SessionLocal
 from app.models.graph_sync_outbox import GraphSyncOutbox
 from app.models.log_entry import LogEntry
+from app.models.upload import Upload
 from app.services import graph_sync_worker as worker
 from app.tests.helpers import GOOD_PW, bearer, login, make_user
 
 
-def _queued_event():
+def _queued_event(upload_id=None):
     with SessionLocal() as db:
-        event = LogEntry(event_type="login_success", raw_log="Accepted publickey")
+        event = LogEntry(event_type="login_success", raw_log="Accepted publickey", upload_id=upload_id)
         db.add(event)
         db.flush()
         job = GraphSyncOutbox(sync_key=f"log:{event.id}", log_id=event.id)
@@ -23,7 +24,7 @@ def _queued_event():
 def test_worker_retries_an_empty_exception_and_recovers(monkeypatch):
     outbox_id = _queued_event()
 
-    def disconnected(_):
+    def disconnected(_, upload):
         raise OSError()
 
     monkeypatch.setattr(worker.graph_sync_service, "sync_event_to_graph", disconnected)
@@ -37,7 +38,7 @@ def test_worker_retries_an_empty_exception_and_recovers(monkeypatch):
         row.next_attempt_at = datetime.utcnow() - timedelta(seconds=1)
         db.commit()
 
-    monkeypatch.setattr(worker.graph_sync_service, "sync_event_to_graph", lambda _: True)
+    monkeypatch.setattr(worker.graph_sync_service, "sync_event_to_graph", lambda _, upload: True)
     worker._process(*worker._claim_one())
     with SessionLocal() as db:
         row = db.get(GraphSyncOutbox, outbox_id)
@@ -49,7 +50,7 @@ def test_worker_retries_an_empty_exception_and_recovers(monkeypatch):
 def test_worker_requeues_a_newer_generation_written_during_projection(monkeypatch):
     outbox_id = _queued_event()
 
-    def project(_):
+    def project(_, upload):
         with SessionLocal() as db:
             db.get(GraphSyncOutbox, outbox_id).generation += 1
             db.commit()
@@ -60,6 +61,29 @@ def test_worker_requeues_a_newer_generation_written_during_projection(monkeypatc
     with SessionLocal() as db:
         row = db.get(GraphSyncOutbox, outbox_id)
         assert (row.status, row.generation, row.synced_at) == ("queued", 2, None)
+
+
+def test_projection_waits_for_user_upload_completion(monkeypatch):
+    with SessionLocal() as db:
+        upload = Upload(username="portal-user", session_id="test-session", status="processing")
+        db.add(upload)
+        db.commit()
+        upload_id = upload.id
+
+    outbox_id = _queued_event(upload_id)
+    assert worker._claim_one() is None
+    with SessionLocal() as db:
+        db.get(Upload, upload_id).status = "completed"
+        db.commit()
+
+    writes = []
+    monkeypatch.setattr(worker.graph_sync_service, "sync_event_to_graph",
+                        lambda log, upload: writes.append((log.upload_id, upload.session_id)) or True)
+    claimed = worker._claim_one()
+    assert claimed[0] == outbox_id
+    worker._process(*claimed)
+    worker._process(*claimed)
+    assert writes == [(upload_id, "test-session")]
 
 
 @pytest.mark.parametrize("filename, content, message", [

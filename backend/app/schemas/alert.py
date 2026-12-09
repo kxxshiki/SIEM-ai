@@ -67,3 +67,7 @@ class AlertOut(BaseModel):
 class AlertListResponse(BaseModel):
     total: int
     alerts: List[AlertOut]
+
+
+class TimelineAlertListResponse(AlertListResponse):
+    counts: dict[str, int] | None = None

@@ -11,6 +11,7 @@ import ProfileDropdown from "@/components/layout/ProfileDropdown";
 import SpamAlertNotice, { useSpamAlerts } from "@/components/SpamAlertNotice";
 import NotificationPopup from "@/components/NotificationPopup";
 import { NotificationProvider, useNotifications } from "@/context/NotificationContext";
+import { PortalTimelineProvider, portalSessionKey } from "@/context/PortalTimeline";
 import { useAuth } from "@/context/AuthContext";
 import { cn } from "@/lib/utils";
 import { portalPreloads, preloadAIAnalysis, preloadReports } from "@/lib/prefetch";
@@ -48,11 +49,11 @@ const STAFF_NAV_ITEMS: NavItem[] = [
 
 export default function AppLayout() {
   const { user } = useAuth();
-  return (
-    <NotificationProvider key={`${user?.role}:${user?.username}`} enabled={user?.role === "user"}>
-      <PortalLayout />
-    </NotificationProvider>
-  );
+  if (user?.role !== "user") return <NotificationProvider enabled={false}><PortalLayout /></NotificationProvider>;
+  const session = portalSessionKey();
+  return <PortalTimelineProvider key={session} session={session}>
+    <NotificationProvider key={session} enabled session={session}><PortalLayout /></NotificationProvider>
+  </PortalTimelineProvider>;
 }
 
 function PortalLayout() {

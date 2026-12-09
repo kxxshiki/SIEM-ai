@@ -3,7 +3,7 @@ import logging
 import os
 import tempfile
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from uuid import uuid4
 from pathlib import Path, PurePath
 from typing import Annotated, Any, Dict, List
@@ -27,7 +27,8 @@ from sqlalchemy.orm import Session
 from app.api.deps import get_db, get_current_user
 from app.config import settings
 from app.core import ttl_cache
-from app.core.scope import DataScope, get_data_scope
+from app.core.scope import DataScope, Timeline, get_data_scope, timeline_filters, upload_owner
+from app.core.security import get_access_session_id, get_session_started
 from app.core.security import require_admin
 from app.core.time_range import TimeRange, range_start
 from app.models.log_entry import LogEntry
@@ -35,7 +36,7 @@ from app.models.alert import Alert
 from app.models.upload import Upload, UploadFingerprint
 from app.models.graph_sync_outbox import GraphSyncOutbox
 from app.ml.models.audit_log import AuditLog
-from app.ml.models.user import User
+from app.ml.models.user import User, UserRole
 from app.schemas.log import LogListResponse, UploadHistoryItem
 from app.services.log_parser_service import parse_file_content
 from app.services.log_processing_service import MAX_FILES_PER_BATCH
@@ -90,7 +91,6 @@ def _process_normalized_events(
                 db_batch,
             )
             log_ids = [row[0] for row in result]
-            saved += len(log_ids)
             db.add_all([
                 GraphSyncOutbox(sync_key=f"log:{log_id}", log_id=log_id)
                 for log_id in log_ids
@@ -125,9 +125,9 @@ def _process_normalized_events(
                     GraphSyncOutbox(sync_key=f"alert:{alert_id}", log_id=log_id, alert_id=alert_id)
                     for alert_id, log_id in alert_rows
                 ])
-                alerts_created += len(new_alert_ids)
-
             db.commit()
+            saved += len(log_ids)
+            alerts_created += len(new_alert_ids)
 
             for start in range(0, len(new_alert_ids), INVESTIGATION_BATCH_SIZE):
                 background_tasks.add_task(
@@ -154,7 +154,8 @@ def _claim_upload(db: Session, user_id: int, upload: Upload, digest: str) -> boo
     return db.execute(_fingerprint_claim(fingerprint)).scalar_one_or_none() is not None
 
 
-def _fingerprint_claim(fingerprint, retry_failed: bool = True):
+def _fingerprint_claim(fingerprint, retry_failed: bool = True,
+                   session_id: str | None = None):
     if not retry_failed:
         return fingerprint.on_conflict_do_nothing().returning(UploadFingerprint.upload_id)
     return fingerprint.on_conflict_do_update(
@@ -187,14 +188,16 @@ def queue_log_batch(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
     retry_failed: Annotated[bool, Form()] = True,
+    session_id: str | None = Depends(get_access_session_id),
 ):
     """Accept up to 20 files in one request and process them in the background."""
     if not 1 <= len(files) <= MAX_FILES_PER_BATCH:
         raise HTTPException(400, f"Select between 1 and {MAX_FILES_PER_BATCH} files.")
-    return {"file_results": _queue_uploads(files, db, user, background_tasks, retry_failed)}
+    return {"file_results": _queue_uploads(files, db, user, background_tasks, retry_failed, session_id)}
 
 
-def _queue_uploads(files: list[UploadFile], db: Session, user: User, background_tasks: BackgroundTasks, retry_failed: bool = True):
+def _queue_uploads(files: list[UploadFile], db: Session, user: User, background_tasks: BackgroundTasks, retry_failed: bool = True,
+                   session_id: str | None = None):
     started = time.perf_counter()
     staging_dir = Path(settings.UPLOAD_STAGING_DIR).resolve()
     cleanup_paths: set[str] = set()
@@ -202,6 +205,7 @@ def _queue_uploads(files: list[UploadFile], db: Session, user: User, background_
     results: list[dict[str, Any]] = []
     jobs = []
     owner = user.username
+    session_id = session_id if user.role == UserRole.user else None
     bytes_read = 0
     fingerprint_results = []
 
@@ -238,7 +242,8 @@ def _queue_uploads(files: list[UploadFile], db: Session, user: User, background_
             key = (PurePath(filename).suffix.lower(), digest.hexdigest())
             fingerprint_results.append((key, result))
             if key not in candidates:
-                candidates[key] = (result, dict(username=owner, filename=filename, size_bytes=size,
+                candidates[key] = (result, dict(username=owner, owner_id=user.id, session_id=session_id,
+                                                filename=filename, size_bytes=size,
                                                 status="queued", staging_path=path))
 
         if candidates:
@@ -307,8 +312,10 @@ async def upload_logs(
     ] = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    session_id: str | None = Depends(get_access_session_id),
 ):
     """Upload one or multiple log files."""
+    session_id = session_id if current_user.role == UserRole.user else None
     files = [*(files or []), *([single_file] if single_file is not None else [])]
     if not files:
         raise HTTPException(
@@ -334,7 +341,7 @@ async def upload_logs(
         try:
             if not filename.lower().endswith(ALLOWED_EXTENSIONS):
                 upload = Upload(
-                    username=current_user.username,
+                    username=current_user.username, owner_id=current_user.id, session_id=session_id,
                     filename=filename,
                     size_bytes=uploaded_file.size,
                     status="failed",
@@ -361,7 +368,7 @@ async def upload_logs(
 
             content_bytes = await uploaded_file.read()
             upload = Upload(
-                username=current_user.username,
+                username=current_user.username, owner_id=current_user.id, session_id=session_id,
                 filename=filename,
                 size_bytes=len(content_bytes),
                 status="processing",
@@ -568,6 +575,8 @@ async def upload_logs(
         item["upload_id"] for item in file_results if item.get("upload_id") and item["status"] != "duplicate"
     ], sum(item["status"] != "duplicate" and not item.get("upload_id") for item in file_results), finished=True)
     db.commit()
+    if total_saved:
+        graph_sync_worker.notify()
 
     if total_saved == 0 and not any(item["status"] == "duplicate" for item in file_results):
         raise HTTPException(
@@ -636,11 +645,18 @@ def list_uploads(
     time_range: TimeRange = "all",
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    timeline: Timeline | None = None,
+    date_from: date | None = None,
+    date_to: date | None = None,
+    session_started: datetime = Depends(get_session_started),
+    session_id: str | None = Depends(get_access_session_id),
 ):
     query = db.query(Upload)
     role = getattr(current_user.role, "value", current_user.role)
     if role not in {"admin", "analyst"}:
-        query = query.filter(Upload.username == current_user.username)
+        query = query.filter(upload_owner(current_user))
+        if timeline:
+            query = query.filter(*timeline_filters(timeline, date_from, date_to, session_started, session_id))
     start = range_start(time_range)
     if start:
         query = query.filter(Upload.created_at >= start)
@@ -722,7 +738,7 @@ def delete_upload(
     graph_sync_worker.lock_graph_projection(db, exclusive=True)
     upload = db.scalar(select(Upload).where(Upload.id == upload_id).with_for_update())
     role = getattr(current_user.role, "value", current_user.role)
-    if upload is None or (role != "admin" and upload.username != current_user.username):
+    if upload is None or (role != "admin" and not db.scalar(select(Upload.id).where(Upload.id == upload_id, upload_owner(current_user)))):
         raise HTTPException(status_code=404, detail="Upload not found")
     if upload.status in {"queued", "processing"}:
         raise HTTPException(status_code=409, detail="Upload is still processing")

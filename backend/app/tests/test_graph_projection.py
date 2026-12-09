@@ -40,6 +40,7 @@ def test_event_projection_uses_postgres_id_and_merges_entities(monkeypatch):
     monkeypatch.setattr(graph_client, "run_write", write)
     log = SimpleNamespace(
         id=42,
+        upload_id=17,
         event_type="authentication_failure",
         severity="high",
         timestamp=None,
@@ -55,3 +56,4 @@ def test_event_projection_uses_postgres_id_and_merges_entities(monkeypatch):
     assert "MERGE (u:User {username: $username})" in captured["query"]
     assert "SET d:Host" in captured["query"]
     assert captured["params"]["log_id"] == 42
+    assert captured["params"]["source"]["upload_id"] == 17

@@ -1,14 +1,17 @@
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
+from hashlib import sha256
+from typing import Literal
 from typing import List, Optional
 
-from fastapi import Depends
-from sqlalchemy import select
+from fastapi import Depends, HTTPException
+from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.core.security import get_current_user, get_session_started
+from app.core.security import get_access_session_id, get_current_user, get_session_started
 from app.db.postgres import get_db
+from app.ml.models.audit_log import AuditLog
 from app.ml.models.user import User
 from app.models.upload import Upload
 
@@ -28,6 +31,17 @@ class DataScope:
     @property
     def is_empty(self) -> bool:
         return self.upload_ids is not None and len(self.upload_ids) == 0
+
+
+def upload_owner(user: User):
+    renamed_after_upload = select(AuditLog.id).where(
+        AuditLog.action == "username_changed", AuditLog.target == user.username,
+        AuditLog.timestamp > Upload.created_at,
+    ).exists()
+    return or_(Upload.owner_id == user.id, and_(
+        Upload.owner_id.is_(None), Upload.username == user.username,
+        Upload.created_at >= user.created_at, ~renamed_after_upload,
+    ))
 
 
 def get_data_scope(
@@ -77,7 +91,7 @@ def get_data_scope(
         Upload.logs_parsed,
         Upload.alerts_created,
     ).where(
-        Upload.username == user.username,
+        upload_owner(user),
         Upload.status != "deleting",
     )
 
@@ -98,3 +112,51 @@ def get_data_scope(
         alerts=total_alerts,
         key=f"{mode}:{user.id}:{','.join(map(str, upload_ids))}",
     )
+
+
+Timeline = Literal["session", "24h", "7d", "30d", "all", "custom"]
+
+
+def get_timeline_scope(
+    timeline: Timeline = "session",
+    date_from: date | None = None,
+    date_to: date | None = None,
+    user: User = Depends(get_current_user),
+    started: datetime = Depends(get_session_started),
+    session_id: str | None = Depends(get_access_session_id),
+    db: Session = Depends(get_db),
+) -> DataScope:
+    """Filter by ingestion time (UTC), using the same uploads for every portal view."""
+    if user.role in {"admin", "analyst"}:
+        return get_data_scope(user, started, db)
+
+    query = select(Upload.id, Upload.logs_parsed, Upload.alerts_created).where(
+        upload_owner(user), Upload.status == "completed",
+        *timeline_filters(timeline, date_from, date_to, started, session_id),
+    )
+    rows = db.execute(query.order_by(Upload.id)).all()
+    ids = [row.id for row in rows]
+    signature = sha256(repr((session_id or started, timeline, date_from, date_to, rows)).encode()).hexdigest()
+    return DataScope(timeline, ids, sum(row.logs_parsed or 0 for row in rows),
+                     sum(row.alerts_created or 0 for row in rows), f"portal:{user.id}:{signature}")
+
+
+def timeline_filters(
+    timeline: Timeline, date_from: date | None, date_to: date | None,
+    started: datetime, session_id: str | None,
+):
+    if timeline == "session":
+        if session_id:
+            return (Upload.session_id == session_id,)
+        return (Upload.session_id.is_(None), Upload.created_at >= started.astimezone(timezone.utc).replace(tzinfo=None))
+    if timeline == "custom":
+        if not date_from or not date_to or date_to < date_from:
+            raise HTTPException(422, "Select a valid start and end date.")
+        return (
+            Upload.created_at >= datetime.combine(date_from, datetime.min.time()),
+            Upload.created_at <= datetime.combine(date_to, datetime.max.time()),
+        )
+    if timeline == "all":
+        return ()
+    days = {"24h": 1, "7d": 7, "30d": 30}[timeline]
+    return (Upload.created_at >= datetime.utcnow() - timedelta(days=days),)
