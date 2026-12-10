@@ -7,7 +7,7 @@ import { api, getErrorMessage } from "@/lib/api";
 import type { AdminLogSummary, LogEntry, LogListResponse, UploadHistoryItem } from "@/types";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
-import { clearQueryCache, useCachedQuery } from "@/lib/queryCache";
+import { invalidateCachedQueries, useCachedQuery } from "@/lib/queryCache";
 import { enqueueUploads, forgetUploadResults, reconcileUploadResults, useUploadQueue } from "@/lib/uploadQueue";
 import { TimeRangeSelect, timeRangeLabels, type TimeRange } from "@/components/TimeRangeSelect";
 import UploadTransferList from "./UploadTransferList";
@@ -119,7 +119,8 @@ export default function AdminLogManagement() {
     if (!uploadsQuery.data) return;
     const active = uploadsQuery.data.some(isInProgress);
     if (hadActiveUploads.current && !active) {
-      clearQueryCache();
+      invalidateCachedQueries("admin-", true);
+      invalidateCachedQueries("staff:alerts", true);
       setRevision((value) => value + 1);
     }
     hadActiveUploads.current = active;
@@ -231,7 +232,8 @@ export default function AdminLogManagement() {
       forgetUploadResults(ids);
       if (selectedLog?.upload_id && ids.has(selectedLog.upload_id)) setSelectedLog(null);
       if (ids.size) {
-        clearQueryCache();
+        invalidateCachedQueries("admin-", true);
+        invalidateCachedQueries("staff:alerts", true);
         setPage(1);
         refresh();
       }

@@ -52,7 +52,10 @@ it("shows the dashboard's empty state from a genuine empty summary shape", async
   mocks.get.mockResolvedValue({ data: { has_data: false, total_logs: 0, total_alerts: 0 } });
   render(<Dashboard />);
   expect(await screen.findByRole("status")).toHaveTextContent("No logs uploaded yet");
-  expect(mocks.get).toHaveBeenCalledWith("/dashboard/summary", { params: { timeline: "session", refresh: false } });
+  expect(mocks.get).toHaveBeenCalledWith("/dashboard/summary", expect.objectContaining({
+    params: { timeline: "session", refresh: false },
+    signal: expect.any(AbortSignal),
+  }));
   expect(screen.getAllByText("No data yet").length).toBeGreaterThan(0);
 });
 
@@ -176,6 +179,29 @@ it("sends 20 user files in one multipart request and shows the batch results", a
   expect(await screen.findByText(/upload received/i)).toBeVisible();
   expect(mocks.post.mock.calls[0][0]).toBe("/logs/upload/batch");
   expect((mocks.post.mock.calls[0][1] as FormData).getAll("files")).toEqual(files);
+});
+
+it("shows an already processed file as a duplicate instead of inheriting its old completed status", async () => {
+  const previous = {
+    id: 24, filename: "access.log", size_bytes: 17, status: "completed",
+    logs_parsed: 12, logs_failed: 1, alerts_created: 2,
+    created_at: "2026-12-07T09:00:00Z", error_message: null,
+  };
+  mocks.get.mockImplementation(async (path: string) => ({ data: path === "/logs/uploads" ? [previous] : [] }));
+  mocks.post.mockResolvedValue({ data: { file_results: [{
+    upload_id: 24, filename: "access.log", status: "duplicate", logs_parsed: 0,
+    logs_failed: 0, alerts_created: 0, message: "This exact file is already uploaded or being processed.",
+  }] } });
+  const { container } = render(<MemoryRouter><UploadLogs /></MemoryRouter>);
+  await screen.findByText("12 logs · 1 failed lines");
+  fireEvent.change(container.querySelector("input[type=file]")!, {
+    target: { files: [new File(["Accepted publickey"], "access.log")] },
+  });
+  await userEvent.click(screen.getByRole("button", { name: "Upload" }));
+  const progress = await screen.findByRole("region", { name: "Upload progress" });
+  expect(within(progress).getByText("Already uploaded")).toBeVisible();
+  expect(within(progress).getByText("Duplicate file · no new logs or alerts created")).toBeVisible();
+  expect(within(progress).queryByText("completed")).not.toBeInTheDocument();
 });
 
 it("keeps the regular user navigation focused on their portal features", async () => {
@@ -357,9 +383,10 @@ it("filters server alerts and investigates the selected alert ID", async () => {
   const search = await screen.findByPlaceholderText(/search alert/i);
   await screen.findByRole("button", { name: "View alert 10" });
   await userEvent.type(search, "SSH");
-  await waitFor(() => expect(mocks.get).toHaveBeenCalledWith("/alerts", {
+  await waitFor(() => expect(mocks.get).toHaveBeenCalledWith("/alerts", expect.objectContaining({
     params: expect.objectContaining({ timeline: "session", search: "SSH" }),
-  }));
+    signal: expect.any(AbortSignal),
+  })));
   expect(screen.queryByRole("button", { name: "View alert 10" })).not.toBeInTheDocument();
   const row = (await screen.findByRole("button", { name: "View alert 9" })).closest("tr")!;
   await userEvent.click(within(row).getByRole("button", { name: "Investigate" }));

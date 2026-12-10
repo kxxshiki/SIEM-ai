@@ -10,6 +10,16 @@ from sqlalchemy.exc import SQLAlchemyError
 
 # Keep service output useful in local development: state changes and errors are
 # visible, while request access logs, SQL chatter, and retry polling stay quiet.
+class _UvicornLifecycleFilter(logging.Filter):
+    def filter(self, record):
+        if record.levelno >= logging.WARNING:
+            return True
+        return any(phrase in record.getMessage() for phrase in (
+            "Application startup complete", "Uvicorn running on", "Shutting down",
+            "Application shutdown complete", "Finished server process",
+        ))
+
+
 logging.basicConfig(
     level=logging.ERROR,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
@@ -22,8 +32,11 @@ logging.getLogger("siem.startup").addFilter(
 logging.getLogger("siem.database").setLevel(logging.INFO)
 logging.getLogger("siem.graph").setLevel(logging.ERROR)
 logging.getLogger("siem.graph.connection").setLevel(logging.INFO)
+_uvicorn_error = logging.getLogger("uvicorn.error")
+_uvicorn_error.setLevel(logging.INFO)
+_uvicorn_error.addFilter(_UvicornLifecycleFilter())
 for _quiet_logger in (
-    "uvicorn.access", "uvicorn.error", "sqlalchemy.engine", "sqlalchemy.pool",
+    "uvicorn.access", "sqlalchemy.engine", "sqlalchemy.pool",
     "neo4j.notifications", "httpx", "httpcore", "watchfiles",
 ):
     logging.getLogger(_quiet_logger).setLevel(logging.ERROR)

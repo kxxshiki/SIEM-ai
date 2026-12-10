@@ -722,18 +722,47 @@ def _delete_upload_records(db: Session, uploads: list[Upload], actor: str, *, bu
     ids = [upload.id for upload in uploads]
     if not ids:
         return {"deleted_ids": [], "graph_batch": None}
-    log_ids = list(db.scalars(select(LogEntry.id).where(LogEntry.upload_id.in_(ids))))
-    log_scope = select(LogEntry.id).where(LogEntry.upload_id.in_(ids))
-    alert_scope = or_(Alert.upload_id.in_(ids), Alert.log_id.in_(log_scope))
-    alert_ids = list(db.scalars(select(Alert.id).where(alert_scope)))
-    batch = uuid4().hex if log_ids or alert_ids else None
-    if batch:
-        for offset in range(0, max(len(log_ids), len(alert_ids)), 1000):
-            db.add(GraphSyncOutbox(
-                sync_key=f"delete:{batch}:{offset}", deletion_batch=batch,
-                deletion={"log_ids": log_ids[offset:offset + 1000], "alert_ids": alert_ids[offset:offset + 1000]},
-            ))
-    db.execute(delete(Alert).where(alert_scope).execution_options(synchronize_session=False))
+    # Build bounded graph deletion receipts in PostgreSQL. Materializing every
+    # log and alert ID in Python held the exclusive projection lock while large
+    # result sets crossed the DB connection and could block all graph workers.
+    batch = uuid4().hex
+    queued_at = datetime.utcnow()
+    receipt_insert = db.execute(text("""
+        WITH log_rows AS (
+            SELECT id, ((row_number() OVER (ORDER BY id) - 1) / 1000)::integer AS batch_no
+            FROM log_entries WHERE upload_id = ANY(CAST(:upload_ids AS integer[]))
+        ), log_batches AS (
+            SELECT batch_no, array_agg(id ORDER BY id)::integer[] AS ids
+            FROM log_rows GROUP BY batch_no
+        ), alert_source AS (
+            SELECT id FROM alerts WHERE upload_id = ANY(CAST(:upload_ids AS integer[]))
+            UNION
+            SELECT a.id FROM alerts AS a JOIN log_entries AS l ON l.id = a.log_id
+            WHERE l.upload_id = ANY(CAST(:upload_ids AS integer[]))
+        ), alert_rows AS (
+            SELECT id, ((row_number() OVER (ORDER BY id) - 1) / 1000)::integer AS batch_no
+            FROM alert_source
+        ), alert_batches AS (
+            SELECT batch_no, array_agg(id ORDER BY id)::integer[] AS ids
+            FROM alert_rows GROUP BY batch_no
+        ), batch_numbers AS (
+            SELECT batch_no FROM log_batches UNION SELECT batch_no FROM alert_batches
+        )
+        INSERT INTO graph_sync_outbox (sync_key, deletion_batch, deletion, next_attempt_at, created_at)
+        SELECT 'delete:' || :batch || ':' || n.batch_no::text, :batch,
+               json_build_object(
+                   'log_ids', COALESCE(l.ids, ARRAY[]::integer[]),
+                   'alert_ids', COALESCE(a.ids, ARRAY[]::integer[])
+               ), :queued_at, :queued_at
+        FROM batch_numbers AS n
+        LEFT JOIN log_batches AS l USING (batch_no)
+        LEFT JOIN alert_batches AS a USING (batch_no)
+    """), {"upload_ids": ids, "batch": batch, "queued_at": queued_at})
+    graph_batch = batch if receipt_insert.rowcount else None
+    alert_ids = select(Alert.id).where(Alert.upload_id.in_(ids)).union(
+        select(Alert.id).join(LogEntry, Alert.log_id == LogEntry.id).where(LogEntry.upload_id.in_(ids))
+    )
+    db.execute(delete(Alert).where(Alert.id.in_(alert_ids)).execution_options(synchronize_session=False))
     db.execute(delete(LogEntry).where(LogEntry.upload_id.in_(ids)).execution_options(synchronize_session=False))
     db.add_all([
         AuditLog(user=actor, action="delete_log_upload", target=f"{upload.filename or 'Upload'} [#{upload.id}]")
@@ -744,9 +773,10 @@ def _delete_upload_records(db: Session, uploads: list[Upload], actor: str, *, bu
     db.execute(delete(Upload).where(Upload.id.in_(ids)).execution_options(synchronize_session=False))
     db.commit()
     ttl_cache.invalidate_prefix("summary:")
-    if batch:
+    ttl_cache.invalidate_prefix("graph-health:")
+    if graph_batch:
         graph_sync_worker.notify()
-    return {"deleted_ids": ids, "graph_batch": batch}
+    return {"deleted_ids": ids, "graph_batch": graph_batch}
 
 
 @router.delete("/admin/uploads")

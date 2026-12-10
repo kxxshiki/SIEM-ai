@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { api, TOKEN_KEY } from "@/lib/api";
-import { invalidateCachedQueries } from "@/lib/queryCache";
+import { invalidatePortalOperationalQueries } from "@/lib/queryCache";
 
 export interface Notice {
   id: number;
@@ -53,7 +53,10 @@ function useNotificationFeed(enabled: boolean, session: string) {
       if (signal.aborted) return;
       const newest = value.items?.[0]?.id ?? 0;
       if (lastNotice.current !== undefined && newest > lastNotice.current) {
-        invalidateCachedQueries(`portal:${session}:`, true);
+        const latest = value.items?.[0];
+        if (latest && ["alert", "upload", "investigation", "resolved"].includes(latest.kind)) {
+          invalidatePortalOperationalQueries(session);
+        }
       }
       lastNotice.current = newest;
       setSnapshot(value);

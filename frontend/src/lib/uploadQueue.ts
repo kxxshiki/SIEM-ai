@@ -1,6 +1,6 @@
 ﻿import { useSyncExternalStore } from "react";
 import { api, getErrorMessage, TOKEN_KEY } from "@/lib/api";
-import { clearQueryCache } from "@/lib/queryCache";
+import { invalidatePortalOperationalQueries } from "@/lib/queryCache";
 import type { UploadHistoryItem, UploadResult } from "@/types";
 
 const MAX_FILES = 20;
@@ -177,7 +177,6 @@ async function transfer(batch: Transfer[], token: string | null, controller: Abo
         return { ...item, file: result.status === "duplicate" || result.status === "completed" ? undefined : item.file,
                  result, state: result.status === "failed" ? "failed" : "received", message: result.message };
       });
-      clearQueryCache();
     } catch (error) {
       const message = getErrorMessage(error, "Upload failed.");
       finished = batch.map((item) => ({ ...item, state: "failed", message }));
@@ -279,6 +278,7 @@ export function removeFailedUpload(id: string) {
 
 export function reconcileUploadResults(history: UploadHistoryItem[]) {
   const byId = new Map(history.map((item) => [item.id, item]));
+  let completedNewUpload = false;
   const changed = transfers.flatMap((item): Transfer[] => {
     if (!item.result) return [];
     const saved = byId.get(item.result.upload_id);
@@ -295,12 +295,17 @@ export function reconcileUploadResults(history: UploadHistoryItem[]) {
     if (item.serverStatus === saved.status && item.message === message &&
         item.result.logs_parsed === result.logs_parsed && item.result.logs_failed === result.logs_failed &&
         item.result.alerts_created === result.alerts_created) return [];
+    if (item.result.status !== "duplicate" && saved.status === "completed" &&
+        item.serverStatus !== "completed" && (saved.logs_parsed > 0 || saved.alerts_created > 0)) {
+      completedNewUpload = true;
+    }
     return [{ ...item, serverStatus: saved.status, message, result,
       file: saved.status === "completed" ? undefined : item.file }];
   });
   if (!changed.length) return;
   update(changed);
   void save(changed).catch(() => undefined);
+  if (completedNewUpload && session) invalidatePortalOperationalQueries(session);
 }
 
 export function useUploadQueue() {

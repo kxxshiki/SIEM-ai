@@ -12,6 +12,7 @@ from sqlalchemy import and_, case, delete, func, or_, select, text, tuple_, upda
 from sqlalchemy.dialects.postgresql import insert
 
 from app.db.postgres import SessionLocal
+from app.core import ttl_cache
 from app.config import settings
 from app.graph import graph_client, graph_schema, graph_sync_service
 from app.models.alert import Alert
@@ -106,6 +107,8 @@ def _compact_projection_receipts() -> int:
         """), {"cutoff": cutoff})
         deleted = result.rowcount
         db.commit()
+        if deleted:
+            ttl_cache.invalidate_prefix("graph-health:")
         return deleted
 
 
@@ -221,6 +224,7 @@ def _process(outbox_id: int, generation: int) -> None:
             row.last_error = error
             row.next_attempt_at = datetime.utcnow() + timedelta(seconds=min(300, 2 ** min(attempts, 8)))
         db.commit()
+        ttl_cache.invalidate_prefix("graph-health:")
 
 
 def _process_batch(items: list[tuple[int, int]]) -> None:
@@ -264,6 +268,7 @@ def _process_batch(items: list[tuple[int, int]]) -> None:
                 GraphSyncOutbox.status == "processing",
             ).values(locked_at=None, **values).execution_options(synchronize_session=False))
             db.commit()
+            ttl_cache.invalidate_prefix("graph-health:")
             return
     # A malformed projection must not keep healthy rows from being written.
     if len(items) == 1:
@@ -311,6 +316,7 @@ def _repair_page(kind: str, after: int) -> int | None:
                 where=GraphSyncOutbox.status == "synced",
             ))
             db.commit()
+            ttl_cache.invalidate_prefix("graph-health:")
             logger.info("Queued %s missing %s graph projections.", len(missing), kind)
         return rows[-1].id
 

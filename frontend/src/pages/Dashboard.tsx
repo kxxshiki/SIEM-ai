@@ -61,8 +61,8 @@ function UserDashboard() {
   const { scopeKey, selection, ready } = usePortalTimeline();
   const { data, error, refetch } = useCachedQuery<DashboardSummary>(
     `${scopeKey}:dashboard`,
-    (refresh) => api.get<DashboardSummary>("/dashboard/summary", { params: { ...selection, refresh } }).then((r) => r.data),
-    { enabled: ready, pollMs: 2500, staleMs: 1000 },
+    (refresh, signal) => api.get<DashboardSummary>("/dashboard/summary", { params: { ...selection, refresh }, signal }).then((r) => r.data),
+    { enabled: ready, pollMs: 10000, staleMs: 1000 },
   );
   const [refreshing, setRefreshing] = useState(false);
   async function forceRefresh() {

@@ -108,16 +108,16 @@ export default function Alerts() {
   const setPage = (value: number) => setPagination({ key: filterKey, page: value });
   const listing = useCachedQuery<AlertsResponse>(
     `${filterKey}:${page}`,
-    (refresh) => api.get<AlertsResponse>("/alerts", { params: portal
-      ? { ...filters, skip: page * PAGE_SIZE, limit: PAGE_SIZE, refresh } : { refresh } }).then(({ data }) => data),
-    { enabled: !portal || ready, staleMs: 1000, pollMs: 2500, registerRefresh: false },
+    (refresh, signal) => api.get<AlertsResponse>("/alerts", { params: portal
+      ? { ...filters, skip: page * PAGE_SIZE, limit: PAGE_SIZE, refresh } : { refresh }, signal }).then(({ data }) => data),
+    { enabled: !portal || ready, staleMs: 1000, pollMs: 10000, registerRefresh: false },
   );
   const uploads = useCachedQuery<UploadHistoryItem[]>(
     portal ? `${scopeKey}:alert-uploads` : "staff:alert-uploads",
-    () => api.get<UploadHistoryItem[]>("/logs/uploads", { params: {
+    (_refresh, signal) => api.get<UploadHistoryItem[]>("/logs/uploads", { params: {
       ...(portal ? selection : {}), limit: 5,
-    } }).then(({ data }) => data),
-    { enabled: !portal || ready, staleMs: 1000, pollMs: 2500, registerRefresh: false },
+    }, signal }).then(({ data }) => data),
+    { enabled: !portal || ready, staleMs: 1000, pollMs: 10000, registerRefresh: false },
   );
   const recentUploads = uploads.data ?? [];
   const alerts = listing.data?.alerts ?? NO_ALERTS;

@@ -79,6 +79,50 @@ def test_user_uploads_20_files_in_one_request(client, monkeypatch, tmp_path):
     assert [row["status"] for row in retried.json()["file_results"]] == ["duplicate", "queued"]
 
 
+def test_async_user_upload_reports_saved_counts_and_duplicate_attempt_accurately(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "UPLOAD_STAGING_DIR", str(tmp_path))
+    monkeypatch.setattr(graph_sync_worker, "notify", lambda: None)
+    monkeypatch.setattr(log_processing_service.investigation_worker, "enqueue", lambda ids: None)
+    jobs = []
+    monkeypatch.setattr(upload_worker, "enqueue", jobs.extend)
+    user = make_user("async-counts")
+    headers = bearer(login(client, user.username, GOOD_PW).json()["access_token"])
+    content = (
+        b"Dec  7 11:05:01 host sshd[42]: Failed password for invalid user backup from 203.0.113.77 port 22 ssh2\n"
+        b"Dec  7 11:05:02 host sshd[43]: Accepted publickey for backup from 203.0.113.77 port 53022 ssh2\n"
+    )
+
+    accepted = client.post("/api/v1/logs/upload/batch", headers=headers,
+                           files={"files": ("auth.log", content, "text/plain")})
+    assert accepted.status_code == 202
+    result = accepted.json()["file_results"][0]
+    assert result["status"] == "queued"
+    assert result["logs_parsed"] == result["logs_failed"] == result["alerts_created"] == 0
+    assert len(jobs) == 1
+
+    log_processing_service.process_uploaded_logs_batch(jobs)
+    current = client.get("/api/v1/logs/uploads", headers=headers, params={"ids": result["upload_id"]})
+    assert current.status_code == 200
+    saved = current.json()[0]
+    assert (saved["status"], saved["logs_parsed"], saved["logs_failed"], saved["alerts_created"]) == (
+        "completed", 2, 0, 1,
+    )
+    with SessionLocal() as db:
+        assert db.query(LogEntry).filter_by(upload_id=result["upload_id"]).count() == 2
+        assert db.query(Alert).filter_by(upload_id=result["upload_id"]).count() == 1
+        assert db.query(GraphSyncOutbox).filter(GraphSyncOutbox.log_id.in_(
+            db.query(LogEntry.id).filter_by(upload_id=result["upload_id"]),
+        )).count() == 3
+
+    duplicate = client.post("/api/v1/logs/upload/batch", headers=headers,
+                            files={"files": ("auth.log", content, "text/plain")})
+    repeated = duplicate.json()["file_results"][0]
+    assert repeated["status"] == "duplicate"
+    assert repeated["upload_id"] == result["upload_id"]
+    assert "already uploaded" in repeated["message"].lower()
+    assert repeated["logs_parsed"] == repeated["alerts_created"] == 0
+
+
 def test_admin_upload_acknowledges_before_processing_and_keeps_deduplication(client, monkeypatch, tmp_path):
     monkeypatch.setattr(settings, "UPLOAD_STAGING_DIR", str(tmp_path))
     monkeypatch.setattr(log_processing_service.investigation_worker, "enqueue", lambda ids: None)

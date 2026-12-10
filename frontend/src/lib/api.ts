@@ -1,6 +1,11 @@
 import axios from "axios";
 
-const API_URL: string = import.meta.env.VITE_API_URL ?? "http://localhost:8000/api/v1";
+// In development, keep API calls on the frontend origin and let Vite proxy
+// them to the local backend. This avoids CORS failures when Vite selects a
+// fallback port because 5173 is already in use.
+const API_URL: string = import.meta.env.DEV
+  ? "/api/v1"
+  : import.meta.env.VITE_API_URL ?? "http://localhost:8000/api/v1";
 export const TOKEN_KEY = "siem-token";
 // Login includes password verification and database writes; a one-second
 // cutoff falsely reports a server failure on cold or busy connections.

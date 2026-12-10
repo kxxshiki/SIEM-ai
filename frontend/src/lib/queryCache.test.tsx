@@ -1,6 +1,6 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { clearQueryCache, useCachedQuery } from "./queryCache";
+import { clearQueryCache, invalidateCachedQueries, useCachedQuery } from "./queryCache";
 
 describe("useCachedQuery", () => {
   beforeEach(() => clearQueryCache());
@@ -47,7 +47,33 @@ describe("useCachedQuery", () => {
     await act(async () => { await result.current.refetch(); });
     await act(async () => { finishBackground("old"); await background; });
 
-    expect(fetcher.mock.calls).toEqual([[false], [true]]);
+    expect(fetcher.mock.calls.map(([fresh]) => fresh)).toEqual([false, true]);
     expect(result.current.data).toBe("fresh");
+  });
+
+  it("aborts obsolete requests when their route unmounts", async () => {
+    let requestSignal!: AbortSignal;
+    const fetcher = vi.fn((_fresh: boolean, signal: AbortSignal) => {
+      requestSignal = signal;
+      return new Promise<string>(() => undefined);
+    });
+    const query = renderHook(() => useCachedQuery("portal:s:dashboard", fetcher));
+    await waitFor(() => expect(fetcher).toHaveBeenCalledOnce());
+    query.unmount();
+    expect(requestSignal.aborted).toBe(true);
+  });
+
+  it("invalidates only matching mounted queries", async () => {
+    const dashboard = vi.fn().mockResolvedValue("dashboard");
+    const report = vi.fn().mockResolvedValue("report");
+    const a = renderHook(() => useCachedQuery("portal:s:dashboard", dashboard));
+    const b = renderHook(() => useCachedQuery("portal:s:report", report));
+    await waitFor(() => expect(a.result.current.data).toBe("dashboard"));
+    await waitFor(() => expect(b.result.current.data).toBe("report"));
+    invalidateCachedQueries("portal:s:", true, (key) => key.endsWith(":dashboard"));
+    await waitFor(() => expect(dashboard).toHaveBeenCalledTimes(2));
+    expect(report).toHaveBeenCalledOnce();
+    a.unmount();
+    b.unmount();
   });
 });

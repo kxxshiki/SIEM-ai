@@ -246,14 +246,15 @@ export default function ThreatGraph() {
   const [layout, setLayout] = useState<LayoutMode>("force"); const [zoom, setZoom] = useState(1);
   const filterKey = JSON.stringify([graphKey, term, severityFilter, relationshipFilter, entityFilter]);
   const before = page?.filter === filterKey ? page.before : undefined; const viewKey = portal ? `${filterKey}:${before ?? ""}` : graphKey;
-  const connectionQuery = useCachedQuery("graph-connection", () => api.get<{ available: boolean; checked: boolean; message: string; relationship_types?: string[] }>("/graph/connection", { timeout: 5000 }).then(({ data }) => data), { pollMs: 2500, registerRefresh: false });
+  const connectionQuery = useCachedQuery("graph-connection", (_fresh, signal) => api.get<{ available: boolean; checked: boolean; message: string; relationship_types?: string[] }>("/graph/connection", { timeout: 5000, signal }).then(({ data }) => data), { pollMs: 2500, registerRefresh: false });
   const connection = connectionQuery.data; const connectionError = Boolean(connectionQuery.error); const connected = connection?.available === true && !connectionError;
   useEffect(() => { setSelected(null); setSelectedEdge(null); }, [viewKey]);
-  const options = { enabled: connected && (!portal || ready), pollMs: portal ? 3000 : 12000, registerRefresh: false };
-  const healthQuery = useCachedQuery(`${graphKey}-health`, () => api.get<GraphHealth>("/graph/health", { timeout: 15000, params }).then(({ data }) => data), options);
-  const graphQuery = useCachedQuery(`${graphKey}-visualization:${viewKey}`, (refresh) => api.get<GraphPayload>("/graph/visualization", {
+  const options = { enabled: connected && (!portal || ready), pollMs: portal ? 5000 : 12000, registerRefresh: false };
+  const healthQuery = useCachedQuery(`${graphKey}-health`, (_fresh, signal) => api.get<GraphHealth>("/graph/health", { timeout: 15000, params, signal }).then(({ data }) => data), options);
+  const graphQuery = useCachedQuery(`${graphKey}-visualization:${viewKey}`, (refresh, signal) => api.get<GraphPayload>("/graph/visualization", {
     timeout: portal ? 60000 : 15000, params: { ...params, limit: portal ? 30 : 300, edge_limit: portal ? 300 : 1200, refresh,
       ...(portal ? { before, search: term, severity: severityFilter === "all" ? "" : severityFilter, relationship: relationshipFilter === "all" ? "" : relationshipFilter } : {}) },
+    signal,
   }).then(({ data }) => data), options);
   const health = connected ? healthQuery.data : undefined; const pending = health?.pending_syncs;
   useEffect(() => { if (portal && connected && pending !== undefined && ready) void graphQuery.refresh(); }, [connected, pending, portal, ready, graphQuery.refresh]);

@@ -48,58 +48,82 @@ def graph_health(
     scope: DataScope = Depends(get_timeline_scope),
 ):
     """Report Neo4j reachability and PostgreSQL-to-graph projection backlog."""
-    status = graph_client.status(probe=scope.unrestricted)
-    jobs = db.query(GraphSyncOutbox).filter(GraphSyncOutbox.deletion_batch.is_(None))
-    logs = db.query(LogEntry)
-    alerts = db.query(Alert)
-    if not scope.unrestricted:
-        jobs = jobs.join(LogEntry, LogEntry.id == GraphSyncOutbox.log_id).filter(
-            LogEntry.upload_id.in_(scope.upload_ids)
-        )
-        logs = logs.filter(LogEntry.upload_id.in_(scope.upload_ids))
-        alerts = alerts.filter(Alert.upload_id.in_(scope.upload_ids))
+    def build_health():
+        status = graph_client.status(probe=scope.unrestricted)
+        jobs = db.query(GraphSyncOutbox).filter(GraphSyncOutbox.deletion_batch.is_(None))
+        total_logs, total_alerts = scope.logs, scope.alerts
 
-    count = func.count(GraphSyncOutbox.id)
-    pending_jobs, retrying, tracked_logs, tracked_alerts = jobs.with_entities(
-        count.filter(GraphSyncOutbox.status != "synced"),
-        count.filter(GraphSyncOutbox.status == "retry"),
-        count.filter(GraphSyncOutbox.alert_id.is_(None)),
-        count.filter(GraphSyncOutbox.alert_id.isnot(None)),
-    ).one()
-    total_logs = logs.count()
-    total_alerts = alerts.count()
-    untracked = max(0, total_logs - tracked_logs) + max(0, total_alerts - tracked_alerts)
-    pending = pending_jobs + untracked
-    last_error_row = None
-    if scope.unrestricted:
-        last_error_row = jobs.with_entities(GraphSyncOutbox.last_error).filter(
-            GraphSyncOutbox.last_error.isnot(None), GraphSyncOutbox.status != "synced"
-        ).order_by(GraphSyncOutbox.id.desc()).first()
-    available = status["available"]
-    has_postgres_events = total_logs > 0 or total_alerts > 0
-    synchronized = available and pending == 0 and has_postgres_events
-    if not available:
-        message = f"Neo4j unavailable at {status['uri']}: {status['message']}"
-    elif untracked and not scope.unrestricted:
-        message = f"Graph projection is incomplete for {untracked} record(s). {pending_jobs} projection(s) queued or retrying."
-    elif pending:
-        message = f"Neo4j connected; {pending} PostgreSQL record(s) are waiting for graph projection."
-    elif not has_postgres_events:
-        message = "PostgreSQL has no operational records; graph data is hidden until real logs are processed."
-    else:
-        message = "Neo4j connected and the graph outbox is synchronized."
-    last_success = status["last_success_at"]
-    return GraphHealthResponse(
-        available=available,
-        message=message,
-        uri=status["uri"],
-        database=status["database"],
-        synchronized=synchronized,
-        pending_syncs=pending,
-        retrying=retrying,
-        last_success_at=datetime.fromtimestamp(last_success, timezone.utc).isoformat() if last_success else None,
-        sync_error=last_error_row[0] if last_error_row else None,
-    )
+        if scope.unrestricted:
+            total_logs, total_alerts = db.query(
+                func.coalesce(func.sum(Upload.logs_parsed), 0),
+                func.coalesce(func.sum(Upload.alerts_created), 0),
+            ).filter(Upload.status == "completed").one()
+            orphan_logs = db.query(func.count(LogEntry.id)).filter(LogEntry.upload_id.is_(None)).scalar() or 0
+            orphan_alerts = db.query(func.count(Alert.id)).filter(Alert.upload_id.is_(None)).scalar() or 0
+            total_logs += orphan_logs
+            total_alerts += orphan_alerts
+            expected_logs, expected_alerts = db.query(
+                func.coalesce(func.sum(Upload.logs_parsed), 0),
+                func.coalesce(func.sum(Upload.alerts_created), 0),
+            ).filter(Upload.status == "completed", Upload.graph_compacted_at.is_(None)).one()
+            expected_logs += orphan_logs
+            expected_alerts += orphan_alerts
+            jobs = jobs.outerjoin(LogEntry, LogEntry.id == GraphSyncOutbox.log_id).outerjoin(
+                Upload, Upload.id == LogEntry.upload_id
+            )
+            receipt_visible = or_(Upload.id.is_(None), Upload.graph_compacted_at.is_(None))
+        else:
+            if scope.is_empty:
+                return GraphHealthResponse(
+                    available=status["available"], message="PostgreSQL has no operational records; graph data is hidden until real logs are processed.",
+                    uri=status["uri"], database=status["database"], synchronized=False,
+                    pending_syncs=0, retrying=0, last_success_at=None, sync_error=None,
+                )
+            expected_logs, expected_alerts = db.query(
+                func.coalesce(func.sum(Upload.logs_parsed), 0),
+                func.coalesce(func.sum(Upload.alerts_created), 0),
+            ).filter(Upload.id.in_(scope.upload_ids), Upload.graph_compacted_at.is_(None)).one()
+            jobs = jobs.join(LogEntry, LogEntry.id == GraphSyncOutbox.log_id).outerjoin(
+                Upload, Upload.id == LogEntry.upload_id
+            ).filter(LogEntry.upload_id.in_(scope.upload_ids))
+            receipt_visible = or_(Upload.id.is_(None), Upload.graph_compacted_at.is_(None))
+
+        count = func.count(GraphSyncOutbox.id)
+        pending_jobs, retrying, tracked_logs, tracked_alerts = jobs.with_entities(
+            count.filter(GraphSyncOutbox.status != "synced"),
+            count.filter(GraphSyncOutbox.status == "retry"),
+            count.filter(GraphSyncOutbox.alert_id.is_(None) & receipt_visible),
+            count.filter(GraphSyncOutbox.alert_id.isnot(None) & receipt_visible),
+        ).one()
+        untracked = max(0, int(expected_logs) - tracked_logs) + max(0, int(expected_alerts) - tracked_alerts)
+        pending = pending_jobs + untracked
+        last_error_row = None
+        if scope.unrestricted:
+            last_error_row = jobs.with_entities(GraphSyncOutbox.last_error).filter(
+                GraphSyncOutbox.last_error.isnot(None), GraphSyncOutbox.status != "synced"
+            ).order_by(GraphSyncOutbox.id.desc()).first()
+        available = status["available"]
+        has_postgres_events = total_logs > 0 or total_alerts > 0
+        synchronized = available and pending == 0 and has_postgres_events
+        if not available:
+            message = f"Neo4j unavailable at {status['uri']}: {status['message']}"
+        elif untracked:
+            message = f"Graph projection is incomplete for {untracked} record(s). {pending_jobs} projection(s) queued or retrying."
+        elif pending:
+            message = f"Neo4j connected; {pending} PostgreSQL record(s) are waiting for graph projection."
+        elif not has_postgres_events:
+            message = "PostgreSQL has no operational records; graph data is hidden until real logs are processed."
+        else:
+            message = "Neo4j connected and the graph outbox is synchronized."
+        last_success = status["last_success_at"]
+        return GraphHealthResponse(
+            available=available, message=message, uri=status["uri"], database=status["database"],
+            synchronized=synchronized, pending_syncs=pending, retrying=retrying,
+            last_success_at=datetime.fromtimestamp(last_success, timezone.utc).isoformat() if last_success else None,
+            sync_error=last_error_row[0] if last_error_row else None,
+        )
+
+    return ttl_cache.cached(f"graph-health:{scope.key}", 5, build_health)
 
 
 @router.get("/visualization")

@@ -9,7 +9,6 @@ import type { UploadHistoryItem } from "@/types";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { cn } from "@/lib/utils";
-import { clearQueryCache } from "@/lib/queryCache";
 import { useAuth } from "@/context/AuthContext";
 import AdminLogManagement from "@/components/logs/AdminLogManagement";
 
@@ -120,7 +119,7 @@ function UserUploadLogs() {
     }];
   });
   const total = (field: "logs_parsed" | "logs_failed" | "alerts_created") =>
-    results.reduce((sum, result) => sum + result[field], 0);
+    results.reduce((sum, result) => sum + (result.status === "duplicate" ? 0 : result[field]), 0);
   const duplicateResults = results.filter((result) => result.status === "duplicate");
 
   const deleteUpload = async (item: UploadHistoryItem) => {
@@ -133,7 +132,6 @@ function UserUploadLogs() {
     try {
       await api.delete(`/logs/uploads/${item.id}`);
       forgetUploadResults(new Set([item.id]));
-      clearQueryCache();
     } catch (err) {
       setUploadHistory(previousHistory);
       setHistoryError(getErrorMessage(err, `Could not delete ${filename}.`));
@@ -162,7 +160,7 @@ function UserUploadLogs() {
       }
     });
     const removedIds = new Set([...deletingIds].filter((id) => !failedIds.has(id)));
-    if (removedIds.size) { forgetUploadResults(removedIds); clearQueryCache(); }
+    if (removedIds.size) forgetUploadResults(removedIds);
     if (failures.length > 0) {
       const failedUploads = deletableUploads.filter((item) => failedIds.has(item.id));
       setUploadHistory((current) => {
@@ -277,6 +275,9 @@ function UserUploadLogs() {
               <CardDescription>{results.map((result) => result.filename).join(" · ")}</CardDescription>
             </CardHeader>
             <CardContent className="space-y-4">
+              {duplicateResults.length > 0 && <p className="text-sm text-muted-foreground">
+                {duplicateResults.length} duplicate file{duplicateResults.length === 1 ? " was" : "s were"} skipped; no new logs or alerts were created for {duplicateResults.length === 1 ? "it" : "them"}.
+              </p>}
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                 {[
                   { label: "Logs parsed", value: total("logs_parsed") },
@@ -339,7 +340,7 @@ function UserUploadLogs() {
                       <span className="block truncate text-sm font-medium">{item.filename || "uploaded-log"}</span>
                       <span className="mt-0.5 block text-xs text-muted-foreground">{new Date(item.created_at).toLocaleString()}</span>
                     </span>
-                    <span className="text-xs text-muted-foreground">{item.logs_parsed.toLocaleString()} logs</span>
+                    <span className="text-xs text-muted-foreground">{item.logs_parsed.toLocaleString()} logs · {item.logs_failed.toLocaleString()} failed lines</span>
                     <span className="rounded-full border border-primary/25 bg-primary/10 px-2.5 py-1 text-xs font-medium text-primary">{item.alerts_created.toLocaleString()} alerts</span>
                     <span title={item.error_message || undefined} className={cn("rounded-full border px-2.5 py-1 text-xs font-medium capitalize", item.status === "completed" ? "border-emerald-500/25 bg-emerald-500/10 text-emerald-400" : item.status === "failed" ? "border-red-500/25 bg-red-500/10 text-red-400" : "border-amber-500/25 bg-amber-500/10 text-amber-300")}>{item.status}</span>
                     <Button
