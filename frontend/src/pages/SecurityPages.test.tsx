@@ -105,7 +105,7 @@ it("refreshes the active admin page with its current filters and reports failure
   fail = true;
   await userEvent.click(refresh);
   expect(await screen.findByText("Some page data could not be refreshed. Try again.")).toBeVisible();
-  expect(mocks.get).toHaveBeenCalledWith("/feedback/admin", { params: expect.objectContaining({ time_range: "7d" }) });
+  expect(mocks.get).toHaveBeenCalledWith("/feedback/admin", expect.objectContaining({ params: expect.objectContaining({ time_range: "7d" }), signal: expect.any(AbortSignal) }));
   expect(range).toHaveValue("7d");
   fail = false;
   await userEvent.click(refresh);
@@ -127,7 +127,7 @@ it("reports an unavailable graph and reconnects automatically", async () => {
   expect(screen.getByRole("button", { name: /Event:/ })).toBeVisible();
 }, 9000);
 
-it("renders three local layouts, evidence-backed attack paths, and relationship details", async () => {
+it("renders three graph styles locally, evidence-backed attack paths, and relationship details", async () => {
   const graph = {
     nodes: [
       { id: "ip", labels: ["IP"], properties: { address: "192.0.2.10" } },
@@ -142,12 +142,18 @@ it("renders three local layouts, evidence-backed attack paths, and relationship 
   mocks.get.mockImplementation(async (path: string) => ({ data: path === "/graph/visualization" ? graph : { available: true, checked: true, pending_syncs: 0 } }));
   render(<ThreatGraph />);
   expect((await screen.findAllByRole("img", { name: /interactive graph/i })).length).toBe(2);
+  expect(screen.getByRole("button", { name: "Workflow View" })).toHaveAttribute("aria-pressed", "true");
+  expect(screen.getByRole("button", { name: "Network Flow View" })).toBeVisible();
+  expect(screen.getByRole("button", { name: "Grouped Investigation View" })).toBeVisible();
   expect(await screen.findByText(/IP: 192\.0\.2\.10 → Event: login_attempt → Alert: brute force/i)).toBeVisible();
   const visualizationCalls = () => mocks.get.mock.calls.filter(([path]) => path === "/graph/visualization").length;
   const initialCalls = visualizationCalls();
-  await userEvent.click(screen.getByRole("button", { name: "Radial" }));
-  await userEvent.click(screen.getByRole("button", { name: "Hierarchical" }));
+  await userEvent.click(screen.getByRole("button", { name: "Network Flow View" }));
+  await userEvent.click(screen.getByRole("button", { name: "Grouped Investigation View" }));
+  expect(screen.getByRole("button", { name: "Expand IP group, 1 entities" })).toBeVisible();
+  await userEvent.click(screen.getByRole("button", { name: "Expand IP group, 1 entities" }));
   expect(visualizationCalls()).toBe(initialCalls);
+  await userEvent.click(screen.getByRole("button", { name: "Workflow View" }));
   await userEvent.click(screen.getAllByText("TRIGGERED")[0]);
   expect(screen.getByText("Selected relationship")).toBeVisible();
   expect(screen.getAllByText(/login_attempt → TRIGGERED → brute force/i).some((element) => element.tagName === "P")).toBe(true);

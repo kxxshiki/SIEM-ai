@@ -15,8 +15,8 @@ const badge = (status: string) => status === "active" ? "bg-emerald-500/15 text-
       : "bg-slate-500/15 text-muted-foreground";
 
 export default function Approvals() {
-  const { data: pending, error, refresh: refreshPending } = useCachedQuery<PendingUser[]>("pending-users", listPendingUsers, { pollMs: 15000, staleMs: 15000 });
-  const { data: directory, error: directoryError, refresh: refreshDirectory } = useCachedQuery<ManagedUser[]>("managed-users", listManagedUsers, { pollMs: 30000, staleMs: 30000 });
+  const { data: pending, error, refresh: refreshPending } = useCachedQuery<PendingUser[]>("pending-users", (_fresh, signal) => listPendingUsers(signal), { pollMs: 15000, staleMs: 15000 });
+  const { data: directory, error: directoryError, refresh: refreshDirectory } = useCachedQuery<ManagedUser[]>("managed-users", (_fresh, signal) => listManagedUsers(signal), { pollMs: 30000, staleMs: 30000 });
   const [auditRevision, setAuditRevision] = useState(0);
   const [directoryPage, setDirectoryPage] = useState(1);
   const [actionError, setActionError] = useState("");

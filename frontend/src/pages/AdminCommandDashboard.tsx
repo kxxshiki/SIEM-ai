@@ -41,12 +41,12 @@ function Filter({ label, value, onChange, children }: {
   return <label className="command-filter"><span>{label}</span><select value={value} onChange={(event) => onChange(event.target.value)}>{children}</select></label>;
 }
 
-async function loadServices(): Promise<Service[]> {
+async function loadServices(signal?: AbortSignal): Promise<Service[]> {
   const healthUrl = `${String(api.defaults.baseURL).replace(/\/api\/v1\/?$/, "")}/health`;
   const [backend, graph, ai] = await Promise.allSettled([
-    fetch(healthUrl, { signal: AbortSignal.timeout(8000) }),
-    api.get<{ available: boolean }>("/graph/health", { timeout: 8000 }),
-    api.get<{ status: string; provider: string }>("/ai/health", { timeout: 8000 }),
+    fetch(healthUrl, { signal: AbortSignal.any(signal ? [signal, AbortSignal.timeout(8000)] : [AbortSignal.timeout(8000)]) }),
+    api.get<{ available: boolean }>("/graph/health", { timeout: 8000, signal }),
+    api.get<{ status: string; provider: string }>("/ai/health", { timeout: 8000, signal }),
   ]);
   const apiResponded = backend.status === "fulfilled";
   const postgresReady = apiResponded && backend.value.ok;
@@ -71,12 +71,12 @@ export default function AdminCommandDashboard() {
   const [refreshing, setRefreshing] = useState(false);
   const key = adminOverviewKey(days, type, country, status);
   const pollMs = autoRefresh ? POLL_MS : 0;
-  const overview = useCachedQuery(key, async (fresh) => {
-    const response = await api.get<AdminDashboardOverview>("/dashboard/command-overview", { params: { days, threat_type: type, country, status, refresh: fresh || undefined } });
+  const overview = useCachedQuery(key, async (fresh, signal) => {
+    const response = await api.get<AdminDashboardOverview>("/dashboard/command-overview", { params: { days, threat_type: type, country, status, refresh: fresh || undefined }, signal });
     return { key, value: response.data };
   }, { pollMs, staleMs: POLL_MS });
-  const filters = useCachedQuery("admin-command-filters", (fresh) => api.get<Filters>("/dashboard/command-filters", { params: { refresh: fresh || undefined } }).then((response) => response.data), { pollMs, staleMs: POLL_MS });
-  const services = useCachedQuery("admin-command-services", loadServices, { pollMs, staleMs: POLL_MS });
+  const filters = useCachedQuery("admin-command-filters", (fresh, signal) => api.get<Filters>("/dashboard/command-filters", { params: { refresh: fresh || undefined }, signal }).then((response) => response.data), { pollMs, staleMs: POLL_MS });
+  const services = useCachedQuery("admin-command-services", (_fresh, signal) => loadServices(signal), { pollMs, staleMs: POLL_MS });
   const data = overview.data?.key === key ? overview.data.value : undefined;
   const emptyText = overview.error ? "Dashboard data unavailable." : data ? "No data for these filters." : "Loading dashboard data…";
   const severity = data?.severity ?? [];

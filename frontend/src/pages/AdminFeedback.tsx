@@ -84,9 +84,9 @@ export default function AdminFeedback() {
   }, [selectedId]);
   const { data, error, refresh } = useCachedQuery(
     cachePrefix + JSON.stringify([range, status, category, search, page]),
-    async () => (await api.get<FeedbackPage>("/feedback/admin", { params: {
+    async (_fresh, signal) => (await api.get<FeedbackPage>("/feedback/admin", { params: {
       time_range: range, status: status || undefined, category: category || undefined, search, offset: page * pageSize, limit: pageSize,
-    } })).data,
+    }, signal })).data,
     { pollMs: 3000 },
   );
   const total = data ? Object.values(data.counts).reduce((sum, count) => sum + count, 0) : undefined;

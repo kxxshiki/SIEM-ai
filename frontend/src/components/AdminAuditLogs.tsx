@@ -34,9 +34,9 @@ export default function AdminAuditLogs({ revision }: { revision: number }) {
   const end = start ? new Date(start.getFullYear(), start.getMonth(), start.getDate() + 1) : undefined;
   const filters = { time_range: range, module, status, search: appliedSearch, date_from: start?.toISOString(), date_to: end?.toISOString() };
   const key = `admin-audit:${JSON.stringify([filters, page, revision])}`;
-  const { data, error } = useCachedQuery(key, async () => ({
+  const { data, error } = useCachedQuery(key, async (_fresh, signal) => ({
     key, ...(await api.get<AuditPage>("/auth/admin/audit-log/page", {
-      params: { ...filters, skip: (page - 1) * 50, limit: 50 },
+      params: { ...filters, skip: (page - 1) * 50, limit: 50 }, signal,
     })).data,
   }), { pollMs: 30_000, staleMs: 15_000 });
   const modules = useRef<string[]>([]);

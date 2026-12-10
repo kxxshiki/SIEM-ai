@@ -24,7 +24,7 @@ function Metric({ title, value, icon: Icon, tone }: { title: string; value: numb
 
 export default function AdminDashboard({ role }: { role: "admin" | "analyst" }) {
   const chart = useChartTheme();
-  const { data, error, mutate } = useCachedQuery<DashboardSummary>("admin-dashboard-summary", () => api.get<DashboardSummary>("/dashboard/summary", { params: { days: 7 } }).then((r) => r.data), { pollMs: 15000 });
+  const { data, error, mutate } = useCachedQuery<DashboardSummary>("admin-dashboard-summary", (_fresh, signal) => api.get<DashboardSummary>("/dashboard/summary", { params: { days: 7 }, signal }).then((r) => r.data), { pollMs: 15000 });
   const [alerts, setAlerts] = useState<Alert[]>([]);
   const [alertsError, setAlertsError] = useState(false);
   const [busy, setBusy] = useState(false);

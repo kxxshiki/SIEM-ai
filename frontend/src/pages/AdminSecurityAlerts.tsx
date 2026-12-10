@@ -57,12 +57,13 @@ export default function AdminSecurityAlerts() {
   const filters = { time_range: dateWindow, severity, status: status || undefined, threat_type: threatType, search: term, ip: sourceIp };
   const signature = JSON.stringify(filters);
   const key = `admin-alert-workspace:${signature}:${page}`;
-  const workspace = useCachedQuery(key, (fresh) => api.get<Workspace>("/alerts/admin/workspace", {
+  const workspace = useCachedQuery(key, (fresh, signal) => api.get<Workspace>("/alerts/admin/workspace", {
     params: { ...filters, table_only: true, skip: (page - 1) * PAGE_SIZE, limit: PAGE_SIZE, refresh: fresh || undefined },
+    signal,
   }).then(({ data }) => data), { staleMs: 15_000, pollMs: 30_000 });
   const loading = !workspace.data && !workspace.error;
-  const monitoring = useCachedQuery(`admin-monitoring:${signature}`, (fresh) =>
-    api.get<Summary>("/alerts/admin/monitoring", { params: { ...filters, refresh: fresh || undefined } }).then(({ data }) => data),
+  const monitoring = useCachedQuery(`admin-monitoring:${signature}`, (fresh, signal) =>
+    api.get<Summary>("/alerts/admin/monitoring", { params: { ...filters, refresh: fresh || undefined }, signal }).then(({ data }) => data),
     { staleMs: 15_000, pollMs: 30_000 });
   const summary = monitoring.data;
   const visible = workspace.data?.alerts ?? [];

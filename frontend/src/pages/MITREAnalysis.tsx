@@ -47,14 +47,14 @@ export default function MITREAnalysis() {
   const term = useDeferredValue(search.trim());
   const filters = { time_range: range, tactic, technique, severity, search: term };
   const signature = JSON.stringify(filters);
-  const catalog = useCachedQuery("mitre-catalog", () =>
-    api.get<TechniquePayload>("/mitre/techniques").then(({ data }) => data), { staleMs: 300_000 });
-  const detections = useCachedQuery(`mitre-detections:${signature}`, (fresh) =>
-    api.get<Detections>("/mitre/detections", { params: { ...filters, refresh: fresh || undefined } }).then(({ data }) => data), { staleMs: 15_000 });
+  const catalog = useCachedQuery("mitre-catalog", (_fresh, signal) =>
+    api.get<TechniquePayload>("/mitre/techniques", { signal }).then(({ data }) => data), { staleMs: 300_000 });
+  const detections = useCachedQuery(`mitre-detections:${signature}`, (fresh, signal) =>
+    api.get<Detections>("/mitre/detections", { params: { ...filters, refresh: fresh || undefined }, signal }).then(({ data }) => data), { staleMs: 15_000 });
   const selectedTechnique = selectedId && (!technique || selectedId === technique) ? selectedId : "";
-  const evidence = useCachedQuery(`mitre-evidence:${signature}:${selectedTechnique}:${page}`, () =>
+  const evidence = useCachedQuery(`mitre-evidence:${signature}:${selectedTechnique}:${page}`, (_fresh, signal) =>
     selectedTechnique ? api.get<AlertPage>("/mitre/detections/evidence", {
-      params: { ...filters, technique: selectedTechnique, skip: (page - 1) * 10, limit: 10 },
+      params: { ...filters, technique: selectedTechnique, skip: (page - 1) * 10, limit: 10 }, signal,
     }).then(({ data }) => data) : Promise.resolve(null), { staleMs: 15_000 });
   const techniques = catalog.data?.techniques ?? NO_TECHNIQUES;
   const loading = !detections.data && !detections.error;

@@ -75,22 +75,22 @@ export default function AdminLogManagement() {
 
   const dataVersion = `${revision}:${latestReceipt ?? ""}`;
   const summaryQuery = useCachedQuery(`admin-log-summary:${dataVersion}`,
-    () => api.get<AdminLogSummary>("/logs/admin/summary").then((response) => response.data), { staleMs: 15_000 });
+    (_fresh, signal) => api.get<AdminLogSummary>("/logs/admin/summary", { signal }).then((response) => response.data), { staleMs: 15_000 });
   const optionQuery = useCachedQuery(`admin-log-options:${dataVersion}`,
-    (fresh) => api.get<DirectoryFilters>("/logs/admin/directory-filters", { params: { refresh: fresh || undefined } }).then((response) => response.data), { staleMs: 30_000 });
+    (fresh, signal) => api.get<DirectoryFilters>("/logs/admin/directory-filters", { params: { refresh: fresh || undefined }, signal }).then((response) => response.data), { staleMs: 30_000 });
   const uploadsQuery = useCachedQuery(`admin-log-uploads:${dataVersion}`,
-    () => api.get<UploadHistoryItem[]>("/logs/uploads", { params: { limit: 100 } }).then((response) => response.data),
+    (_fresh, signal) => api.get<UploadHistoryItem[]>("/logs/uploads", { params: { limit: 100 }, signal }).then((response) => response.data),
     { staleMs: 10_000 });
-  const filteredHistoryQuery = useCachedQuery(`admin-log-history:${dataVersion}:${historyRange}`, async () => {
+  const filteredHistoryQuery = useCachedQuery(`admin-log-history:${dataVersion}:${historyRange}`, async (_fresh, signal) => {
     if (historyRange === "all") return [];
     return (await api.get<UploadHistoryItem[]>("/logs/uploads", {
-      params: { limit: 100, time_range: historyRange },
+      params: { limit: 100, time_range: historyRange }, signal,
     })).data;
   }, { staleMs: 10_000 });
   const directoryParams = { search: appliedSearch, source, severity, event_type: eventType, uploader, time_range: directoryRange };
   const directoryKey = `admin-log-directory:${dataVersion}:${JSON.stringify([directoryParams, page])}`;
-  const directory = useCachedQuery(directoryKey, () => api.get<LogListResponse>("/logs", {
-    params: { ...directoryParams, skip: (page - 1) * PAGE_SIZE, limit: PAGE_SIZE },
+  const directory = useCachedQuery(directoryKey, (_fresh, signal) => api.get<LogListResponse>("/logs", {
+    params: { ...directoryParams, skip: (page - 1) * PAGE_SIZE, limit: PAGE_SIZE }, signal,
   }).then((response) => response.data), { staleMs: 15_000 });
 
   const summary = summaryQuery.data;

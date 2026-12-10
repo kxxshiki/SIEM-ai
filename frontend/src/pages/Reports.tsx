@@ -138,23 +138,23 @@ export default function Reports({ admin = false }: { admin?: boolean }) {
   const [dateTo, setDateTo] = useState("");
   const custom = period === "custom";
   const valid = !custom || Boolean(dateFrom && dateTo && dateFrom <= dateTo);
-  const activeReport = useCachedQuery(`admin-report:${period}:${custom ? dateFrom : ""}:${custom ? dateTo : ""}`, () =>
+  const activeReport = useCachedQuery(`admin-report:${period}:${custom ? dateFrom : ""}:${custom ? dateTo : ""}`, (_fresh, signal) =>
     api.get<ReportData>("/reports/admin", { params: {
       time_range: period, date_from: custom ? dateFrom : undefined, date_to: custom ? dateTo : undefined,
-    } }).then(({ data }) => data), { enabled: admin && valid, pollMs: 30000 });
+    }, signal }).then(({ data }) => data), { enabled: admin && valid, pollMs: 30000 });
   const range = CHART_RANGES[rangeDays];
   const rangeLabel = admin ? REPORT_RANGES[period] : range.label;
   const activityOptions = { pollMs: 30000, enabled: !admin };
 
-  const overview = useCachedQuery(`report-summary-${rangeDays}`, async (fresh) => {
+  const overview = useCachedQuery(`report-summary-${rangeDays}`, async (fresh, signal) => {
     const response = await api.get<DashboardSummary>("/dashboard/summary", {
-      params: { days: rangeDays - range.offset, chart_offset: range.offset, refresh: fresh || undefined },
+      params: { days: rangeDays - range.offset, chart_offset: range.offset, refresh: fresh || undefined }, signal,
     });
     return { range: rangeDays, summary: response.data };
   }, activityOptions);
-  const incidents = useCachedQuery("report-incidents", (fresh) => api.get<AlertResponse>("/alerts", { params: { limit: 10, refresh: fresh || undefined } }).then((r) => r.data), activityOptions);
-  const logs = useCachedQuery("report-logs", () => api.get<LogResponse>("/logs", { params: { limit: 10 } }).then((r) => r.data), activityOptions);
-  const uploads = useCachedQuery("report-uploads", () => api.get<UploadHistoryItem[]>("/logs/uploads").then((r) => r.data), activityOptions);
+  const incidents = useCachedQuery("report-incidents", (fresh, signal) => api.get<AlertResponse>("/alerts", { params: { limit: 10, refresh: fresh || undefined }, signal }).then((r) => r.data), activityOptions);
+  const logs = useCachedQuery("report-logs", (_fresh, signal) => api.get<LogResponse>("/logs", { params: { limit: 10 }, signal }).then((r) => r.data), activityOptions);
+  const uploads = useCachedQuery("report-uploads", (_fresh, signal) => api.get<UploadHistoryItem[]>("/logs/uploads", { signal }).then((r) => r.data), activityOptions);
 
   async function refreshReport() {
     setRefreshing(true);

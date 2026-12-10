@@ -70,13 +70,13 @@ export default function AIAnalysis({ userPortal = false }: { userPortal?: boolea
   const [search, setSearch] = useState("");
 
   const appliedSearch = useDeferredValue(search.trim());
-  const workspace = useCachedQuery(`ai-workspace:${userPortal ? "user" : appliedSearch}`, (fresh) => userPortal
-    ? api.get<Workspace>("/alerts", { params: { limit: 500 } }).then(({ data }) => data)
-    : api.get<Workspace>("/ai/workspace", { params: { search: appliedSearch, refresh: fresh || undefined } }).then(({ data }) => data),
+  const workspace = useCachedQuery(`ai-workspace:${userPortal ? "user" : appliedSearch}`, (fresh, signal) => userPortal
+    ? api.get<Workspace>("/alerts", { params: { limit: 500 }, signal }).then(({ data }) => data)
+    : api.get<Workspace>("/ai/workspace", { params: { search: appliedSearch, refresh: fresh || undefined }, signal }).then(({ data }) => data),
     { staleMs: 15_000 });
-  const saved = useCachedQuery(`ai-history:${userPortal}:${historyRange}:${historyPage}`, () => userPortal
+  const saved = useCachedQuery(`ai-history:${userPortal}:${historyRange}:${historyPage}`, (_fresh, signal) => userPortal
     ? Promise.resolve(null)
-    : api.get<HistoryPage>("/ai/history", { params: { time_range: historyRange, skip: (historyPage - 1) * 12, limit: 12 } })
+    : api.get<HistoryPage>("/ai/history", { params: { time_range: historyRange, skip: (historyPage - 1) * 12, limit: 12 }, signal })
       .then(({ data }) => data), { staleMs: 15_000 });
   const alerts = workspace.data?.alerts ?? EMPTY_ALERTS;
   const loadingAlerts = !workspace.data && !workspace.error;

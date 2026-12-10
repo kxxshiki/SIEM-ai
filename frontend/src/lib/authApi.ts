@@ -277,8 +277,8 @@ export async function resetPassword(input: {
 }
 
 // ---------- admin approval (uses the normal logged-in client) ----------
-export async function listPendingUsers(): Promise<PendingUser[]> {
-  const res = await api.get<PendingUser[]>("/auth/admin/pending-users");
+export async function listPendingUsers(signal?: AbortSignal): Promise<PendingUser[]> {
+  const res = await api.get<PendingUser[]>("/auth/admin/pending-users", { signal });
   return res.data;
 }
 export async function approveUser(id: number): Promise<MessageResult> {
@@ -297,8 +297,8 @@ export async function convertAnalystToUser(id: number): Promise<MessageResult> {
   const res = await api.post<MessageResult>(`/auth/admin/users/${id}/convert-to-user`);
   return res.data;
 }
-export async function listManagedUsers(): Promise<ManagedUser[]> {
-  const res = await api.get<ManagedUser[]>("/auth/admin/users");
+export async function listManagedUsers(signal?: AbortSignal): Promise<ManagedUser[]> {
+  const res = await api.get<ManagedUser[]>("/auth/admin/users", { signal });
   return res.data;
 }
 export async function listAdminAuditLog(): Promise<AdminAuditEvent[]> {

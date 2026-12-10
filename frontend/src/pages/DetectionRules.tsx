@@ -62,10 +62,10 @@ export default function DetectionRules() {
   const [editing, setEditing] = useState<number>();
   const [saving, setSaving] = useState(false);
   const [mutationError, setMutationError] = useState("");
-  const custom = useCachedQuery("detection-rules:list", () =>
-    api.get<CustomRule[]>("/detection-rules").then(({ data }) => data), { enabled: admin });
-  const activity = useCachedQuery(`detection-rules:activity:${range}`, () =>
-    api.get<Activity[]>("/detection-rules/activity", { params: { time_range: range } }).then(({ data }) => data),
+  const custom = useCachedQuery("detection-rules:list", (_fresh, signal) =>
+    api.get<CustomRule[]>("/detection-rules", { signal }).then(({ data }) => data), { enabled: admin });
+  const activity = useCachedQuery(`detection-rules:activity:${range}`, (_fresh, signal) =>
+    api.get<Activity[]>("/detection-rules/activity", { params: { time_range: range }, signal }).then(({ data }) => data),
     { enabled: admin });
   const rules = useMemo(() => [...RULES, ...(admin ? custom.data ?? [] : []).map((rule): Rule => ({
     id: `custom:${rule.id}`, event: rule.value, title: rule.title, description: rule.description,
@@ -100,10 +100,10 @@ export default function DetectionRules() {
   usePageRefresh(load, !admin);
   const selected = rules.find((rule) => rule.id === selectedId) ?? rules[0];
   const ruleName = (rule: Rule) => rule.custom ? rule.id : rule.type === "Threshold" ? "threshold_correlation" : "signature_match";
-  const audit = useCachedQuery(`detection-rules:timeline:${selected.id}:${range}`, () =>
+  const audit = useCachedQuery(`detection-rules:timeline:${selected.id}:${range}`, (_fresh, signal) =>
     api.get<Timeline>("/detection-rules/timeline", { params: {
       rule_name: ruleName(selected), alert_type: selected.custom ? undefined : EVENT_LABEL[selected.event], time_range: range,
-    } }).then(({ data }) => data), { enabled: admin });
+    }, signal }).then(({ data }) => data), { enabled: admin });
 
   function openEditor(rule?: CustomRule) {
     setMutationError("");

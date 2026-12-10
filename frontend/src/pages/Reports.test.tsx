@@ -37,8 +37,8 @@ it("shows report controls immediately and renders the summary while activity req
   expect(screen.getByRole("heading", { name: "Security Reports" })).toBeVisible();
   expect(screen.getByRole("combobox", { name: "Report chart range" })).toBeEnabled();
   expect(screen.getByText("Loading system logs…")).toBeVisible();
-  expect(api.get).toHaveBeenCalledWith("/logs", { params: { limit: 10 } });
-  expect(api.get).toHaveBeenCalledWith("/alerts", { params: { limit: 10 } });
+  expect(api.get).toHaveBeenCalledWith("/logs", expect.objectContaining({ params: { limit: 10 }, signal: expect.any(AbortSignal) }));
+  expect(api.get).toHaveBeenCalledWith("/alerts", expect.objectContaining({ params: expect.objectContaining({ limit: 10 }), signal: expect.any(AbortSignal) }));
 
   await act(async () => resolveSummary({ data: summary }));
   expect(screen.getByText("123 logs")).toBeVisible();
