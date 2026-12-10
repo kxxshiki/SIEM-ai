@@ -6,14 +6,17 @@ The backend uses the same Neo4j Desktop DBMS as Neo4j Browser. Configure its Bol
 
 The backend owns one Neo4j driver. If Neo4j is stopped or still starting, the backend stays up, reports its state at `GET /api/v1/graph/health`, and retries. PostgreSQL remains authoritative. Log and alert projections are written to the PostgreSQL `graph_sync_outbox` in the same transaction as their records and are retried until Neo4j accepts them. `synchronized` is true only when Neo4j responds and the outbox has no pending records.
 
-Apply the new outbox table before starting the backend against an existing PostgreSQL database:
+Check and apply the repository's Alembic revisions before starting the backend against an existing PostgreSQL database:
 
 ```powershell
 cd backend
+venv\Scripts\python.exe -m alembic current
+venv\Scripts\python.exe -m alembic heads
 venv\Scripts\python.exe -m alembic upgrade head
+venv\Scripts\python.exe -m alembic current
 ```
 
-The migration only adds an outbox table; it does not alter or delete Neo4j or PostgreSQL records. `/api/v1/graph/backfill` lets an administrator queue existing PostgreSQL logs and alerts for idempotent projection.
+The graph receipt checkpoint migration has a guarded downgrade: it refuses to remove tracking after checkpoints have been written. Do not force a downgrade or reset either database. `/api/v1/graph/backfill` lets an administrator queue existing PostgreSQL logs and alerts for idempotent projection.
 
 ## Starting the application
 
@@ -126,3 +129,78 @@ When Redis is unavailable the counters are local to the running process.
 For offline use, set `AI_PROVIDER=ollama` and `OLLAMA_MODEL` to an already
 installed local model. This uses the service on `127.0.0.1:11434`. Gemini mode
 has no dependency on the Ollama application, daemon, or model files.
+
+## Production release
+
+Production must use managed, reachable PostgreSQL, Redis, and Neo4j endpoints.
+Startup rejects loopback/local endpoints, non-TLS Redis or Neo4j, PostgreSQL
+connections without `sslmode=verify-full`, non-HTTPS portal/API URLs, and the
+local Ollama provider. Store all credentials in the hosting provider's secret
+store. Never copy the development `.env` file into a deployment artifact.
+
+Configure at least these backend variables in the host secret store:
+
+```dotenv
+ENV=production
+DATABASE_URL=postgresql+psycopg2://<user>:<password>@<postgres-host>:5432/<database>?sslmode=verify-full
+REDIS_ENABLED=true
+REDIS_URL=rediss://default:<password>@<redis-host>:6380/0
+NEO4J_URI=bolt+s://<neo4j-host>:7687
+NEO4J_USER=<neo4j-user>
+NEO4J_PASSWORD=<neo4j-password>
+NEO4J_DATABASE=<database-name>
+SECRET_KEY=<random-secret-at-least-32-characters>
+FRONTEND_URL=https://<portal-host>
+BACKEND_URL=https://<api-host>
+CORS_ORIGINS=https://<portal-host>
+AI_PROVIDER=gemini
+GEMINI_API_KEY=<provider-secret>
+SEED_DEFAULT_USERS=false
+DEV_CONSOLE_DELIVERY=false
+```
+
+Set SMTP values (`SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`,
+`SMTP_FROM_EMAIL`, `SMTP_STARTTLS`) to preserve email verification and OTP.
+Set OAuth client pairs only for providers enabled on the portal; register their
+callback URLs under `https://<api-host>/api/v1/auth/oauth/{google,github}/callback`.
+On the first production start only, also set `ADMIN_USERNAME` (not `admin`),
+`ADMIN_EMAIL`, and `ADMIN_PASSWORD` in the secret store. The password must pass
+the account password policy. The application creates this one-time admin with
+  that secret and never falls back to a bundled development password. Remove
+  the bootstrap password after the first admin is created.
+
+Build the frontend with Node already provided by the build environment. The
+checked-in `frontend/.env.production` points to the same-origin `/api/v1` path;
+configure the hosting proxy to send that path to the backend. If the portal and
+API use different HTTPS origins, inject `VITE_API_URL=https://<api-host>/api/v1`
+at build time. A production build now fails if that value points to localhost,
+an HTTP endpoint, or a local-only hostname.
+
+```powershell
+cd frontend
+npm ci
+npm run build
+# Publish frontend/dist with the static hosting provider.
+```
+
+Apply migrations in the release job before starting backend workers, then launch
+the API using the host-provided port. Trust forwarded headers only from the
+actual reverse-proxy addresses:
+
+```powershell
+cd backend
+python -m alembic current
+python -m alembic heads
+python -m alembic upgrade head
+python -m alembic current
+python -m uvicorn app.main:app --host 0.0.0.0 --port $env:PORT
+```
+
+Do not run `start-siem.ps1`, Neo4j Desktop, or the Vite development server in a
+production host. Verify `GET /health` for PostgreSQL readiness, then sign in and
+verify `/api/v1/graph/health` for authenticated Neo4j connectivity and backlog.
+Use a provider's point-in-time recovery or snapshot facility for production
+recovery; do not use database resets or blind Alembic downgrades. The actual
+hosting provider, proxy, managed database endpoints, and secrets must be
+selected before cloud connectivity or the final deployment smoke test can be
+verified.

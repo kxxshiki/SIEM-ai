@@ -27,6 +27,45 @@ router = APIRouter(prefix="/graph", tags=["Graph"])
 RELATIONSHIP_TYPES = ("GENERATED", "SENT_TO", "PERFORMED", "INVOLVED_IN", "TRIGGERED", "MAPPED_TO", "BELONGS_TO")
 
 
+def _admin_graph_projection_query() -> str:
+    """Read bounded event neighborhoods with their real edges intact.
+
+    The previous node query expanded event neighbors and then applied LIMIT to
+    the unordered node list. With a busy graph this often returned only the
+    seed Events, so the subsequent edge query correctly found no edges. The
+    seed log IDs remain PostgreSQL-authorized and bounded; Neo4j now returns
+    their direct neighbors and mapped MITRE nodes in the same transaction.
+    """
+    return """
+    MATCH (e:Event)
+    WHERE e.log_id IN $log_ids
+      AND ($owner_id IS NULL OR e.owner_id IS NULL OR e.owner_id = $owner_id)
+    OPTIONAL MATCH (e)-[near]-(neighbor)
+    WHERE neighbor IS NULL OR CASE
+      WHEN 'Event' IN labels(neighbor) THEN neighbor.log_id IN $log_ids
+        AND ($owner_id IS NULL OR neighbor.owner_id IS NULL OR neighbor.owner_id = $owner_id)
+      WHEN 'Alert' IN labels(neighbor) THEN neighbor.alert_id IN $alert_ids
+        AND ($owner_id IS NULL OR neighbor.owner_id IS NULL OR neighbor.owner_id = $owner_id)
+      ELSE true
+    END
+    OPTIONAL MATCH (neighbor:Alert)-[mapped:MAPPED_TO]->(technique:MitreTechnique)
+    OPTIONAL MATCH (technique)-[belongs:BELONGS_TO]->(tactic:MitreTactic)
+    WITH collect(DISTINCT e) + collect(DISTINCT neighbor)
+           + collect(DISTINCT technique) + collect(DISTINCT tactic) AS nodes,
+         collect(DISTINCT near) + collect(DISTINCT mapped)
+           + collect(DISTINCT belongs) AS relationships
+    WITH nodes, [r IN relationships WHERE $relationship = '' OR type(r) = $relationship][..$edge_limit] AS edges
+    WITH edges, CASE WHEN $relationship = '' THEN nodes
+         ELSE reduce(result = [], r IN edges | result + [startNode(r), endNode(r)]) END AS candidates
+    UNWIND CASE WHEN size(candidates) = 0 THEN [null] ELSE candidates END AS n
+    WITH DISTINCT n, edges
+    RETURN collect(CASE WHEN n IS NULL THEN null ELSE
+               {id: elementId(n), labels: labels(n), properties: properties(n)} END) AS nodes,
+           [r IN edges | {id: elementId(r), source: elementId(startNode(r)), target: elementId(endNode(r)),
+                          type: type(r), properties: properties(r)}] AS edges
+    """
+
+
 @router.get("/connection")
 def graph_connection(_: User = Depends(get_current_user)):
     """Return the worker's authenticated connection observation without a network probe."""
@@ -143,7 +182,7 @@ def graph_visualization(
         return {"nodes": [], "edges": [], "links": []}
     owner_id = None if scope.unrestricted else current_user.id
     if scope.unrestricted:
-        return _visualization(db, scope, owner_id, limit, edge_limit)
+        return _visualization(db, scope, owner_id, limit, edge_limit, relationship)
 
     if relationship and relationship not in RELATIONSHIP_TYPES:
         raise HTTPException(422, "Unsupported relationship type.")
@@ -251,7 +290,8 @@ def _portal_visualization(db, scope, owner_id, limit, edge_limit, before, search
     return {**graph, "links": graph["edges"], "next_before": next_before}
 
 
-def _visualization(db: Session, scope: DataScope, owner_id: int | None, limit: int, edge_limit: int):
+def _visualization(db: Session, scope: DataScope, owner_id: int | None, limit: int, edge_limit: int,
+                   relationship: str = ""):
     """Use PostgreSQL-authorized IDs to read the existing Neo4j projection."""
     logs_query = db.query(LogEntry.id)
     alerts_query = db.query(Alert.id)
@@ -288,66 +328,16 @@ def _visualization(db: Session, scope: DataScope, owner_id: int | None, limit: i
         )
         log_ids = list(dict.fromkeys([*log_ids, *(row[0] for row in source_ids)]))
 
-    node_query = """
-    MATCH (e:Event)
-    WHERE e.log_id IN $log_ids
-      AND ($owner_id IS NULL OR e.owner_id IS NULL OR e.owner_id = $owner_id)
-    WITH collect(e) AS events
-    UNWIND events AS e
-    OPTIONAL MATCH (e)--(related)
-    WITH collect(DISTINCT e) + collect(DISTINCT related) AS candidates
-    UNWIND candidates AS n
-    WITH DISTINCT n
-    WHERE CASE
-      WHEN 'Event' IN labels(n) THEN n.log_id IN $log_ids AND ($owner_id IS NULL OR n.owner_id IS NULL OR n.owner_id = $owner_id)
-      WHEN 'Alert' IN labels(n) THEN n.alert_id IN $alert_ids AND ($owner_id IS NULL OR n.owner_id IS NULL OR n.owner_id = $owner_id)
-      ELSE true
-    END
-    RETURN
-        elementId(n) AS id,
-        labels(n) AS labels,
-        properties(n) AS properties
-    LIMIT $limit
-    """
-
-    params = {"log_ids": log_ids, "alert_ids": alert_ids, "limit": limit, "owner_id": owner_id}
-    edge_query = """
-    MATCH (a)-[r]->(b)
-    WHERE elementId(a) IN $node_ids AND elementId(b) IN $node_ids
-    RETURN elementId(r) AS id, elementId(a) AS source, elementId(b) AS target,
-           type(r) AS type, properties(r) AS properties
-    LIMIT $edge_limit
-    """
-    if owner_id is None:
-        nodes_result = graph_client.run_read(node_query, params)
-        if nodes_result is None:
-            raise HTTPException(503, "Failed to read graph nodes from Neo4j.")
-        edges_result = graph_client.run_read(edge_query, {
-            "node_ids": [item["id"] for item in nodes_result], "edge_limit": edge_limit,
-        }) if nodes_result else []
-    else:
-        # Fetch nodes and edges in a single read transaction and Bolt round trip.
-        graph_query = f"""
-        CALL {{
-            {node_query}
-        }}
-        WITH collect({{id: id, labels: labels, properties: properties}}) AS nodes
-        CALL {{
-            WITH nodes
-            WITH [node IN nodes | node.id] AS node_ids
-            MATCH (a)-[r]->(b)
-            WHERE elementId(a) IN node_ids AND elementId(b) IN node_ids
-            WITH a, b, r LIMIT $edge_limit
-            RETURN collect({{id: elementId(r), source: elementId(a), target: elementId(b),
-                             type: type(r), properties: properties(r)}}) AS edges
-        }}
-        RETURN nodes, edges
-        """
-        rows = graph_client.run_read(graph_query, {**params, "edge_limit": edge_limit})
-        if rows is None:
-            raise HTTPException(503, "Failed to read the selected projection from Neo4j.")
-        nodes_result = rows[0]["nodes"] if rows else []
-        edges_result = rows[0]["edges"] if rows else []
+    params = {
+        "log_ids": log_ids, "alert_ids": alert_ids, "owner_id": owner_id,
+        "relationship": relationship, "edge_limit": edge_limit,
+    }
+    rows = graph_client.run_read(_admin_graph_projection_query(), params)
+    if rows is None:
+        raise HTTPException(503, "Failed to read the selected projection from Neo4j.")
+    graph = rows[0] if rows else {"nodes": [], "edges": []}
+    nodes_result = graph["nodes"] or []
+    edges_result = graph["edges"] or []
     if edges_result is None:
         raise HTTPException(503, "Failed to read graph relationships from Neo4j.")
 

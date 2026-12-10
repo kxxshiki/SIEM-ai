@@ -5,7 +5,7 @@ import axios from "axios";
 // fallback port because 5173 is already in use.
 const API_URL: string = import.meta.env.DEV
   ? "/api/v1"
-  : import.meta.env.VITE_API_URL ?? "http://localhost:8000/api/v1";
+  : import.meta.env.VITE_API_URL ?? "/api/v1";
 export const TOKEN_KEY = "siem-token";
 // Login includes password verification and database writes; a one-second
 // cutoff falsely reports a server failure on cold or busy connections.

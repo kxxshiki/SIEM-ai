@@ -1,3 +1,5 @@
+import pytest
+
 from app.config import settings
 from app.core.security import get_password_hash, verify_password
 from app.core.security import create_access_token
@@ -63,18 +65,47 @@ def test_registration_requires_approval_even_if_legacy_setting_is_off(client, ou
     assert login(client, "alice", GOOD_PW).json()["detail"]["code"] == "approval_required"
 
 
-def test_default_admin_is_seeded_once_and_password_is_hashed():
+def test_first_admin_uses_only_configured_credentials_and_password_is_hashed(monkeypatch):
+    monkeypatch.setattr(settings, "ENV", "development")
+    monkeypatch.setattr(settings, "ADMIN_USERNAME", "admin")
+    monkeypatch.setattr(settings, "ADMIN_EMAIL", "admin@siem.local")
+    monkeypatch.setattr(settings, "ADMIN_PASSWORD", GOOD_PW)
     with SessionLocal() as db:
         assert ensure_default_admin(db) is True
         admin = db.query(User).filter_by(username="admin").one()
         assert admin.role == UserRole.admin and admin.status == "active"
-        assert admin.hashed_password != "admin123"
-        assert verify_password("admin123", admin.hashed_password)
+        assert admin.hashed_password != GOOD_PW
+        assert verify_password(GOOD_PW, admin.hashed_password)
         admin.username = "renamed-admin"
         admin.hashed_password = get_password_hash(GOOD_PW)
         db.commit()
         assert ensure_default_admin(db) is False
         assert db.query(User).filter_by(username="admin").count() == 0
+
+
+def test_first_admin_bootstrap_requires_explicit_credentials(monkeypatch):
+    monkeypatch.setattr(settings, "ENV", "production")
+    monkeypatch.setattr(settings, "ADMIN_USERNAME", "admin")
+    monkeypatch.setattr(settings, "ADMIN_EMAIL", "")
+    monkeypatch.setattr(settings, "ADMIN_PASSWORD", "")
+    with SessionLocal() as db:
+        with pytest.raises(RuntimeError, match="First startup requires"):
+            ensure_default_admin(db)
+        assert db.query(User).filter(User.role == UserRole.admin).count() == 0
+
+
+def test_production_bootstrap_uses_one_time_configured_credentials(monkeypatch):
+    monkeypatch.setattr(settings, "ENV", "production")
+    monkeypatch.setattr(settings, "ADMIN_USERNAME", "release-root")
+    monkeypatch.setattr(settings, "ADMIN_EMAIL", "release-root@security.example")
+    monkeypatch.setattr(settings, "ADMIN_PASSWORD", "Violet!Raven9QuartzCloud#")
+    with SessionLocal() as db:
+        assert ensure_default_admin(db) is True
+        admin = db.query(User).filter_by(username="release-root").one()
+        assert admin.email == "release-root@security.example"
+        assert admin.hashed_password != settings.ADMIN_PASSWORD
+        assert verify_password(settings.ADMIN_PASSWORD, admin.hashed_password)
+        assert ensure_default_admin(db) is False
 
 
 def test_admin_can_create_admin_but_regular_user_cannot(client):

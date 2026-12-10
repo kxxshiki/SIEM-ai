@@ -2,6 +2,7 @@
 from functools import lru_cache
 from pathlib import Path
 from typing import List, Literal
+from urllib.parse import parse_qs, urlsplit
 
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -14,7 +15,7 @@ INSECURE_SECRETS = {
 
 class Settings(BaseSettings):
     # Environment: "development" or "production"
-    ENV: str = "development"
+    ENV: Literal["development", "production"] = "development"
 
     DATABASE_URL: str
     DATABASE_POOL_SIZE: int = 5
@@ -55,10 +56,10 @@ class Settings(BaseSettings):
     BACKEND_URL: str = "http://localhost:8000"
     CORS_ORIGINS: str = "http://localhost:3000,http://localhost:5173"
 
-    # Dev-only analyst seed. Default admin is bootstrapped separately when no admin exists.
+    # One-time admin bootstrap values are consumed only when the database has no admin.
     SEED_DEFAULT_USERS: bool = False
-    # Legacy environment fields retained so older deployments still load their config.
     ADMIN_USERNAME: str = "admin"
+    ADMIN_EMAIL: str = ""
     ADMIN_PASSWORD: str = ""
     ANALYST_USERNAME: str = "analyst"
     ANALYST_PASSWORD: str = ""
@@ -171,6 +172,49 @@ class Settings(BaseSettings):
 
         if self.SEED_DEFAULT_USERS:
             problems.append("SEED_DEFAULT_USERS must be false")
+
+        def endpoint(label: str, value: str, schemes: set[str], *, https_only: bool = False):
+            try:
+                parsed = urlsplit(value)
+                hostname = (parsed.hostname or "").lower().rstrip(".")
+            except ValueError:
+                parsed, hostname = None, ""
+            if (parsed is None or parsed.scheme.lower() not in schemes or not hostname
+                    or hostname in {"localhost", "localhost.localdomain", "127.0.0.1", "::1"}
+                    or hostname.endswith(".localhost") or hostname.endswith(".local")):
+                problems.append(f"{label} must use a reachable non-local deployment endpoint")
+                return None
+            if https_only and parsed.scheme.lower() != "https":
+                problems.append(f"{label} must use HTTPS")
+            return parsed
+
+        database = endpoint("DATABASE_URL", self.DATABASE_URL,
+                            {"postgres", "postgresql", "postgresql+psycopg2", "postgresql+psycopg"})
+        if database is not None:
+            if not database.username or not database.password:
+                problems.append("DATABASE_URL must use a managed database credential")
+            if parse_qs(database.query).get("sslmode", [""])[0] != "verify-full":
+                problems.append("DATABASE_URL must set sslmode=verify-full")
+
+        redis = endpoint("REDIS_URL", self.REDIS_URL, {"rediss"})
+        if redis is not None and not redis.password:
+            problems.append("REDIS_URL must include an authentication credential")
+        endpoint("NEO4J_URI", self.NEO4J_URI, {"bolt+s", "neo4j+s"})
+        if not self.NEO4J_USER or not self.NEO4J_PASSWORD:
+            problems.append("NEO4J_USER and NEO4J_PASSWORD must be configured")
+
+        endpoint("FRONTEND_URL", self.FRONTEND_URL, {"https"}, https_only=True)
+        endpoint("BACKEND_URL", self.BACKEND_URL, {"https"}, https_only=True)
+        origins = [origin.strip() for origin in self.CORS_ORIGINS.split(",") if origin.strip()]
+        if not origins:
+            problems.append("CORS_ORIGINS must include the deployed HTTPS portal origin")
+        for origin in origins:
+            endpoint("CORS_ORIGINS", origin, {"https"}, https_only=True)
+
+        if self.AI_PROVIDER == "ollama":
+            problems.append("AI_PROVIDER=ollama is a local-only provider and cannot be used in production")
+        elif not self.GEMINI_API_KEY.get_secret_value():
+            problems.append("GEMINI_API_KEY must be configured for production investigations")
 
         if problems:
             raise ValueError(

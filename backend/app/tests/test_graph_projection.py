@@ -2,6 +2,18 @@ from types import SimpleNamespace
 from contextlib import nullcontext
 
 from app.graph import graph_client, graph_sync_service
+from app.api.v1.graph import _admin_graph_projection_query
+
+
+def test_admin_visualization_keeps_bounded_seed_neighborhood_relationships():
+    query = _admin_graph_projection_query()
+    assert "WHERE e.log_id IN $log_ids" in query
+    assert "OPTIONAL MATCH (e)-[near]-(neighbor)" in query
+    assert "neighbor.alert_id IN $alert_ids" in query
+    assert "OPTIONAL MATCH (neighbor:Alert)-[mapped:MAPPED_TO]->(technique:MitreTechnique)" in query
+    assert "collect(DISTINCT near) + collect(DISTINCT mapped)" in query
+    assert "startNode(r)" in query and "endNode(r)" in query
+    assert "LIMIT $limit" not in query
 
 
 def test_neo4j_driver_retries_after_a_failed_check(monkeypatch):

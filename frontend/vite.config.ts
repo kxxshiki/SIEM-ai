@@ -1,4 +1,4 @@
-import { createLogger, type Logger, type Plugin } from "vite";
+import { createLogger, loadEnv, type Logger, type Plugin } from "vite";
 import { defineConfig } from "vitest/config";
 import react from "@vitejs/plugin-react";
 import { fileURLToPath, URL } from "node:url";
@@ -32,7 +32,20 @@ const frontendStatus: Plugin = {
   },
 };
 
-export default defineConfig({
+export default defineConfig(({ mode }) => {
+  const buildEnv = loadEnv(mode, process.cwd(), "VITE_");
+  const apiUrl = buildEnv.VITE_API_URL ?? "/api/v1";
+  if (mode === "production" && !apiUrl.startsWith("/")) {
+    let endpoint: URL | undefined;
+    try { endpoint = new URL(apiUrl); } catch { /* Invalid values fail below. */ }
+    const hostname = endpoint?.hostname.toLowerCase().replace(/\.$/, "") ?? "";
+    if (endpoint?.protocol !== "https:" || !hostname || hostname === "localhost"
+        || hostname === "127.0.0.1" || hostname === "::1" || hostname.endsWith(".localhost")
+        || hostname.endsWith(".local")) {
+      throw new Error("Production VITE_API_URL must be a same-origin path or a public HTTPS API URL.");
+    }
+  }
+  return {
   customLogger: frontendLogger,
   plugins: [react(), frontendStatus],
   resolve: {
@@ -64,4 +77,5 @@ export default defineConfig({
     setupFiles: ["./src/test/setup.ts"],
     css: false,
   },
+  };
 });

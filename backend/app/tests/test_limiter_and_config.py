@@ -57,9 +57,13 @@ def test_counters_work_against_fake_redis(monkeypatch):
 
 
 def _prod(**kw):
-    base = dict(_env_file=None, DATABASE_URL="postgresql://u:p@localhost/siem_test",
+    base = dict(_env_file=None, DATABASE_URL="postgresql://u:p@db.example.net/siem?sslmode=verify-full",
                 ENV="production", SECRET_KEY="x" * 40, REDIS_ENABLED=True,
-                DEV_CONSOLE_DELIVERY=False, SEED_DEFAULT_USERS=False)
+                REDIS_URL="rediss://default:test-only@cache.example.net:6380/0",
+                NEO4J_URI="bolt+s://graph.example.net:7687", NEO4J_USER="siem",
+                NEO4J_PASSWORD="test-only", FRONTEND_URL="https://siem.example.net",
+                BACKEND_URL="https://api.example.net", CORS_ORIGINS="https://siem.example.net",
+                GEMINI_API_KEY="test-only", DEV_CONSOLE_DELIVERY=False, SEED_DEFAULT_USERS=False)
     base.update(kw)
     return Settings(**base)
 
@@ -74,7 +78,22 @@ def test_valid_production_config_loads():
     {"REDIS_ENABLED": False},
     {"DEV_CONSOLE_DELIVERY": True},
     {"SEED_DEFAULT_USERS": True},
+    {"DATABASE_URL": "postgresql://u:p@localhost/siem?sslmode=verify-full"},
+    {"DATABASE_URL": "postgresql://u:p@db.example.net/siem?sslmode=require"},
+    {"DATABASE_URL": "postgresql://db.example.net/siem?sslmode=verify-full"},
+    {"REDIS_URL": "redis://cache.example.net:6379/0"},
+    {"REDIS_URL": "rediss://cache.example.net:6380/0"},
+    {"NEO4J_URI": "bolt://127.0.0.1:7687"},
+    {"FRONTEND_URL": "http://localhost:5173"},
+    {"CORS_ORIGINS": "*"},
+    {"GEMINI_API_KEY": ""},
+    {"AI_PROVIDER": "ollama"},
 ])
 def test_unsafe_production_config_refuses_to_start(bad):
     with pytest.raises(ValidationError):
         _prod(**bad)
+
+
+def test_unknown_environment_name_is_rejected_instead_of_bypassing_production_checks():
+    with pytest.raises(ValidationError):
+        _prod(ENV="prod")

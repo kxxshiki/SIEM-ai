@@ -44,6 +44,7 @@ for _quiet_logger in (
 from app.db.postgres import engine, SessionLocal
 from app.db.base import Base
 from app.config import settings
+from app.core.password_policy import password_problems
 
 # Import all models so SQLAlchemy registers them before create_all()
 from app.ml.models.user import User, UserRole, UserStatus
@@ -170,20 +171,48 @@ app.openapi = custom_openapi
 
 
 def ensure_default_admin(db):
-    """Create the one-time initial admin only while the database has no admins."""
+    """Create the one-time initial admin only from explicitly configured credentials."""
     if db.query(User).filter(User.role == UserRole.admin).first() is not None:
         return False
-    username_taken = db.query(User).filter(User.username == "admin").first() is not None
-    email_taken = db.query(User).filter(User.email == "admin@siem.local").first() is not None
-    if username_taken or email_taken:
-        logging.getLogger("siem.startup").warning(
-            "Default admin bootstrap skipped because the default username or email is already in use"
+    username = settings.ADMIN_USERNAME.strip()
+    email = settings.ADMIN_EMAIL.strip()
+    password = settings.ADMIN_PASSWORD
+    if not settings.is_production and not email and not password:
+        logging.getLogger("siem.startup").info(
+            "Initial admin bootstrap is unset; skipping admin creation in development."
         )
         return False
+    local_part, separator, domain = email.partition("@")
+    valid_email = bool(
+        separator
+        and local_part
+        and domain
+        and "@" not in domain
+        and "." in domain
+        and not any(char.isspace() for char in email)
+    )
+    problems = password_problems(password, username=username, email=email)
+    unsafe_production_identity = settings.is_production and (
+        username.lower() == "admin" or domain.lower().endswith(("localhost", ".local"))
+    )
+    if not username or not valid_email or problems or unsafe_production_identity:
+        raise RuntimeError(
+            "First startup requires ADMIN_USERNAME, ADMIN_EMAIL, and ADMIN_PASSWORD "
+            "in the environment; the password must satisfy the account policy. "
+            "Production also requires a non-default username and public email domain."
+        )
+
+    username_taken = db.query(User).filter(User.username == username).first() is not None
+    email_taken = db.query(User).filter(User.email == email).first() is not None
+    if username_taken or email_taken:
+        raise RuntimeError(
+            "The configured first-admin identity conflicts with an existing account; "
+            "choose a distinct ADMIN_USERNAME and ADMIN_EMAIL."
+        )
     db.add(User(
-        username="admin",
-        email="admin@siem.local",
-        hashed_password=get_password_hash("admin123"),
+        username=username,
+        email=email,
+        hashed_password=get_password_hash(password),
         role=UserRole.admin,
         status=UserStatus.active.value,
         email_verified_at=datetime.utcnow(),
@@ -209,10 +238,12 @@ def on_startup():
 
     db = SessionLocal()
     try:
-        # Bootstrap one hashed default admin only when the database has no admin.
-        # Once its credentials are changed, the existing admin row prevents reseeding.
         ensure_default_admin(db)
+    except Exception:
+        db.close()
+        raise
 
+    try:
         # Existing opt-in analyst seed remains available for development.
         if settings.SEED_DEFAULT_USERS:
             for username, password, role in (
@@ -248,6 +279,8 @@ def on_startup():
         logging.getLogger("siem.startup").exception(
             "Database startup seeding failed unexpectedly"
         )
+        if settings.is_production:
+            raise
     finally:
         db.close()
 
