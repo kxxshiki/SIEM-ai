@@ -8,14 +8,25 @@ from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse
 from sqlalchemy.exc import SQLAlchemyError
 
-# Logging configuration
+# Keep service output useful in local development: state changes and errors are
+# visible, while request access logs, SQL chatter, and retry polling stay quiet.
 logging.basicConfig(
-    level=logging.INFO,
+    level=logging.ERROR,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
-
-# Hide individual investigation INFO logs
-logging.getLogger("siem.investigation").setLevel(logging.WARNING)
+logging.getLogger().setLevel(logging.ERROR)
+logging.getLogger("siem.startup").setLevel(logging.INFO)
+logging.getLogger("siem.startup").addFilter(
+    lambda record: record.levelno < logging.WARNING or record.levelno >= logging.ERROR
+)
+logging.getLogger("siem.database").setLevel(logging.INFO)
+logging.getLogger("siem.graph").setLevel(logging.ERROR)
+logging.getLogger("siem.graph.connection").setLevel(logging.INFO)
+for _quiet_logger in (
+    "uvicorn.access", "uvicorn.error", "sqlalchemy.engine", "sqlalchemy.pool",
+    "neo4j.notifications", "httpx", "httpcore", "watchfiles",
+):
+    logging.getLogger(_quiet_logger).setLevel(logging.ERROR)
 
 from app.db.postgres import engine, SessionLocal
 from app.db.base import Base
@@ -174,6 +185,12 @@ def on_startup():
     Initialize database tables, default users, and MITRE ATT&CK mappings.
     """
 
+    # Verify the configured PostgreSQL endpoint before initialization and emit
+    # one concise startup status rather than individual SQL statements.
+    with engine.connect() as connection:
+        connection.exec_driver_sql("SELECT 1")
+    logging.getLogger("siem.database").info("PostgreSQL connected.")
+
     # Create database tables.
     Base.metadata.create_all(bind=engine)
 
@@ -223,6 +240,7 @@ def on_startup():
 
     graph_sync_worker.start()
     upload_worker.recover_queued()
+    logging.getLogger("siem.startup").info("Backend ready.")
 
 
 @app.on_event("shutdown")

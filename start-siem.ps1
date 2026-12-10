@@ -139,11 +139,7 @@ if (-not (Test-TcpPort '127.0.0.1' 5173)) {
 }
 $webStatus = Wait-Http 'http://127.0.0.1:5173/'
 
-if (-not (Test-TcpPort $endpoints.graph_host $endpoints.graph_port)) {
-    Write-Warning 'Neo4j Bolt is not listening. API and frontend are up, but graph synchronization will retry until the existing Desktop DBMS starts.'
-}
-
 Write-Host "SIEM backend:  http://localhost:8000 (HTTP $apiStatus)"
 Write-Host "SIEM frontend: http://localhost:5173 (HTTP $webStatus)"
 Write-Host "PostgreSQL:    $($endpoints.pg_host):$($endpoints.pg_port) reachable"
-Write-Host "Neo4j Bolt:    $(if (Test-TcpPort $endpoints.graph_host $endpoints.graph_port) { 'reachable' } else { 'unavailable; see warning above' })"
+Write-Host "Neo4j Bolt:    $(if (Test-TcpPort $endpoints.graph_host $endpoints.graph_port) { 'reachable' } else { 'unavailable; automatic retry active' })"

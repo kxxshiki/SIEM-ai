@@ -15,6 +15,7 @@ from neo4j.exceptions import AuthError, Neo4jError, ServiceUnavailable, SessionE
 from app.config import settings
 
 logger = logging.getLogger("siem.graph")
+connection_logger = logging.getLogger("siem.graph.connection")
 DATABASE = settings.NEO4J_DATABASE or "neo4j"
 _driver = None
 _lock = threading.RLock()
@@ -97,32 +98,43 @@ def check_connectivity(force: bool = False) -> bool:
             return _available
         if not force and _available and now - _last_check < RETRY_SECONDS:
             return True
+        previous_error = _last_error
         driver = get_driver()
         if driver is None:
             _available = False
             _last_check = now
             _retry_after = now + RETRY_SECONDS
+            if previous_error != _last_error:
+                connection_logger.info("Neo4j unavailable; retry will run automatically.")
             return False
         try:
             with driver.session(database=DATABASE) as session:
                 session.run(Query("RETURN 1", timeout=settings.NEO4J_READINESS_TIMEOUT_SECONDS)).consume()
+            newly_available = not _available
             _available = True
             _last_error = None
             _last_check = now
             _retry_after = 0.0
             _retry_delay = 0
             _last_success_at = time.time()
+            if newly_available:
+                connection_logger.info("Neo4j connected (%s, database %s).", _uri_label(), DATABASE)
             return True
         except Exception as exc:
             if _available and _last_check > now:
                 return True  # A concurrent query already confirmed connectivity.
+            was_available = _available
+            previous_error = _last_error
             _available = False
             _last_check = now
             _retry_delay = min(MAX_RETRY_SECONDS, max(RETRY_SECONDS, _retry_delay * 2))
             _retry_after = time.monotonic() + _retry_delay
             detail = str(exc).partition("\n")[0][:240]
             _last_error = f"{type(exc).__name__}: {detail}"
-            logger.warning("Neo4j is unavailable at %s: %s", _uri_label(), _last_error)
+            if isinstance(exc, AuthError):
+                logger.error("Neo4j authentication failed at %s (%s).", _uri_label(), type(exc).__name__)
+            elif previous_error is None or was_available:
+                connection_logger.info("Neo4j unavailable at %s; automatic retry is active (%s).", _uri_label(), type(exc).__name__)
             return False
 
 
