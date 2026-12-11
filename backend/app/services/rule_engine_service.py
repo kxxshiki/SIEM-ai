@@ -16,6 +16,7 @@ from app.models.detection_rule import DetectionRule
 from app.core.redis_client import (
     increment_and_get_count,
     increment_and_get_counts_batch_per_item,
+    get_counts_batch_per_item,
 )
 from app.services import mitre_mapping_service
 from app.services.normalization_service import EXECUTION_AUDIT_TYPES, has_suspicious_execution
@@ -261,13 +262,14 @@ def evaluate_batch(
     log_ids: List[int],
     *,
     correlation_scope: str = "system",
+    count_thresholds: bool = True,
 ) -> List[Dict[str, Any]]:
     """
     Evaluate normalized logs in a batch.
 
     Each generated alert retains the ID of its corresponding database log.
-    Redis counters are incremented in a batch, and individual counter results
-    are mapped back to the matching rows.
+    Redis counters are incremented during ingestion and read without mutation
+    when reprocessing existing log rows.
     """
     if not rows:
         if log_ids:
@@ -313,9 +315,8 @@ def evaluate_batch(
 
     # Retrieve one counter result for each threshold-eligible row.
     if redis_items:
-        redis_counts = increment_and_get_counts_batch_per_item(
-            redis_items
-        )
+        redis_counts = (increment_and_get_counts_batch_per_item(redis_items) if count_thresholds
+                        else get_counts_batch_per_item(redis_items))
 
         if redis_counts is None or len(redis_counts) != len(redis_items):
             raise RuntimeError(

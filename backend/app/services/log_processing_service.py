@@ -16,7 +16,7 @@ import tempfile
 import time
 from typing import Any, Sequence
 
-from sqlalchemy import delete, insert, select, text, update
+from sqlalchemy import delete, func, insert, select, text, update
 from sqlalchemy.orm import Session
 
 from app.core import ttl_cache
@@ -128,6 +128,75 @@ def process_uploaded_logs_batch(
         completed,
         failed,
     )
+
+
+def reprocess_existing_upload(upload_id: int, actor: str) -> None:
+    """Rerun detection over stored rows, adding only alerts not already represented."""
+    db = SessionLocal()
+    new_alert_ids: list[int] = []
+    try:
+        upload = db.scalar(select(Upload).where(Upload.id == upload_id).with_for_update())
+        if upload is None or upload.status != "processing":
+            return
+        username = upload.username
+        last_id = 0
+        while batch := db.scalars(select(LogEntry).where(LogEntry.upload_id == upload_id, LogEntry.id > last_id)
+                                  .order_by(LogEntry.id).limit(BATCH_SIZE)).all():
+            last_id = batch[-1].id
+            rows = [{column.name: getattr(log, column.name) for column in LogEntry.__table__.columns} for log in batch]
+            ids = [log.id for log in batch]
+            rule_alerts = rule_engine_service.evaluate_batch(rows, ids, correlation_scope=username, count_thresholds=False)
+            already_flagged = {alert["log_id"] for alert in rule_alerts}
+            ml_alerts = ml_service.evaluate_batch(rows, ids, skip_ids=already_flagged)
+            custom_alerts = rule_engine_service.evaluate_custom_rules(db, rows, ids)
+            candidates = rule_alerts + ml_alerts + custom_alerts
+            if not candidates:
+                continue
+            existing = set(db.execute(select(Alert.log_id, Alert.alert_type, Alert.rule_name)
+                                      .where(Alert.log_id.in_(ids))).all())
+            unique = []
+            for alert in candidates:
+                signature = (alert.get("log_id"), alert.get("alert_type"), alert.get("rule_name"))
+                if signature in existing:
+                    continue
+                existing.add(signature)
+                unique.append({**alert, "upload_id": upload_id})
+            if unique:
+                inserted = db.execute(insert(Alert).returning(Alert.id, Alert.log_id), unique).all()
+                new_alert_ids.extend(row.id for row in inserted)
+                db.execute(insert(GraphSyncOutbox), [
+                    {"sync_key": f"alert:{alert_id}", "log_id": log_id, "alert_id": alert_id}
+                    for alert_id, log_id in inserted
+                ])
+            db.commit()
+        upload = db.scalar(select(Upload).where(Upload.id == upload_id).with_for_update())
+        if upload is None:
+            return
+        upload.alerts_created = db.scalar(select(func.count(Alert.id)).where(Alert.upload_id == upload_id)) or 0
+        upload.status = "completed"
+        upload.error_message = None
+        db.add(AuditLog(user=actor, action="reprocess_log_upload", target=f"{upload.filename or 'Upload'} [#{upload_id}]"))
+        db.commit()
+        for start in range(0, len(new_alert_ids), INVESTIGATION_BATCH_SIZE):
+            investigation_worker.enqueue(new_alert_ids[start:start + INVESTIGATION_BATCH_SIZE])
+        graph_sync_worker.notify()
+        ttl_cache.invalidate_prefix("summary:")
+        ttl_cache.invalidate_prefix("graph-")
+    except Exception:
+        db.rollback()
+        logger.exception("Reprocessing failed for upload_id=%s", upload_id)
+        try:
+            upload = db.scalar(select(Upload).where(Upload.id == upload_id).with_for_update())
+            if upload and upload.status == "processing":
+                upload.status = "completed"
+                upload.error_message = "Reprocessing failed. Existing logs and alerts were retained. Retry the action."
+                db.add(AuditLog(user=actor, action="reprocess_log_upload_failed", target=f"{upload.filename or 'Upload'} [#{upload_id}]"))
+                db.commit()
+        except Exception:
+            db.rollback()
+            logger.exception("Could not record reprocessing failure for upload_id=%s", upload_id)
+    finally:
+        db.close()
 
 
 def process_uploaded_logs(

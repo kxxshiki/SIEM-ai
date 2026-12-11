@@ -43,7 +43,7 @@ from app.schemas.log import LogListResponse, UploadHistoryItem
 from app.services.log_parser_service import parse_file_content
 from app.services.log_processing_service import MAX_FILES_PER_BATCH
 from app.services.normalization_service import normalize
-from app.services import rule_engine_service, ml_service, upload_worker, graph_sync_worker
+from app.services import rule_engine_service, ml_service, upload_worker, graph_sync_worker, log_processing_service
 from app.services.notifications import register_batch
 from app.services.alert_investigation_service import investigate_alerts_batch
 
@@ -303,14 +303,21 @@ def _queue_uploads(files: list[UploadFile], db: Session, user: User, background_
             duplicates = [(key, result) for key, result in fingerprint_results if result["status"] == "duplicate"]
             if duplicates:
                 existing = {
-                    (format, digest): upload_id for format, digest, upload_id in db.execute(
-                        select(UploadFingerprint.format, UploadFingerprint.digest, UploadFingerprint.upload_id)
+                    (format, digest): upload for format, digest, upload in db.execute(
+                        select(UploadFingerprint.format, UploadFingerprint.digest, Upload)
+                        .join(Upload, Upload.id == UploadFingerprint.upload_id)
                         .where(UploadFingerprint.user_id == user.id,
                                tuple_(UploadFingerprint.format, UploadFingerprint.digest).in_({key for key, _ in duplicates}))
                     )
                 }
                 for key, result in duplicates:
-                    result["upload_id"] = existing.get(key, 0)
+                    upload = existing.get(key)
+                    if upload:
+                        result["upload_id"] = upload.id
+                        result["duplicate_upload"] = {
+                            "id": upload.id, "filename": upload.filename, "size_bytes": upload.size_bytes,
+                            "created_at": upload.created_at, "status": upload.status,
+                        }
             logger.info("Staged upload batch files=%s queued=%s staging=%.3fs database=%.3fs",
                         len(files), len(jobs), staged_at - started, time.perf_counter() - staged_at)
         register_batch(db, user, [job[0] for job in jobs], sum(result["status"] == "failed" for result in results),
@@ -722,15 +729,12 @@ def list_uploads(
     return query.order_by(Upload.created_at.desc(), Upload.id.desc()).limit(limit).all()
 
 
-def _delete_upload_records(db: Session, uploads: list[Upload], actor: str, *, bulk: bool) -> dict:
-    ids = [upload.id for upload in uploads]
+def _queue_upload_graph_deletions(db: Session, ids: list[int], batch: str, queued_at: datetime) -> bool:
     if not ids:
-        return {"deleted_ids": [], "graph_batch": None}
+        return False
     # Build bounded graph deletion receipts in PostgreSQL. Materializing every
     # log and alert ID in Python held the exclusive projection lock while large
     # result sets crossed the DB connection and could block all graph workers.
-    batch = uuid4().hex
-    queued_at = datetime.utcnow()
     receipt_insert = db.execute(text("""
         WITH log_rows AS (
             SELECT id, ((row_number() OVER (ORDER BY id) - 1) / 1000)::integer AS batch_no
@@ -762,7 +766,16 @@ def _delete_upload_records(db: Session, uploads: list[Upload], actor: str, *, bu
         LEFT JOIN log_batches AS l USING (batch_no)
         LEFT JOIN alert_batches AS a USING (batch_no)
     """), {"upload_ids": ids, "batch": batch, "queued_at": queued_at})
-    graph_batch = batch if receipt_insert.rowcount else None
+    return bool(receipt_insert.rowcount)
+
+
+def _delete_upload_records(db: Session, uploads: list[Upload], actor: str, *, bulk: bool) -> dict:
+    ids = [upload.id for upload in uploads]
+    if not ids:
+        return {"deleted_ids": [], "graph_batch": None}
+    batch = uuid4().hex
+    queued_at = datetime.utcnow()
+    graph_batch = batch if _queue_upload_graph_deletions(db, ids, batch, queued_at) else None
     alert_ids = select(Alert.id).where(Alert.upload_id.in_(ids)).union(
         select(Alert.id).join(LogEntry, Alert.log_id == LogEntry.id).where(LogEntry.upload_id.in_(ids))
     )
@@ -781,6 +794,168 @@ def _delete_upload_records(db: Session, uploads: list[Upload], actor: str, *, bu
     if graph_batch:
         graph_sync_worker.notify()
     return {"deleted_ids": ids, "graph_batch": graph_batch}
+
+
+def _stage_overwrite_file(file: UploadFile, db: Session) -> tuple[str, int, str]:
+    global _staging_reservations
+    filename = file.filename or "unnamed_file"
+    extension = PurePath(filename).suffix.lower()
+    if extension not in ALLOWED_EXTENSIONS:
+        raise HTTPException(400, "Unsupported file format.")
+    incoming = file.size if file.size is not None else MAX_UPLOAD_BATCH_BYTES
+    if incoming <= 0:
+        raise HTTPException(400, "File is empty.")
+    if incoming > MAX_UPLOAD_BATCH_BYTES:
+        raise HTTPException(413, "Upload requests can contain up to 256 MiB.")
+    staging_dir = Path(settings.UPLOAD_STAGING_DIR).resolve()
+    if _database_upload_budget_reached(db):
+        raise HTTPException(507, "Database storage is temporarily unavailable for new uploads.")
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    with _staging_lock:
+        staged_bytes = 0
+        with os.scandir(staging_dir) as entries:
+            for entry in entries:
+                try:
+                    if entry.is_file(follow_symlinks=False):
+                        staged_bytes += entry.stat(follow_symlinks=False).st_size
+                except FileNotFoundError:
+                    continue
+        requested = _staging_reservations + incoming
+        if staged_bytes + requested > settings.UPLOAD_STAGING_MAX_BYTES or shutil.disk_usage(staging_dir).free - requested < settings.UPLOAD_MIN_FREE_BYTES:
+            raise HTTPException(507, "Upload storage is temporarily unavailable. Try again after pending uploads finish.")
+        _staging_reservations += incoming
+    path: str | None = None
+    try:
+        digest = hashlib.sha256()
+        size = 0
+        with tempfile.NamedTemporaryFile(dir=staging_dir, prefix="siem-upload-", suffix=".stage", delete=False) as staged:
+            path = staged.name
+            while chunk := file.file.read(1024 * 1024):
+                size += len(chunk)
+                if size > MAX_UPLOAD_BATCH_BYTES:
+                    os.unlink(path)
+                    raise HTTPException(413, "Upload requests can contain up to 256 MiB.")
+                staged.write(chunk)
+                digest.update(chunk)
+        if not size:
+            os.unlink(path)
+            raise HTTPException(400, "File is empty.")
+        assert path is not None
+        return path, size, digest.hexdigest()
+    except Exception:
+        if path:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        raise
+    finally:
+        with _staging_lock:
+            _staging_reservations -= incoming
+
+
+@router.post("/uploads/{upload_id}/overwrite", status_code=202)
+def overwrite_upload(
+    upload_id: int,
+    background_tasks: BackgroundTasks,
+    file: Annotated[UploadFile, File()],
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+    session_id: str | None = Depends(get_access_session_id),
+):
+    """Replace one exact duplicate while retaining an audit receipt and shared graph entities."""
+    role = getattr(current_user.role, "value", current_user.role)
+    target = db.scalar(select(Upload).where(Upload.id == upload_id))
+    if target is None or (role != "admin" and not db.scalar(select(Upload.id).where(Upload.id == upload_id, upload_owner(current_user)))):
+        raise HTTPException(404, "Duplicate upload not found.")
+    if target.status in {"queued", "processing"}:
+        raise HTTPException(409, "The matching upload is still processing.")
+    if db.scalar(select(UploadFingerprint.user_id).where(
+        UploadFingerprint.user_id == current_user.id, UploadFingerprint.upload_id == upload_id,
+    )) is None:
+        raise HTTPException(404, "Duplicate upload not found.")
+    path, size, digest = _stage_overwrite_file(file, db)
+    filename = file.filename or "unnamed_file"
+    extension = PurePath(filename).suffix.lower()
+    try:
+        graph_sync_worker.lock_graph_projection(db, exclusive=True)
+        fingerprint = db.scalar(select(UploadFingerprint).where(
+            UploadFingerprint.user_id == current_user.id,
+            UploadFingerprint.format == extension,
+            UploadFingerprint.digest == digest,
+        ).with_for_update())
+        upload = db.scalar(select(Upload).where(Upload.id == upload_id).with_for_update())
+        if fingerprint is None or fingerprint.upload_id != upload_id or upload is None:
+            raise HTTPException(404, "Duplicate upload not found.")
+        if role != "admin" and not db.scalar(select(Upload.id).where(Upload.id == upload_id, upload_owner(current_user))):
+            raise HTTPException(404, "Duplicate upload not found.")
+        if upload.status in {"queued", "processing"}:
+            raise HTTPException(409, "The matching upload is still processing.")
+        batch, queued_at = uuid4().hex, datetime.utcnow()
+        graph_batch = batch if _queue_upload_graph_deletions(db, [upload_id], batch, queued_at) else None
+        alert_ids = select(Alert.id).where(Alert.upload_id == upload_id).union(
+            select(Alert.id).join(LogEntry, Alert.log_id == LogEntry.id).where(LogEntry.upload_id == upload_id)
+        )
+        db.execute(delete(Alert).where(Alert.id.in_(alert_ids)).execution_options(synchronize_session=False))
+        db.execute(delete(LogEntry).where(LogEntry.upload_id == upload_id).execution_options(synchronize_session=False))
+        upload.filename = filename
+        upload.size_bytes = size
+        upload.owner_id = current_user.id
+        upload.session_id = session_id if role == "user" else None
+        upload.logs_parsed = upload.logs_failed = upload.alerts_created = 0
+        upload.status = "queued"
+        upload.error_message = None
+        upload.staging_path = path
+        upload.created_at = queued_at
+        upload.graph_compacted_at = None
+        db.add(AuditLog(user=current_user.username, action="overwrite_log_upload", target=f"{filename} [#{upload_id}]"))
+        owner_session = session_id if role == "user" else None
+        register_batch(db, current_user, [upload_id], session_id=owner_session)
+        db.commit()
+        ttl_cache.invalidate_prefix("summary:")
+        ttl_cache.invalidate_prefix("graph-")
+        if graph_batch:
+            graph_sync_worker.notify()
+        background_tasks.add_task(upload_worker.enqueue, [(upload_id, path, filename, current_user.username)])
+        return {"upload_id": upload_id, "filename": filename, "size_bytes": size, "status": "queued",
+                "logs_parsed": 0, "logs_failed": 0, "alerts_created": 0,
+                "message": "The previous upload was replaced and analysis has been queued.",
+                "graph_batch": graph_batch}
+    except Exception:
+        db.rollback()
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
+
+
+@router.post("/uploads/{upload_id}/reprocess", status_code=202)
+def reprocess_upload(
+    upload_id: int,
+    background_tasks: BackgroundTasks,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Rerun detection over existing log rows without inserting duplicate logs or alerts."""
+    role = getattr(current_user.role, "value", current_user.role)
+    upload = db.scalar(select(Upload).where(Upload.id == upload_id).with_for_update())
+    if upload is None or (role != "admin" and not db.scalar(select(Upload.id).where(Upload.id == upload_id, upload_owner(current_user)))):
+        raise HTTPException(404, "Upload not found.")
+    if upload.status in {"queued", "processing"}:
+        raise HTTPException(409, "The upload is still processing.")
+    if upload.status != "completed":
+        raise HTTPException(409, "Only completed uploads can be reprocessed.")
+    if not db.scalar(select(LogEntry.id).where(LogEntry.upload_id == upload_id).limit(1)):
+        raise HTTPException(409, "This upload has no stored log records to reprocess.")
+    upload.status = "processing"
+    upload.error_message = None
+    db.add(AuditLog(user=current_user.username, action="reprocess_log_upload_started", target=f"{upload.filename or 'Upload'} [#{upload_id}]"))
+    db.commit()
+    background_tasks.add_task(log_processing_service.reprocess_existing_upload, upload_id, current_user.username)
+    return {"upload_id": upload_id, "filename": upload.filename, "status": "processing",
+            "logs_parsed": upload.logs_parsed, "logs_failed": upload.logs_failed,
+            "alerts_created": upload.alerts_created, "message": "Analysis is rerunning over the existing log records."}
 
 
 @router.delete("/admin/uploads")

@@ -73,6 +73,7 @@ export interface UploadResult {
   logs_parsed: number;
   logs_failed: number;
   alerts_created: number;
+  duplicate_upload?: Pick<UploadHistoryItem, "id" | "filename" | "size_bytes" | "created_at" | "status">;
 }
 
 export interface UploadHistoryItem {

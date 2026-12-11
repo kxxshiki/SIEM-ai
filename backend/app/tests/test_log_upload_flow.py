@@ -10,6 +10,7 @@ from app.models.alert import Alert
 from app.models.graph_sync_outbox import GraphSyncOutbox
 from app.models.log_entry import LogEntry
 from app.models.upload import Upload
+from app.ml.models.audit_log import AuditLog
 from app.config import settings
 from app.ml.models.user import UserRole
 from app.services import graph_sync_worker, log_processing_service, upload_worker
@@ -121,6 +122,101 @@ def test_async_user_upload_reports_saved_counts_and_duplicate_attempt_accurately
     assert repeated["upload_id"] == result["upload_id"]
     assert "already uploaded" in repeated["message"].lower()
     assert repeated["logs_parsed"] == repeated["alerts_created"] == 0
+    assert repeated["duplicate_upload"]["id"] == result["upload_id"]
+    assert repeated["duplicate_upload"]["filename"] == "auth.log"
+    assert repeated["duplicate_upload"]["size_bytes"] == len(content)
+    assert repeated["duplicate_upload"]["status"] == "completed"
+
+
+def test_duplicate_overwrite_replaces_only_upload_records_and_keeps_graph_receipt_and_audit(client, monkeypatch, tmp_path):
+    monkeypatch.setattr(settings, "UPLOAD_STAGING_DIR", str(tmp_path))
+    monkeypatch.setattr(graph_sync_worker, "notify", lambda: None)
+    monkeypatch.setattr(log_processing_service.investigation_worker, "enqueue", lambda ids: None)
+    jobs = []
+    monkeypatch.setattr(upload_worker, "enqueue", jobs.extend)
+    user = make_user("overwrite-owner")
+    headers = bearer(login(client, user.username, GOOD_PW).json()["access_token"])
+    content = b"Dec  7 11:05:01 host sshd[42]: Failed password for invalid user backup from 203.0.113.77 port 22 ssh2\n"
+    first = client.post("/api/v1/logs/upload/batch", headers=headers,
+                        files={"files": ("auth.log", content, "text/plain")}).json()["file_results"][0]
+    log_processing_service.process_uploaded_logs_batch(jobs[:])
+    jobs.clear()
+    duplicate = client.post("/api/v1/logs/upload/batch", headers=headers,
+                            files={"files": ("auth.log", content, "text/plain")}).json()["file_results"][0]
+    assert duplicate["status"] == "duplicate"
+
+    other = make_user("overwrite-other")
+    other_headers = bearer(login(client, other.username, GOOD_PW).json()["access_token"])
+    denied = client.post(f"/api/v1/logs/uploads/{first['upload_id']}/overwrite", headers=other_headers,
+                         files={"file": ("auth.log", content, "text/plain")})
+    assert denied.status_code == 404
+
+    response = client.post(f"/api/v1/logs/uploads/{first['upload_id']}/overwrite", headers=headers,
+                           files={"file": ("auth.log", content, "text/plain")})
+    assert response.status_code == 202, response.text
+    assert response.json()["status"] == "queued"
+    assert len(jobs) == 1
+    with SessionLocal() as db:
+        assert db.query(LogEntry).filter_by(upload_id=first["upload_id"]).count() == 0
+        assert db.query(Alert).filter_by(upload_id=first["upload_id"]).count() == 0
+        assert db.query(Upload).filter_by(id=first["upload_id"], status="queued").count() == 1
+        assert db.query(GraphSyncOutbox).filter(GraphSyncOutbox.deletion_batch.isnot(None)).count() == 1
+        assert db.query(AuditLog).filter_by(action="overwrite_log_upload").count() == 1
+
+    log_processing_service.process_uploaded_logs_batch(jobs)
+    with SessionLocal() as db:
+        assert db.query(LogEntry).filter_by(upload_id=first["upload_id"]).count() == 1
+        assert db.query(Alert).filter_by(upload_id=first["upload_id"]).count() == 1
+        assert db.query(AuditLog).filter_by(action="overwrite_log_upload").count() == 1
+
+    deleted = client.delete(f"/api/v1/logs/uploads/{first['upload_id']}", headers=headers)
+    assert deleted.status_code == 204
+    fresh = client.post("/api/v1/logs/upload/batch", headers=headers,
+                        files={"files": ("auth.log", content, "text/plain")}).json()["file_results"][0]
+    assert fresh["status"] == "queued"
+    assert fresh["upload_id"] != first["upload_id"]
+    with SessionLocal() as db:
+        assert db.query(AuditLog).filter_by(action="overwrite_log_upload").count() == 1
+
+
+def test_reprocess_is_repeat_safe_and_does_not_duplicate_logs_alerts_or_graph_rows(client, monkeypatch):
+    monkeypatch.setattr(graph_sync_worker, "notify", lambda: None)
+    monkeypatch.setattr(log_processing_service.investigation_worker, "enqueue", lambda ids: None)
+    jobs = []
+    monkeypatch.setattr(upload_worker, "enqueue", jobs.extend)
+    threshold_modes = []
+    evaluate = log_processing_service.rule_engine_service.evaluate_batch
+    def observe_reprocess_mode(rows, ids, **kwargs):
+        threshold_modes.append(kwargs.get("count_thresholds", True))
+        return evaluate(rows, ids, **kwargs)
+    monkeypatch.setattr(log_processing_service.rule_engine_service, "evaluate_batch", observe_reprocess_mode)
+    user = make_user("reprocess-owner")
+    headers = bearer(login(client, user.username, GOOD_PW).json()["access_token"])
+    content = b"Dec  7 11:05:01 host sshd[42]: Failed password for invalid user backup from 203.0.113.77 port 22 ssh2\n"
+    accepted = client.post("/api/v1/logs/upload/batch", headers=headers,
+                           files={"files": ("auth.log", content, "text/plain")}).json()["file_results"][0]
+    log_processing_service.process_uploaded_logs_batch(jobs[:])
+    endpoint = f"/api/v1/logs/uploads/{accepted['upload_id']}/reprocess"
+    other = make_user("reprocess-other")
+    denied = client.post(endpoint, headers=bearer(login(client, other.username, GOOD_PW).json()["access_token"]))
+    assert denied.status_code == 404
+    before = client.post(endpoint, headers=headers)
+    assert before.status_code == 202, before.text
+    assert before.json()["status"] == "processing"
+    assert threshold_modes[-1] is False
+    with SessionLocal() as db:
+        counts = (db.query(LogEntry).filter_by(upload_id=accepted["upload_id"]).count(),
+                  db.query(Alert).filter_by(upload_id=accepted["upload_id"]).count(),
+                  db.query(GraphSyncOutbox).count())
+        assert counts == (1, 1, 2)
+        assert db.query(AuditLog).filter_by(action="reprocess_log_upload").count() == 1
+    repeated = client.post(endpoint, headers=headers)
+    assert repeated.status_code == 202
+    with SessionLocal() as db:
+        assert db.query(LogEntry).filter_by(upload_id=accepted["upload_id"]).count() == 1
+        assert db.query(Alert).filter_by(upload_id=accepted["upload_id"]).count() == 1
+        assert db.query(GraphSyncOutbox).count() == 2
+        assert db.query(AuditLog).filter_by(action="reprocess_log_upload").count() == 2
 
 
 def test_admin_upload_acknowledges_before_processing_and_keeps_deduplication(client, monkeypatch, tmp_path):

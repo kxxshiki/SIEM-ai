@@ -1,6 +1,6 @@
 ﻿import { useSyncExternalStore } from "react";
 import { api, getErrorMessage, TOKEN_KEY } from "@/lib/api";
-import { invalidatePortalOperationalQueries } from "@/lib/queryCache";
+import { invalidateCachedQueries, invalidatePortalOperationalQueries } from "@/lib/queryCache";
 import type { UploadHistoryItem, UploadResult } from "@/types";
 
 const MAX_FILES = 20;
@@ -174,7 +174,7 @@ async function transfer(batch: Transfer[], token: string | null, controller: Abo
       if (data.file_results.length !== batch.length) throw new Error("The server returned an incomplete upload result.");
       finished = batch.map((item, index) => {
         const result = data.file_results[index];
-        return { ...item, file: result.status === "duplicate" || result.status === "completed" ? undefined : item.file,
+        return { ...item, file: result.status === "completed" ? undefined : item.file,
                  result, state: result.status === "failed" ? "failed" : "received", message: result.message };
       });
     } catch (error) {
@@ -259,6 +259,50 @@ export function forgetUploadResults(ids: Set<number>) {
   void save(removed, true).catch(() => undefined);
 }
 
+export type DuplicateResolution = "skip" | "overwrite" | "reprocess";
+
+export async function resolveDuplicateUploads(items: Transfer[], resolution: DuplicateResolution): Promise<void> {
+  const duplicates = items.filter((item) => item.result?.status === "duplicate" && item.file && item.result.upload_id);
+  if (!duplicates.length) return;
+  if (resolution === "skip") {
+    const skipped = duplicates.map((item) => ({ ...item, file: undefined, message: "Duplicate skipped; the existing upload was kept." }));
+    update(skipped);
+    await save(skipped);
+    return;
+  }
+  const accepted: Transfer[] = [];
+  const failures: string[] = [];
+  const unique = new Map<number, Transfer[]>();
+  for (const item of duplicates) unique.set(item.result!.upload_id, [...(unique.get(item.result!.upload_id) ?? []), item]);
+  for (const group of unique.values()) {
+    const item = group[0];
+    try {
+      let response;
+      if (resolution === "overwrite") {
+        const body = new FormData();
+        body.append("file", item.file!, item.filename);
+        response = await api.post<UploadResult>(`/logs/uploads/${item.result!.upload_id}/overwrite`, body, { timeout: 0 });
+      } else {
+        response = await api.post<UploadResult>(`/logs/uploads/${item.result!.upload_id}/reprocess`, undefined, { timeout: 0 });
+      }
+      accepted.push(...group.map((duplicate) => ({ ...duplicate, file: undefined, state: "received" as const,
+        result: { ...duplicate.result!, ...response.data }, serverStatus: response.data.status, message: response.data.message })));
+    } catch (error) {
+      failures.push(`${item.filename}: ${getErrorMessage(error, `Could not ${resolution} this upload.`)}`);
+    }
+  }
+  if (accepted.length) {
+    update(accepted);
+    await save(accepted);
+    invalidateCachedQueries("admin-", true);
+    invalidateCachedQueries("staff:alerts", true);
+    invalidateCachedQueries("graph-", true);
+    invalidatePortalOperationalQueries(session ?? "");
+  }
+  if (failures.length) throw new Error(failures.join(" "));
+  scheduleTracking();
+}
+
 export async function retryUpload(id: string) {
   const item = transfers.find((entry) => entry.id === id);
   if (!item?.file || (item.serverStatus ?? item.state) !== "failed" || sessionId(localStorage.getItem(TOKEN_KEY)) !== session) return;
@@ -300,7 +344,7 @@ export function reconcileUploadResults(history: UploadHistoryItem[]) {
       completedNewUpload = true;
     }
     return [{ ...item, serverStatus: saved.status, message, result,
-      file: saved.status === "completed" ? undefined : item.file }];
+      file: item.result.status !== "duplicate" && saved.status === "completed" ? undefined : item.file }];
   });
   if (!changed.length) return;
   update(changed);

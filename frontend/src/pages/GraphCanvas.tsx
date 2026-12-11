@@ -1,104 +1,163 @@
-import { useId, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type WheelEvent as ReactWheelEvent } from "react";
-import { Activity, AlertTriangle, Boxes, ChevronDown, ChevronRight, CircleHelp, FileCode2, Globe2, Laptop, Maximize2, Minus, Network, Plus, RotateCcw, Server, ShieldAlert, UserRound, Waypoints, GitBranch, type LucideIcon } from "lucide-react";
+import { useEffect, useId, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type WheelEvent as ReactWheelEvent } from "react";
+import { Activity, Boxes, CircleHelp, FileCode2, Globe2, Laptop, Maximize2, Minus, Network, Plus, RotateCcw, Server, ShieldAlert, UserRound, Waypoints, GitBranch, type LucideIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 
 export interface GraphNode { id: string; labels: string[]; properties: Record<string, unknown> }
 export interface GraphEdge { id: string; source: string; target: string; type: string; properties: Record<string, unknown> }
-export type LayoutMode = "workflow" | "network" | "grouped";
-interface Point { x: number; y: number }
-interface Bounds { label: string; x: number; y: number; width: number; height: number; count: number; collapsed: boolean }
+export type LayoutMode = "network" | "semantic";
+interface Point { x: number; y: number; vx: number; vy: number }
+interface LayoutResult { positions: Map<string, { x: number; y: number }>; width: number; height: number; components: number }
 interface CanvasProps {
   nodes: GraphNode[]; edges: GraphEdge[]; selectedId: string | null;
   onSelect: (node: GraphNode) => void; onSelectEdge: (edge: GraphEdge) => void;
   layout: LayoutMode; zoom: number; onZoom: (zoom: number) => void;
   highlightedNodes?: Set<string>; highlightedEdges?: Set<string>;
-  collapsedGroups?: Set<string>; onToggleGroup?: (label: string) => void;
 }
 
-const COLORS: Record<string, string> = {
-  Alert: "#d9857d", Event: "#7898b6", IP: "#76a9a8", User: "#9b8db5", Device: "#8da68f", Host: "#8da68f",
-  MitreTechnique: "#b89c6c", MitreTactic: "#b88970", File: "#ab899d", Domain: "#75a395",
+export const ENTITY_COLORS: Record<string, string> = {
+  Alert: "#d96565", Event: "#43b6a8", IP: "#4c9ddd", User: "#a984d5", Device: "#5d9fe2", Host: "#5288cd",
+  MitreTechnique: "#e1ab46", MitreTactic: "#d18b45", File: "#c67fa9", Domain: "#62b18e", Asset: "#70b684",
 };
+const COLORS = ENTITY_COLORS;
 const ICONS: Record<string, LucideIcon> = {
   Alert: ShieldAlert, Event: Activity, IP: Network, User: UserRound, Device: Laptop, Host: Server,
   MitreTechnique: Waypoints, MitreTactic: GitBranch, File: FileCode2, Domain: Globe2,
 };
-const CARD_W = 188, CARD_H = 76, W = 1400, H = 860;
+const RELATION_COLORS: Record<string, string> = {
+  GENERATED: "#66b8db", SENT_TO: "#5baee2", PERFORMED: "#b396dc", INVOLVED_IN: "#6ea3db",
+  TRIGGERED: "#de7774", MAPPED_TO: "#d8a951", BELONGS_TO: "#c88c58",
+};
+const W = 1400, H = 860, NODE_R = 15, PAGE_SIZE = 120;
+export const typeOf = (node: GraphNode) => node.labels.find((label) => COLORS[label]) ?? node.labels[0] ?? "Entity";
+const nameOf = (node: GraphNode) => {
+  const value = node.properties.address ?? node.properties.username ?? node.properties.name ?? node.properties.hostname ?? node.properties.domain ?? node.properties.path ?? node.properties.alert_type ?? node.properties.event_type ?? node.properties.technique_id ?? node.id;
+  return value == null ? "Unknown" : String(value);
+};
 
-const typeOf = (node: GraphNode) => node.labels.find((label) => COLORS[label]) ?? node.labels[0] ?? "Node";
-const valueOf = (value: unknown) => value == null || value === "" ? "—" : typeof value === "object" ? JSON.stringify(value) : String(value);
-const nameOf = (node: GraphNode) => valueOf(node.properties.address ?? node.properties.username ?? node.properties.name ?? node.properties.hostname ?? node.properties.domain ?? node.properties.path ?? node.properties.alert_type ?? node.properties.event_type ?? node.properties.technique_id ?? node.id);
-const rankOf = (type: string) => ["IP", "User", "Device", "Host", "File", "Domain"].includes(type) ? 0 : type === "Event" ? 1 : type === "Alert" ? 2 : type === "MitreTechnique" ? 3 : type === "MitreTactic" ? 4 : 1;
-
-function getLayout(nodes: GraphNode[], edges: GraphEdge[], layout: LayoutMode, collapsed: Set<string>) {
-  const positions = new Map<string, Point>(), groups: Bounds[] = [];
-  if (!nodes.length) return { positions, groups, width: W, height: H };
-  if (layout === "workflow") {
-    const columns = new Map<number, GraphNode[]>();
-    nodes.forEach((node) => { const rank = rankOf(typeOf(node)), items = columns.get(rank) ?? []; items.push(node); columns.set(rank, items); });
-    const maxRows = Math.max(...[...columns.values()].map((items) => items.length));
-    columns.forEach((items, rank) => {
-      items.sort((a, b) => nameOf(a).localeCompare(nameOf(b)) || a.id.localeCompare(b.id));
-      items.forEach((node, row) => positions.set(node.id, { x: 150 + rank * 270, y: 110 + row * 104 }));
-    });
-    return { positions, groups, width: 150 + 4 * 270 + CARD_W + 100, height: Math.max(H, 150 + maxRows * 104) };
-  }
-  if (layout === "grouped") {
-    const byType = new Map<string, GraphNode[]>();
-    nodes.forEach((node) => { const type = typeOf(node), items = byType.get(type) ?? []; items.push(node); byType.set(type, items); });
-    let top = 64;
-    [...byType.entries()].sort(([a], [b]) => rankOf(a) - rankOf(b) || a.localeCompare(b)).forEach(([label, items]) => {
-      items.sort((a, b) => nameOf(a).localeCompare(nameOf(b)) || a.id.localeCompare(b.id));
-      const isCollapsed = collapsed.has(label), cols = isCollapsed ? 1 : Math.min(3, Math.max(1, Math.ceil(Math.sqrt(items.length))));
-      const rows = isCollapsed ? 1 : Math.ceil(items.length / cols), width = isCollapsed ? CARD_W + 36 : cols * (CARD_W + 16) + 28;
-      const height = isCollapsed ? CARD_H + 42 : rows * (CARD_H + 20) + 70, left = 70 + rankOf(label) * 260;
-      groups.push({ label, x: left, y: top, width, height, count: items.length, collapsed: isCollapsed });
-      if (isCollapsed) positions.set(`group:${label}`, { x: left + width / 2, y: top + height / 2 + 7 });
-      else items.forEach((node, i) => positions.set(node.id, { x: left + 14 + (i % cols) * (CARD_W + 16) + CARD_W / 2, y: top + 56 + Math.floor(i / cols) * (CARD_H + 20) + CARD_H / 2 }));
-      top += height + 22;
-    });
-    return { positions, groups, width: 70 + 4 * 260 + CARD_W * 3 + 180, height: Math.max(H, top + 30) };
-  }
-  // Compact deterministic force placement for the interconnected network style.
-  const count = nodes.length, width = Math.max(W, Math.ceil(Math.sqrt(count)) * 235 + 140);
-  const height = Math.max(H, Math.ceil(count / Math.max(1, Math.floor(width / 235))) * 150 + 120), cx = width / 2, cy = height / 2;
-  const points = nodes.map((node, i) => {
-    let hash = 0; for (const char of node.id) hash = (hash * 31 + char.charCodeAt(0)) | 0;
-    const angle = i * 2.399963 + (Math.abs(hash) % 997) / 997, radius = 45 + Math.sqrt(i + 1) * 18;
-    return { x: cx + Math.cos(angle) * radius, y: cy + Math.sin(angle) * radius, vx: 0, vy: 0 };
-  });
+export function getLayout(nodes: GraphNode[], edges: GraphEdge[], semantic: boolean): LayoutResult {
+  if (!nodes.length) return { positions: new Map(), width: W, height: H, components: 0 };
   const index = new Map(nodes.map((node, i) => [node.id, i]));
-  const links = edges.flatMap((edge) => { const a = index.get(edge.source), b = index.get(edge.target); return a === undefined || b === undefined ? [] : [[a, b] as const]; });
-  for (let step = 0; step < 20; step += 1) {
-    const cooling = 1 - step / 24;
-    for (let i = 0; i < count; i += 1) for (let j = i + 1; j < count; j += 1) {
-      const a = points[i], b = points[j], dx = a.x - b.x || 0.01, dy = a.y - b.y || 0.01, force = Math.min(1.4, 780 / Math.max(2200, dx * dx + dy * dy));
-      a.vx += dx * force * cooling; a.vy += dy * force * cooling; b.vx -= dx * force * cooling; b.vy -= dy * force * cooling;
+  const adjacency = nodes.map(() => new Set<number>());
+  const links = edges.flatMap((edge) => {
+    const source = index.get(edge.source), target = index.get(edge.target);
+    if (source === undefined || target === undefined || source === target) return [];
+    adjacency[source].add(target); adjacency[target].add(source);
+    return [{ source, target }];
+  });
+  const components: number[][] = [], componentOf = new Array<number>(nodes.length).fill(-1);
+  for (let start = 0; start < nodes.length; start += 1) {
+    if (componentOf[start] !== -1) continue;
+    const component = components.length, members: number[] = [], queue = [start]; componentOf[start] = component;
+    for (let cursor = 0; cursor < queue.length; cursor += 1) {
+      const current = queue[cursor]; members.push(current);
+      for (const next of adjacency[current]) if (componentOf[next] === -1) { componentOf[next] = component; queue.push(next); }
     }
-    links.forEach(([ai, bi]) => { const a = points[ai], b = points[bi], dx = b.x - a.x, dy = b.y - a.y, len = Math.max(1, Math.hypot(dx, dy)), force = (len - 210) * 0.0023 * cooling; a.vx += dx / len * force; a.vy += dy / len * force; b.vx -= dx / len * force; b.vy -= dy / len * force; });
-    points.forEach((p) => { p.vx += (cx - p.x) * 0.0008; p.vy += (cy - p.y) * 0.0008; p.x = Math.max(CARD_W, Math.min(width - CARD_W, p.x + p.vx)); p.y = Math.max(CARD_H, Math.min(height - CARD_H, p.y + p.vy)); p.vx *= 0.76; p.vy *= 0.76; });
+    components.push(members);
   }
+  const width = Math.max(W, Math.ceil(Math.sqrt(components.length)) * 245 + 220);
+  const height = Math.max(H, Math.ceil(components.length / Math.max(1, Math.floor(width / 245))) * 220 + 180);
+  const cx = width / 2, cy = height / 2, points: Point[] = nodes.map(() => ({ x: cx, y: cy, vx: 0, vy: 0 }));
+  const golden = Math.PI * (3 - Math.sqrt(5));
+  const componentOrder = components.map((members, component) => ({ members, component }))
+    .sort((a, b) => b.members.length - a.members.length || nodes[a.members[0]].id.localeCompare(nodes[b.members[0]].id));
+  const componentCenters = new Map<number, { x: number; y: number }>();
+  componentOrder.forEach(({ component }, rank) => {
+    const angle = rank * golden, radius = rank === 0 ? 0 : Math.min(Math.min(width, height) * .43, 34 * Math.sqrt(rank));
+    componentCenters.set(component, { x: cx + Math.cos(angle) * radius, y: cy + Math.sin(angle) * radius * .72 });
+  });
+  components.forEach((members, component) => {
+    const center = componentCenters.get(component)!;
+    const gx = center.x, gy = center.y;
+    const radius = members.length <= 1 ? 0 : 14 + Math.sqrt(members.length) * (semantic ? 30 : 24);
+    members.forEach((nodeIndex, order) => {
+      const node = nodes[nodeIndex]; let hash = 0;
+      for (const char of node.id) hash = (hash * 31 + char.charCodeAt(0)) | 0;
+      const angle = order * golden + (Math.abs(hash) % 997) / 997 * .22;
+      const offset = Math.sqrt(order) * (radius / Math.max(1, Math.sqrt(members.length)));
+      const typeNudge = semantic ? (["Alert", "MitreTechnique", "MitreTactic"].includes(typeOf(node)) ? .7 : 1.05) : 1;
+      const distance = Math.min(radius, offset * typeNudge);
+      points[nodeIndex] = { x: gx + Math.cos(angle) * distance, y: gy + Math.sin(angle) * distance, vx: 0, vy: 0 };
+    });
+  });
+  const ideal = semantic ? 104 : 118, repulsion = nodes.length > 180 ? 2800 : 4200;
+  // Soft bounds repel points from the view edges without pinning them to a rectangle.
+  const margin = 100, iterations = nodes.length > 240 ? 32 : 56;
+  for (let step = 0; step < iterations; step += 1) {
+    const cooling = 1 - step / (iterations + 8);
+    for (let i = 0; i < points.length; i += 1) for (let j = i + 1; j < points.length; j += 1) {
+      const a = points[i], b = points[j], dx = a.x - b.x, dy = a.y - b.y, raw = Math.hypot(dx, dy);
+      const angle = ((i * 73856093 ^ j * 19349663) >>> 0) / 4294967295 * Math.PI * 2;
+      const distance = Math.max(1, raw), ux = raw < .01 ? Math.cos(angle) : dx / distance, uy = raw < .01 ? Math.sin(angle) : dy / distance;
+      const sameComponent = componentOf[i] === componentOf[j], minDistance = sameComponent ? 44 : 190;
+      const force = repulsion / (distance * distance + 900);
+      a.vx += ux * force * cooling; a.vy += uy * force * cooling;
+      b.vx -= ux * force * cooling; b.vy -= uy * force * cooling;
+      if (distance < minDistance) {
+        const separate = (minDistance - distance) * .012 * cooling;
+        a.vx += ux * separate; a.vy += uy * separate; b.vx -= ux * separate; b.vy -= uy * separate;
+      }
+    }
+    for (const { source, target } of links) {
+      const a = points[source], b = points[target], dx = b.x - a.x, dy = b.y - a.y, length = Math.max(1, Math.hypot(dx, dy));
+      const force = (length - ideal) * .005 * cooling;
+      a.vx += dx / length * force; a.vy += dy / length * force; b.vx -= dx / length * force; b.vy -= dy / length * force;
+    }
+    for (let i = 0; i < points.length; i += 1) {
+      const point = points[i], dx = point.x - cx, dy = point.y - cy, distance = Math.hypot(dx, dy);
+      const targetRadius = Math.min(Math.min(width, height) * .43, 32 + Math.sqrt(nodes.length) * 18);
+      if (distance > targetRadius) { const force = (distance - targetRadius) * .0025 * cooling; point.vx -= dx / distance * force; point.vy -= dy / distance * force; }
+      if (point.x < margin) point.vx += (margin - point.x) * .008 * cooling;
+      if (point.x > width - margin) point.vx -= (point.x - width + margin) * .008 * cooling;
+      if (point.y < margin) point.vy += (margin - point.y) * .008 * cooling;
+      if (point.y > height - margin) point.vy -= (point.y - height + margin) * .008 * cooling;
+      point.x += Math.max(-9, Math.min(9, point.vx)); point.y += Math.max(-9, Math.min(9, point.vy));
+      point.vx *= .68; point.vy *= .68;
+    }
+  }
+  const positions = new Map<string, { x: number; y: number }>();
   nodes.forEach((node, i) => positions.set(node.id, points[i]));
-  return { positions, groups, width, height };
+  return { positions, width, height, components: components.length };
 }
 
-export function GraphCanvas({ nodes, edges, selectedId, onSelect, onSelectEdge, layout, zoom, onZoom, highlightedNodes = new Set(), highlightedEdges = new Set(), collapsedGroups = new Set(), onToggleGroup }: CanvasProps) {
-  const svgRef = useRef<SVGSVGElement>(null), panStart = useRef<{ x: number; y: number; origin: Point } | null>(null);
+export function GraphCanvas({ nodes, edges, selectedId, onSelect, onSelectEdge, layout, zoom, onZoom, highlightedNodes = new Set(), highlightedEdges = new Set() }: CanvasProps) {
+  const svgRef = useRef<SVGSVGElement>(null), panStart = useRef<{ x: number; y: number; origin: { x: number; y: number } } | null>(null);
   const id = useId().replace(/:/g, "");
-  const [pan, setPan] = useState<Point>({ x: 0, y: 0 }), [dragging, setDragging] = useState<string | null>(null);
-  const [manual, setManual] = useState<Map<string, Point>>(new Map()), [hoveredEdge, setHoveredEdge] = useState<string | null>(null);
-  const { positions: initial, groups, width, height } = useMemo(() => getLayout(nodes, edges, layout, collapsedGroups), [nodes, edges, layout, collapsedGroups]);
+  const [pan, setPan] = useState({ x: 0, y: 0 }), [dragging, setDragging] = useState<string | null>(null);
+  const [manual, setManual] = useState<Map<string, { x: number; y: number }>>(new Map()), [hoveredEdge, setHoveredEdge] = useState<string | null>(null), [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
+  const { positions: initial, width, height } = useMemo(() => getLayout(nodes, edges, layout === "semantic"), [nodes, edges, layout]);
+  const nodeSignature = useMemo(() => nodes.map((node) => node.id).join("\u001f"), [nodes]);
+  useEffect(() => { setVisibleCount(PAGE_SIZE); setManual(new Map()); }, [nodeSignature]);
   const positions = useMemo(() => new Map([...initial, ...manual]), [initial, manual]);
-  const byId = useMemo(() => new Map(nodes.map((node) => [node.id, node])), [nodes]);
-  const connected = useMemo(() => { const result = new Set<string>(); if (selectedId) { result.add(selectedId); edges.forEach((edge) => { if (edge.source === selectedId || edge.target === selectedId) { result.add(edge.source); result.add(edge.target); } }); } return result; }, [edges, selectedId]);
-  const collapsedFor = useMemo(() => { const map = new Map<string, string>(); if (layout === "grouped") nodes.forEach((node) => { if (collapsedGroups.has(typeOf(node))) map.set(node.id, `group:${typeOf(node)}`); }); return map; }, [nodes, layout, collapsedGroups]);
-  const displayEdges = useMemo(() => {
-    if (layout !== "grouped") return edges.filter((edge) => positions.has(edge.source) && positions.has(edge.target));
-    const aggregated = new Map<string, { edge: GraphEdge; count: number; source: string; target: string }>();
-    edges.forEach((edge) => { const source = collapsedFor.get(edge.source) ?? edge.source, target = collapsedFor.get(edge.target) ?? edge.target; if (source === target || !positions.has(source) || !positions.has(target)) return; const key = `${source}|${target}|${edge.type}`, item = aggregated.get(key); if (item) item.count += 1; else aggregated.set(key, { edge, count: 1, source, target }); });
-    return [...aggregated.values()].map(({ edge, count, source, target }) => ({ ...edge, source, target, properties: { ...edge.properties, visual_edge_count: count } }));
-  }, [edges, collapsedFor, layout, positions]);
-  const pointAt = (event: ReactPointerEvent<SVGSVGElement> | ReactWheelEvent<SVGSVGElement>): Point => {
+  const adjacencyCount = useMemo(() => {
+    const counts = new Map<string, number>();
+    edges.forEach((edge) => { counts.set(edge.source, (counts.get(edge.source) ?? 0) + 1); counts.set(edge.target, (counts.get(edge.target) ?? 0) + 1); });
+    return counts;
+  }, [edges]);
+  const orderedNodes = useMemo(() => {
+    if (!selectedId) return [...nodes].sort((a, b) => Number(adjacencyCount.get(b.id) ?? 0) - Number(adjacencyCount.get(a.id) ?? 0) || a.id.localeCompare(b.id));
+    const neighborhood = new Set([selectedId]); edges.forEach((edge) => { if (edge.source === selectedId) neighborhood.add(edge.target); if (edge.target === selectedId) neighborhood.add(edge.source); });
+    return [...nodes].sort((a, b) => Number(neighborhood.has(b.id)) - Number(neighborhood.has(a.id)) || Number(adjacencyCount.get(b.id) ?? 0) - Number(adjacencyCount.get(a.id) ?? 0));
+  }, [nodes, edges, selectedId]);
+  const visibleNodes = useMemo(() => orderedNodes.slice(0, visibleCount), [orderedNodes, visibleCount]);
+  const visibleIds = useMemo(() => new Set(visibleNodes.map((node) => node.id)), [visibleNodes]);
+  const visibleEdges = useMemo(() => edges.filter((edge) => visibleIds.has(edge.source) && visibleIds.has(edge.target)), [edges, visibleIds]);
+  const labelIds = useMemo(() => {
+    const result = new Set<string>();
+    if (selectedId) result.add(selectedId);
+    if (zoom >= .92) {
+      const occupied: Array<{ x: number; y: number }> = [];
+      for (const node of visibleNodes) {
+        if (result.has(node.id)) continue;
+        const point = positions.get(node.id); if (!point) continue;
+        if (occupied.every((other) => Math.hypot(point.x - other.x, point.y - other.y) > 68)) {
+          result.add(node.id); occupied.push(point);
+        }
+      }
+    }
+    return result;
+  }, [visibleNodes, positions, selectedId, zoom]);
+  const connected = useMemo(() => { const result = new Set<string>(); if (selectedId) { result.add(selectedId); visibleEdges.forEach((edge) => { if (edge.source === selectedId || edge.target === selectedId) { result.add(edge.source); result.add(edge.target); } }); } return result; }, [visibleEdges, selectedId]);
+  const pointAt = (event: ReactPointerEvent<SVGSVGElement> | ReactWheelEvent<SVGSVGElement>) => {
     const svg = svgRef.current; if (!svg) return { x: width / 2, y: height / 2 };
     const point = svg.createSVGPoint(); point.x = event.clientX; point.y = event.clientY;
     const matrix = svg.getScreenCTM()?.inverse(); const local = matrix ? point.matrixTransform(matrix) : { x: width / 2, y: height / 2 };
@@ -108,53 +167,55 @@ export function GraphCanvas({ nodes, edges, selectedId, onSelect, onSelectEdge, 
     if (dragging) { const point = pointAt(event); setManual((current) => new Map(current).set(dragging, { x: (point.x - pan.x) / zoom, y: (point.y - pan.y) / zoom })); }
     else if (panStart.current) { const point = pointAt(event); setPan({ x: panStart.current.origin.x + point.x - panStart.current.x, y: panStart.current.origin.y + point.y - panStart.current.y }); }
   };
-  const wheel = (event: ReactWheelEvent<SVGSVGElement>) => { event.preventDefault(); const point = pointAt(event), next = Math.max(0.35, Math.min(2.8, zoom * (event.deltaY < 0 ? 1.1 : 0.91))); setPan((current) => ({ x: point.x - (point.x - current.x) / zoom * next, y: point.y - (point.y - current.y) / zoom * next })); onZoom(next); };
+  const wheel = (event: ReactWheelEvent<SVGSVGElement>) => { event.preventDefault(); const point = pointAt(event), next = Math.max(0.3, Math.min(3, zoom * (event.deltaY < 0 ? 1.1 : 0.91))); setPan((current) => ({ x: point.x - (point.x - current.x) / zoom * next, y: point.y - (point.y - current.y) / zoom * next })); onZoom(next); };
   const fit = () => {
-    setManual(new Map()); const points = [...initial.values()]; if (!points.length) { setPan({ x: 0, y: 0 }); onZoom(1); return; }
-    const minX = Math.min(...points.map((p) => p.x)) - CARD_W, maxX = Math.max(...points.map((p) => p.x)) + CARD_W;
-    const minY = Math.min(...points.map((p) => p.y)) - CARD_H, maxY = Math.max(...points.map((p) => p.y)) + CARD_H;
-    const next = Math.max(0.35, Math.min(1, (width - 80) / Math.max(1, maxX - minX), (height - 80) / Math.max(1, maxY - minY)));
+    setManual(new Map()); if (!initial.size) { setPan({ x: 0, y: 0 }); onZoom(1); return; }
+    const points = visibleNodes.flatMap((node) => { const point = positions.get(node.id); return point ? [point] : []; });
+    const minX = Math.min(...points.map((p) => p.x)) - 70, maxX = Math.max(...points.map((p) => p.x)) + 70;
+    const minY = Math.min(...points.map((p) => p.y)) - 70, maxY = Math.max(...points.map((p) => p.y)) + 70;
+    const next = Math.max(0.3, Math.min(1.25, (width - 80) / Math.max(1, maxX - minX), (height - 80) / Math.max(1, maxY - minY)));
     onZoom(next); setPan({ x: (width - (minX + maxX) * next) / 2, y: (height - (minY + maxY) * next) / 2 });
   };
-  const showEdgeLabel = (edge: GraphEdge) => hoveredEdge === edge.id || Boolean(selectedId && (edge.source === selectedId || edge.target === selectedId)) || displayEdges.length <= 30;
   if (!nodes.length) return <div className="grid h-full min-h-80 place-items-center text-sm text-slate-400">No graph nodes match these filters.</div>;
-  return <div className="relative overflow-hidden bg-[#1b1d20]">
-    <div className="absolute right-3 top-3 z-10 flex gap-1 rounded-md border border-white/10 bg-[#25282d]/95 p-1 shadow-xl backdrop-blur">
-      <Button variant="outline" size="icon" aria-label="Zoom out" onClick={() => onZoom(Math.max(0.35, zoom - 0.15))}><Minus size={13} /></Button>
-      <Button variant="outline" size="icon" aria-label="Zoom in" onClick={() => onZoom(Math.min(2.8, zoom + 0.15))}><Plus size={13} /></Button>
+  return <div className="relative overflow-hidden bg-[#171b22]">
+    <div className="absolute right-3 top-3 z-10 flex gap-1 rounded-md border border-white/10 bg-[#222832]/95 p-1 shadow-xl">
+      <Button variant="outline" size="icon" aria-label="Zoom out" onClick={() => onZoom(Math.max(0.3, zoom - 0.15))}><Minus size={13} /></Button>
+      <Button variant="outline" size="icon" aria-label="Zoom in" onClick={() => onZoom(Math.min(3, zoom + 0.15))}><Plus size={13} /></Button>
       <Button variant="outline" size="icon" aria-label="Fit graph to screen" title="Fit to view" onClick={fit}><RotateCcw size={13} /></Button>
       <Button variant="outline" size="icon" aria-label="Fullscreen graph" title="Fullscreen" onClick={() => { const target = svgRef.current?.parentElement; if (target && !document.fullscreenElement) void target.requestFullscreen?.(); else if (document.fullscreenElement) void document.exitFullscreen?.(); }}><Maximize2 size={13} /></Button>
     </div>
-    <svg ref={svgRef} viewBox={`0 0 ${width} ${height}`} className="h-[600px] min-h-[520px] w-full touch-none select-none xl:h-[680px]" role="img" aria-label="Interactive graph of security entities and relationships" onWheel={wheel} onPointerMove={move} onPointerUp={() => { setDragging(null); panStart.current = null; }} onPointerCancel={() => { setDragging(null); panStart.current = null; }}>
-      <defs><pattern id={`${id}-dots`} width="24" height="24" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r="1" fill="#41454b" /></pattern><marker id={`${id}-arrow`} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#747b84" /></marker><marker id={`${id}-arrow-active`} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#aab2bc" /></marker></defs>
-      <rect width={width} height={height} fill="#1b1d20" onPointerDown={(event) => { event.currentTarget.ownerSVGElement?.setPointerCapture(event.pointerId); const p = pointAt(event as unknown as ReactPointerEvent<SVGSVGElement>); panStart.current = { x: p.x, y: p.y, origin: pan }; }} /><rect width={width} height={height} fill={`url(#${id}-dots)`} pointerEvents="none" />
+    <svg ref={svgRef} viewBox={`0 0 ${width} ${height}`} className="h-[600px] min-h-[520px] w-full touch-none select-none xl:h-[680px]" role="img" aria-label={layout === "network" ? "Force-directed network graph" : "Semantic attack graph"} onWheel={wheel} onPointerMove={move} onPointerUp={() => { setDragging(null); panStart.current = null; }} onPointerCancel={() => { setDragging(null); panStart.current = null; }}>
+      <defs><pattern id={`${id}-dots`} width="28" height="28" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r=".8" fill="#35404d" /></pattern><marker id={`${id}-arrow`} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#738093" /></marker><marker id={`${id}-arrow-active`} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0L10 5L0 10Z" fill="#d2d8e0" /></marker></defs>
+      <rect width={width} height={height} fill="#171b22" onPointerDown={(event) => { event.currentTarget.ownerSVGElement?.setPointerCapture(event.pointerId); const p = pointAt(event as unknown as ReactPointerEvent<SVGSVGElement>); panStart.current = { x: p.x, y: p.y, origin: pan }; }} /><rect width={width} height={height} fill={`url(#${id}-dots)`} pointerEvents="none" />
       <g transform={`translate(${pan.x} ${pan.y}) scale(${zoom})`}>
-        {groups.map((group) => <g key={`group-${group.label}`}>
-          {!group.collapsed && <rect x={group.x} y={group.y} width={group.width} height={group.height} rx="12" fill="#22252a" fillOpacity=".66" stroke="#454a51" strokeDasharray="5 5" />}
-          {!group.collapsed && <g role="button" tabIndex={0} aria-label={`Collapse ${group.label} group`} className="cursor-pointer" onClick={() => onToggleGroup?.(group.label)} onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") onToggleGroup?.(group.label); }}><rect x={group.x + 12} y={group.y + 10} width="210" height="28" rx="6" fill="#2b2f35" stroke="#454a51" /><foreignObject x={group.x + 18} y={group.y + 16} width="16" height="16"><ChevronDown size={13} color="#b9c0c9" /></foreignObject><text x={group.x + 40} y={group.y + 29} fill="#cbd0d7" fontSize="11" fontWeight="600">{group.label}</text><text x={group.x + 207} y={group.y + 29} fill="#8d949d" fontSize="10" textAnchor="end">{group.count}</text></g>}
-        </g>)}
-        {displayEdges.map((edge) => {
-          const a = positions.get(edge.source)!, b = positions.get(edge.target)!, sx = a.x + Math.sign(b.x - a.x) * (CARD_W / 2 - 4), tx = b.x - Math.sign(b.x - a.x) * (CARD_W / 2 - 4), bend = Math.max(42, Math.abs(tx - sx) * .36), path = `M${sx} ${a.y} C${sx + bend} ${a.y},${tx - bend} ${b.y},${tx} ${b.y}`;
-          const labelX = (sx + tx) / 2, labelY = (a.y + b.y) / 2 - 8, active = Boolean(selectedId && (edge.source === selectedId || edge.target === selectedId)), evidence = highlightedEdges.has(edge.id), count = Number(edge.properties.visual_edge_count ?? 1);
-          return <g key={edge.id} opacity={selectedId && !active ? .14 : .95} className="cursor-pointer" onMouseEnter={() => setHoveredEdge(edge.id)} onMouseLeave={() => setHoveredEdge(null)} onClick={(event) => { event.stopPropagation(); onSelectEdge(edge); }}><path d={path} fill="none" stroke={evidence ? "#ba7773" : active ? "#aab2bc" : "#59616b"} strokeWidth={active || evidence ? 1.8 : 1.15} strokeDasharray={evidence ? undefined : "4 5"} markerEnd={`url(#soc-arrow${active || evidence ? "-active" : ""})`} /><path d={path} fill="none" stroke="transparent" strokeWidth="14" />{showEdgeLabel(edge) && <g><rect x={labelX - 56} y={labelY - 14} width="112" height="18" rx="5" fill="#24272b" stroke="#444a51" /><text x={labelX} y={labelY - 1} textAnchor="middle" fill={evidence ? "#d2a09a" : "#aab0b8"} fontSize="9">{edge.type.replace(/_/g, " ")}{count > 1 ? ` · ${count}` : ""}</text></g>}<title>{`${edge.source} → ${edge.type} → ${edge.target}`}</title></g>;
-        })}
-        {nodes.map((node) => {
-          const key = collapsedFor.get(node.id) ?? node.id; if (key !== node.id) return null;
-          const point = positions.get(node.id); if (!point) return null;
-          const type = typeOf(node), color = COLORS[type] ?? "#89919a", Icon = ICONS[type] ?? CircleHelp, pathNode = highlightedNodes.has(node.id), focused = selectedId === node.id || pathNode;
-          return <g key={node.id} role="button" tabIndex={0} aria-label={`${type}: ${nameOf(node)}`} className="cursor-grab outline-none active:cursor-grabbing" opacity={selectedId && !connected.has(node.id) && !pathNode ? .24 : 1} onClick={() => onSelect(node)} onPointerDown={(event) => { event.stopPropagation(); event.currentTarget.ownerSVGElement?.setPointerCapture(event.pointerId); setDragging(node.id); }} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") onSelect(node); }}>
-            <rect x={point.x - CARD_W / 2} y={point.y - CARD_H / 2} width={CARD_W} height={CARD_H} rx="10" fill="#292c31" stroke={pathNode ? "#bb7771" : focused ? "#c1c7cf" : "#4b5159"} strokeWidth={focused ? 1.6 : 1} /><rect x={point.x - CARD_W / 2} y={point.y - CARD_H / 2 + 9} width="3" height={CARD_H - 18} rx="2" fill={color} /><rect x={point.x - CARD_W / 2 + 13} y={point.y - 17} width="34" height="34" rx="8" fill={color} fillOpacity=".14" /><foreignObject x={point.x - CARD_W / 2 + 22} y={point.y - 8} width="18" height="18"><Icon size={16} color={color} strokeWidth={1.8} /></foreignObject>
-            <text x={point.x - CARD_W / 2 + 58} y={point.y - 4} fill="#d4d8de" fontSize="11" fontWeight="600">{nameOf(node).slice(0, 20)}{nameOf(node).length > 20 ? "…" : ""}</text><text x={point.x - CARD_W / 2 + 58} y={point.y + 15} fill="#8e959e" fontSize="9">{type}{node.properties.severity ? ` · ${String(node.properties.severity)}` : ""}</text><title>{`${type} · ${nameOf(node)}`}</title>
+        {visibleEdges.map((edge) => {
+          const a = positions.get(edge.source)!, b = positions.get(edge.target)!, dx = b.x - a.x, dy = b.y - a.y, len = Math.max(1, Math.hypot(dx, dy));
+          const sx = a.x + dx / len * NODE_R, sy = a.y + dy / len * NODE_R, tx = b.x - dx / len * NODE_R, ty = b.y - dy / len * NODE_R;
+          const bend = Math.min(72, len * .22), path = `M${sx} ${sy} C${sx + dx / len * bend - dy / len * 12} ${sy + dy / len * bend + dx / len * 12},${tx - dx / len * bend - dy / len * 12} ${ty - dy / len * bend + dx / len * 12},${tx} ${ty}`;
+          const active = Boolean(selectedId && (edge.source === selectedId || edge.target === selectedId)), evidence = highlightedEdges.has(edge.id), showLabel = hoveredEdge === edge.id || active || evidence || (layout === "semantic" && visibleEdges.length <= 24);
+          const stroke = evidence ? "#e77d76" : active ? "#e0e6ee" : RELATION_COLORS[edge.type] ?? "#8291a4";
+          return <g key={edge.id} opacity={selectedId && !active ? .28 : .95} className="cursor-pointer" onMouseEnter={() => setHoveredEdge(edge.id)} onMouseLeave={() => setHoveredEdge(null)} onClick={(event) => { event.stopPropagation(); onSelectEdge(edge); }}>
+            <path d={path} fill="none" stroke={stroke} strokeOpacity={active || evidence ? 1 : .76} strokeWidth={active || evidence ? 2.2 : 1.45} markerEnd={`url(#${id}-arrow${active || evidence ? "-active" : ""})`} /><path d={path} fill="none" stroke="transparent" strokeWidth="14" />
+            {showLabel && <text x={(a.x + b.x) / 2} y={(a.y + b.y) / 2 - 6} textAnchor="middle" fill={evidence ? "#e4a39b" : "#aeb9c8"} fontSize="8" paintOrder="stroke" stroke="#171b22" strokeWidth="4" strokeLinejoin="round">{edge.type.replace(/_/g, " ")}</text>}
+            <title>{`${edge.source} → ${edge.type} → ${edge.target}`}</title>
           </g>;
         })}
-        {groups.filter((group) => group.collapsed).map((group) => {
-          const point = positions.get(`group:${group.label}`); if (!point) return null;
-          const color = COLORS[group.label] ?? "#89919a", Icon = ICONS[group.label] ?? Boxes;
-          return <g key={`collapsed-${group.label}`} role="button" tabIndex={0} aria-label={`Expand ${group.label} group, ${group.count} entities`} className="cursor-pointer" onClick={() => onToggleGroup?.(group.label)} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") onToggleGroup?.(group.label); }}><rect x={point.x - CARD_W / 2} y={point.y - CARD_H / 2} width={CARD_W} height={CARD_H} rx="10" fill="#292c31" stroke="#4b5159" /><rect x={point.x - CARD_W / 2 + 13} y={point.y - 17} width="34" height="34" rx="8" fill={color} fillOpacity=".14" /><foreignObject x={point.x - CARD_W / 2 + 22} y={point.y - 8} width="18" height="18"><Icon size={16} color={color} strokeWidth={1.8} /></foreignObject><text x={point.x - CARD_W / 2 + 58} y={point.y - 4} fill="#d4d8de" fontSize="11" fontWeight="600">{group.label} group</text><text x={point.x - CARD_W / 2 + 58} y={point.y + 15} fill="#8e959e" fontSize="9">{group.count} entities · expand</text><foreignObject x={point.x + CARD_W / 2 - 29} y={point.y - 8} width="18" height="18"><ChevronRight size={15} color="#aab0b8" /></foreignObject></g>;
+        {visibleNodes.map((node) => {
+          const point = positions.get(node.id); if (!point) return null;
+          const type = typeOf(node), color = COLORS[type] ?? "#91a0b2", Icon = ICONS[type] ?? CircleHelp;
+          const focused = selectedId === node.id || highlightedNodes.has(node.id), isConnected = connected.has(node.id);
+          const labelVisible = labelIds.has(node.id) || focused;
+          return <g key={node.id} role="button" tabIndex={0} aria-label={`${type}: ${nameOf(node)}`} className="cursor-grab outline-none active:cursor-grabbing" opacity={selectedId && !isConnected && !focused ? .3 : 1} onClick={() => onSelect(node)} onPointerDown={(event) => { event.stopPropagation(); event.currentTarget.ownerSVGElement?.setPointerCapture(event.pointerId); setDragging(node.id); }} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") onSelect(node); }}>
+            <circle cx={point.x} cy={point.y} r={NODE_R + (focused ? 2 : 0)} fill={color} fillOpacity={focused ? ".16" : ".08"} stroke={focused ? color : "none"} strokeWidth="1" />
+            <circle cx={point.x} cy={point.y} r={NODE_R} fill="#222933" stroke={focused ? color : `${color}e0`} strokeWidth={focused ? 2 : 1.6} />
+            <foreignObject x={point.x - 9} y={point.y - 9} width="18" height="18"><Icon size={18} color={color} strokeWidth={1.8} /></foreignObject>
+            {labelVisible && <><text x={point.x} y={point.y + 29} textAnchor="middle" fill="#e1e6ed" fontSize="9" fontWeight="600" paintOrder="stroke" stroke="#171b22" strokeWidth="4" strokeLinejoin="round">{nameOf(node).slice(0, 22)}{nameOf(node).length > 22 ? "…" : ""}</text><text x={point.x} y={point.y + 40} textAnchor="middle" fill={color} fontSize="7" paintOrder="stroke" stroke="#171b22" strokeWidth="3" strokeLinejoin="round">{type}</text></>}
+            <title>{`${type} · ${nameOf(node)}`}</title>
+          </g>;
         })}
       </g>
-      <g transform={`translate(${width - 176} ${height - 118})`}><rect width="160" height="100" rx="8" fill="#24272b" fillOpacity=".96" stroke="#50565e" /><text x="10" y="16" fill="#aeb4bd" fontSize="9" fontWeight="600">MINIMAP</text>{[...positions.entries()].slice(0, 180).map(([key, point]) => <circle key={key} cx={8 + point.x / width * 144} cy={24 + point.y / height * 68} r="1.5" fill={key.startsWith("group:") ? "#9aa2ac" : COLORS[typeOf(byId.get(key) ?? { id: key, labels: [], properties: {} })] ?? "#89919a"} />)}<rect x="8" y="24" width="144" height="68" fill="none" stroke="#d1d6dd" strokeOpacity=".5" /></g>
+      <g transform={`translate(${width - 174} ${height - 116})`}><rect width="158" height="98" rx="8" fill="#222832" fillOpacity=".96" stroke="#465363" /><text x="10" y="15" fill="#aeb9c8" fontSize="9" fontWeight="600">MINIMAP</text>{visibleNodes.map((node) => { const p = positions.get(node.id)!; return <circle key={node.id} cx={8 + p.x / width * 142} cy={22 + p.y / height * 68} r="1.5" fill={COLORS[typeOf(node)] ?? "#91a0b2"} />; })}<rect x="8" y="22" width="142" height="68" fill="none" stroke="#d1d6dd" strokeOpacity=".55" /></g>
     </svg>
-    <div className="absolute bottom-3 left-3 rounded border border-white/10 bg-[#25282d]/90 px-2 py-1 text-[10px] text-slate-400">{layout === "grouped" ? positions.size : nodes.length} visible entities · {displayEdges.length} visible connections</div>
+    <div className="absolute bottom-3 left-3 flex flex-wrap items-center gap-3 rounded border border-white/10 bg-[#222832]/95 px-2 py-1 text-[10px] text-slate-400"><span>{visibleNodes.length} of {nodes.length} entities · {visibleEdges.length} relationships</span>{visibleCount < nodes.length && <button type="button" className="text-sky-300 hover:text-white" onClick={() => setVisibleCount((count) => Math.min(nodes.length, count + PAGE_SIZE))}>Expand +{Math.min(PAGE_SIZE, nodes.length - visibleCount)}</button>}</div>
   </div>;
 }

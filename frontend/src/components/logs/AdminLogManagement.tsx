@@ -11,6 +11,8 @@ import { invalidateCachedQueries, useCachedQuery } from "@/lib/queryCache";
 import { enqueueUploads, forgetUploadResults, reconcileUploadResults, useUploadQueue } from "@/lib/uploadQueue";
 import { TimeRangeSelect, timeRangeLabels, type TimeRange } from "@/components/TimeRangeSelect";
 import UploadTransferList from "./UploadTransferList";
+import DuplicateFilesDialog from "./DuplicateFilesDialog";
+import { resolveDuplicateUploads } from "@/lib/uploadQueue";
 
 const PAGE_SIZE = 50;
 const FIELD = "h-9 rounded-md border border-border bg-card px-3 text-sm text-foreground";
@@ -428,6 +430,7 @@ export default function AdminLogManagement() {
           </div>
         </section>
       </div>}
+      <DuplicateFilesDialog transfers={transfers} history={uploads} onResolve={async (items, action) => { await resolveDuplicateUploads(items, action); if (action !== "skip") refresh(); }} />
       {selectedLog && <div className="fixed inset-0 z-50 flex justify-end bg-black/55" onMouseDown={(event) => { if (event.target === event.currentTarget) setSelectedLog(null); }}>
         <aside role="dialog" aria-modal="true" aria-labelledby="log-details-heading" className="h-full w-full max-w-md overflow-y-auto border-l border-border bg-card p-5 shadow-2xl">
           <div className="mb-5 flex items-center justify-between"><h2 id="log-details-heading" className="text-lg font-semibold">Log Details</h2><button type="button" aria-label="Close log details" onClick={() => setSelectedLog(null)} className="rounded p-1 text-muted-foreground hover:bg-accent"><X size={18} /></button></div>

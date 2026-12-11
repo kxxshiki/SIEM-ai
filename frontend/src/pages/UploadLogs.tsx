@@ -3,6 +3,8 @@ import { useCallback } from "react";
 import { Link, useLocation } from "react-router-dom";
 import { enqueueUploads, forgetUploadResults, useUploadQueue } from "@/lib/uploadQueue";
 import UploadTransferList from "@/components/logs/UploadTransferList";
+import DuplicateFilesDialog from "@/components/logs/DuplicateFilesDialog";
+import { resolveDuplicateUploads } from "@/lib/uploadQueue";
 import { CheckCircle2, FileText, Loader2, RefreshCw, ServerCrash, Trash2, UploadCloud, XCircle } from "lucide-react";
 import { api, getErrorMessage } from "@/lib/api";
 import type { UploadHistoryItem } from "@/types";
@@ -74,9 +76,13 @@ function UserUploadLogs() {
 
   const hasReceived = transfers.some((item) => item.result?.upload_id);
   const latestReceipt = transfers.filter((item) => item.result?.upload_id).at(-1)?.id;
+  const transferStatusKey = transfers.map((item) => `${item.id}:${item.result?.status ?? ""}`).join("|");
   useEffect(() => {
     if (hasReceived) void loadUploadHistory(false);
   }, [hasReceived, latestReceipt, loadUploadHistory]);
+  useEffect(() => {
+    if (transfers.some((item) => ["queued", "processing"].includes(item.result?.status ?? ""))) void loadUploadHistory(false);
+  }, [transferStatusKey, loadUploadHistory]);
 
   const addFiles = (selectedFiles: FileList | File[] | null) => {
     if (!selectedFiles?.length) return;
@@ -395,6 +401,7 @@ function UserUploadLogs() {
           </section>
         </div>
       )}
+      <DuplicateFilesDialog transfers={transfers} history={uploadHistory} onResolve={resolveDuplicateUploads} />
       {failureAlert && (
         <div className="fixed inset-0 z-[100] grid place-items-center bg-black/65 p-5" onClick={() => setFailureAlert("")}>
           <button

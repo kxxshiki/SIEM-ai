@@ -249,3 +249,14 @@ def increment_and_get_counts_batch_per_item(
         )
 
     return counts
+
+
+def get_counts_batch_per_item(items: List[Tuple[str, int]]) -> List[int]:
+    """Read current correlation counters without changing them during reanalysis."""
+    if not items:
+        return []
+    _validate_counter_items(items)
+    if redis_client is None:
+        return [0] * len(items)
+    values = redis_client.mget([key for key, _ in items])
+    return [int(value or 0) for value in values]

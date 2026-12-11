@@ -127,11 +127,11 @@ it("reports an unavailable graph and reconnects automatically", async () => {
   expect(await screen.findByRole("status")).toHaveTextContent("Neo4j unavailable");
   expect(mocks.get).toHaveBeenCalledTimes(1);
   ready = true;
-  expect(await screen.findByRole("img", { name: /interactive graph/i }, { timeout: 6000 })).toBeVisible();
+  expect(await screen.findByRole("img", { name: /force-directed network graph/i }, { timeout: 6000 })).toBeVisible();
   expect(screen.getByRole("button", { name: /Event:/ })).toBeVisible();
 }, 9000);
 
-it("renders the three local graph styles, evidence-backed attack paths, and relationship details", async () => {
+it("renders both graph modes, evidence-backed attack paths, and relationship details", async () => {
   const graph = {
     nodes: [
       { id: "ip", labels: ["IP"], properties: { address: "192.0.2.10" } },
@@ -145,20 +145,32 @@ it("renders the three local graph styles, evidence-backed attack paths, and rela
   };
   mocks.get.mockImplementation(async (path: string) => ({ data: path === "/graph/visualization" ? graph : { available: true, checked: true, pending_syncs: 0 } }));
   render(<ThreatGraph />);
-  expect((await screen.findAllByRole("img", { name: /interactive graph/i })).length).toBe(2);
+  expect((await screen.findAllByRole("img", { name: /graph/i })).length).toBe(2);
   expect(await screen.findByText(/IP: 192\.0\.2\.10 → Event: login_attempt → Alert: brute force/i)).toBeVisible();
   const visualizationCalls = () => mocks.get.mock.calls.filter(([path]) => path === "/graph/visualization").length;
   const initialCalls = visualizationCalls();
-  expect(screen.getByRole("button", { name: "Workflow View" })).toHaveAttribute("aria-pressed", "true");
-  await userEvent.click(screen.getByRole("button", { name: "Network View" }));
-  await userEvent.click(screen.getByRole("button", { name: "Entity Group View" }));
-  expect(screen.getByRole("button", { name: "Entity Group View" })).toHaveAttribute("aria-pressed", "true");
-  expect(screen.queryByRole("button", { name: /Radial|Hierarchical|Force-Directed/ })).toBeNull();
+  expect(screen.getByRole("button", { name: "Force-Directed Network" })).toHaveAttribute("aria-pressed", "true");
+  await userEvent.click(screen.getByRole("button", { name: "Semantic Attack Graph" }));
+  expect(screen.getAllByRole("img", { name: "Semantic attack graph" })).toHaveLength(2);
+  expect(screen.getByRole("button", { name: "Semantic Attack Graph" })).toHaveAttribute("aria-pressed", "true");
+  expect(screen.queryByRole("button", { name: /Workflow View|Network View|Entity Group View/ })).toBeNull();
   expect(visualizationCalls()).toBe(initialCalls);
   await userEvent.click(screen.getAllByText("TRIGGERED")[0]);
   const relationDetails = screen.getByText("Selected relationship");
   expect(relationDetails).toBeVisible();
   expect(relationDetails.parentElement).toHaveTextContent("TRIGGERED");
+});
+
+it("shows the same two graph modes in the Admin portal", async () => {
+  mocks.role = "admin";
+  mocks.get.mockImplementation(async (path: string) => ({ data: path === "/graph/visualization"
+    ? { nodes: [{ id: "host", labels: ["Host"], properties: { hostname: "sensor-1" } }], edges: [] }
+    : { available: true, checked: true, pending_syncs: 0 } }));
+  render(<ThreatGraph />);
+  expect(await screen.findByRole("img", { name: "Force-directed network graph" })).toBeVisible();
+  expect(screen.getByRole("button", { name: "Force-Directed Network" })).toHaveAttribute("aria-pressed", "true");
+  await userEvent.click(screen.getByRole("button", { name: "Semantic Attack Graph" }));
+  expect(screen.getByRole("img", { name: "Semantic attack graph" })).toBeVisible();
 });
 
 it("filters User Portal upload history by its own selected timeline", async () => {
@@ -222,6 +234,70 @@ it("shows an already processed file as a duplicate instead of inheriting its old
   expect(within(progress).getByText("Already uploaded")).toBeVisible();
   expect(within(progress).getByText("Duplicate file · no new logs or alerts created")).toBeVisible();
   expect(within(progress).queryByText("completed")).not.toBeInTheDocument();
+});
+
+it("offers safe duplicate choices, shows prior upload metadata, and skips by default", async () => {
+  const previous = { id: 24, filename: "access.log", size_bytes: 17, status: "completed", logs_parsed: 12,
+    logs_failed: 1, alerts_created: 2, created_at: "2026-12-07T09:00:00Z", error_message: null };
+  mocks.get.mockImplementation(async (path: string) => ({ data: path === "/logs/uploads" ? [previous] : [] }));
+  mocks.post.mockResolvedValue({ data: { file_results: [{ upload_id: 24, filename: "access.log", status: "duplicate", logs_parsed: 0,
+    logs_failed: 0, alerts_created: 0, size_bytes: 3, duplicate_upload: { ...previous }, message: "Duplicate file." }] } });
+  const { container } = render(<MemoryRouter><UploadLogs /></MemoryRouter>);
+  fireEvent.change(container.querySelector("input[type=file]")!, { target: { files: [new File(["abc"], "access.log")] } });
+  await userEvent.click(screen.getByRole("button", { name: "Upload" }));
+  const dialog = await screen.findByRole("alertdialog", { name: "Duplicate Files Detected" });
+  expect(within(dialog).getByText("access.log")).toBeVisible();
+  expect(within(dialog).getByText("3 B")).toBeVisible();
+  expect(within(dialog).getByText(/12\/7\/2026|7\/12\/2026|2026/)).toBeVisible();
+  expect(within(dialog).getByText("Duplicate · completed")).toBeVisible();
+  expect(within(dialog).getByRole("button", { name: /Skip Duplicates/ })).toBeVisible();
+  expect(within(dialog).getByRole("button", { name: "Overwrite" })).toBeVisible();
+  expect(within(dialog).getByRole("button", { name: "Reprocess Existing Upload" })).toBeVisible();
+  await userEvent.click(within(dialog).getAllByRole("button", { name: "Cancel" }).at(-1)!);
+  expect(await screen.findByRole("button", { name: "Review duplicate files (1)" })).toBeVisible();
+  await userEvent.click(screen.getByRole("button", { name: "Review duplicate files (1)" }));
+  await userEvent.click(screen.getByRole("button", { name: /Skip Duplicates/ }));
+  expect(screen.queryByRole("alertdialog", { name: "Duplicate Files Detected" })).toBeNull();
+  expect(mocks.post).toHaveBeenCalledTimes(1);
+});
+
+it("requires confirmation before Overwrite and posts the staged duplicate file", async () => {
+  const previous = { id: 41, filename: "audit.log", size_bytes: 3, status: "completed", logs_parsed: 1,
+    logs_failed: 0, alerts_created: 0, created_at: "2026-12-07T09:00:00Z", error_message: null };
+  mocks.get.mockImplementation(async (path: string) => ({ data: path === "/logs/uploads" ? [previous] : [] }));
+  mocks.post.mockImplementation(async (path: string) => path === "/logs/upload/batch"
+    ? { data: { file_results: [{ upload_id: 41, filename: "audit.log", status: "duplicate", logs_parsed: 0, logs_failed: 0,
+        alerts_created: 0, duplicate_upload: previous, message: "Duplicate file." }] } }
+    : { data: { upload_id: 41, filename: "audit.log", status: "queued", logs_parsed: 0, logs_failed: 0, alerts_created: 0, message: "Replacement queued." } });
+  const { container } = render(<MemoryRouter><UploadLogs /></MemoryRouter>);
+  fireEvent.change(container.querySelector("input[type=file]")!, { target: { files: [new File(["abc"], "audit.log")] } });
+  await userEvent.click(screen.getByRole("button", { name: "Upload" }));
+  const dialog = await screen.findByRole("alertdialog", { name: "Duplicate Files Detected" });
+  await userEvent.click(within(dialog).getByRole("button", { name: "Overwrite" }));
+  expect(await within(dialog).findByText(/This cannot be undone/)).toBeVisible();
+  expect(mocks.post).toHaveBeenCalledTimes(1);
+  await userEvent.click(within(dialog).getByRole("button", { name: "Confirm Overwrite" }));
+  await waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(2));
+  expect(mocks.post.mock.calls[1][0]).toBe("/logs/uploads/41/overwrite");
+  expect((mocks.post.mock.calls[1][1] as FormData).get("file")).toBeInstanceOf(File);
+});
+
+it("runs repeat-safe reprocessing from the duplicate dialog in Admin Log Management", async () => {
+  mocks.role = "admin";
+  const previous = { id: 52, filename: "audit.log", size_bytes: 3, status: "completed", logs_parsed: 1,
+    logs_failed: 0, alerts_created: 0, created_at: "2026-12-07T09:00:00Z", error_message: null };
+  mocks.get.mockImplementation(async (path: string) => ({ data: path === "/logs/uploads" ? [previous] : [] }));
+  mocks.post.mockImplementation(async (path: string) => path === "/logs/upload/batch"
+    ? { data: { file_results: [{ upload_id: 52, filename: "audit.log", status: "duplicate", logs_parsed: 0, logs_failed: 0,
+        alerts_created: 0, duplicate_upload: previous, message: "Duplicate file." }] } }
+    : { data: { upload_id: 52, filename: "audit.log", status: "processing", logs_parsed: 1, logs_failed: 0, alerts_created: 0, message: "Reprocessing." } });
+  const { container } = render(<UploadLogs />);
+  fireEvent.change(container.querySelector("input[type=file]")!, { target: { files: [new File(["abc"], "audit.log")] } });
+  await userEvent.click(screen.getByRole("button", { name: "Upload" }));
+  const dialog = await screen.findByRole("alertdialog", { name: "Duplicate Files Detected" });
+  await userEvent.click(within(dialog).getByRole("button", { name: "Reprocess Existing Upload" }));
+  await waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(2));
+  expect(mocks.post.mock.calls[1][0]).toBe("/logs/uploads/52/reprocess");
 });
 
 it("keeps the regular user navigation focused on their portal features", async () => {
