@@ -76,7 +76,7 @@ def test_bulk_delete_preserves_out_of_scope_records_and_retries_graph_cleanup(cl
     assert response.status_code == 200, response.text
     result = response.json()
     assert result["deleted_ids"] == ids[:1]
-    status_url = f"{base}/admin/upload-deletions/{result['graph_batch']}"
+    status_url = f"{base}/upload-deletions/{result['graph_batch']}"
     assert client.get(status_url, headers=admin).json() == {"complete": False}
     with SessionLocal() as db:
         assert db.get(LogEntry, log_id) is None and db.get(Alert, alert_id) is None

@@ -2,6 +2,7 @@
 
 import hashlib
 import re
+import logging
 import threading
 from dataclasses import dataclass
 from datetime import timedelta
@@ -227,6 +228,7 @@ PROMPT = PromptTemplate.from_template(
 )
 _provider_lock = threading.Lock()
 _quota_until = 0.0
+logger = logging.getLogger("siem.ai")
 
 
 def _provider_request(outbound: Outbound) -> ProviderAnswer:
@@ -266,7 +268,17 @@ def _provider_request(outbound: Outbound) -> ProviderAnswer:
                 },
             )
     if response.status_code == 429:
+        logger.warning("AI provider quota response: provider=%s model=%s status=429", settings.AI_PROVIDER, settings.GEMINI_MODEL)
         raise HTTPException(429, "AI provider quota exhausted. Try again later.", headers={"Retry-After": "60"})
+    if response.is_error:
+        # Provider bodies can contain request metadata; never log or return them.
+        logger.warning("AI provider rejected request: provider=%s model=%s status=%s", settings.AI_PROVIDER,
+                       settings.GEMINI_MODEL if settings.AI_PROVIDER == "gemini" else settings.OLLAMA_MODEL,
+                       response.status_code)
+        if response.status_code in (400, 404):
+            raise HTTPException(503, "AI provider configuration or model is unavailable. Check the configured model and retry.")
+        if response.status_code in (401, 403):
+            raise HTTPException(503, "AI provider authorization failed. Check server credentials and retry.")
     response.raise_for_status()
     payload = response.json()
     if settings.AI_PROVIDER == "ollama":
@@ -324,7 +336,9 @@ def _analyze(state: Workflow) -> dict:
             if provider == "gemini" and exc.status_code == 429:
                 _quota_until = monotonic() + 60
             raise
-        except httpx.HTTPError:
+        except httpx.HTTPError as exc:
+            logger.warning("AI provider connection failed: provider=%s model=%s error=%s",
+                           provider, model, type(exc).__name__)
             raise HTTPException(503, "The configured AI provider is unavailable.") from None
         except (ValueError, ValidationError, KeyError, IndexError, AttributeError, TypeError):
             raise HTTPException(502, "AI response could not be validated. No recommendation was published.") from None

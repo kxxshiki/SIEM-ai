@@ -39,6 +39,8 @@ function UserUploadLogs() {
   const [historyLoading, setHistoryLoading] = useState(true);
   const [historyError, setHistoryError] = useState("");
   const [deletingUploadId, setDeletingUploadId] = useState<number | null>(null);
+  const [deletionBatches, setDeletionBatches] = useState<Record<string, number[]>>({});
+  const [deletionMessage, setDeletionMessage] = useState("");
   const [deletingAll, setDeletingAll] = useState(false);
   const [deleteAllConfirmOpen, setDeleteAllConfirmOpen] = useState(false);
 
@@ -83,6 +85,33 @@ function UserUploadLogs() {
   useEffect(() => {
     if (transfers.some((item) => ["queued", "processing"].includes(item.result?.status ?? ""))) void loadUploadHistory(false);
   }, [transferStatusKey, loadUploadHistory]);
+
+  useEffect(() => {
+    const batches = Object.keys(deletionBatches);
+    if (!batches.length) return;
+    let cancelled = false;
+    let timer = 0;
+    const check = async () => {
+      try {
+        const results = await Promise.all(batches.map((batch) => api.get<{ complete: boolean; status: string }>(`/logs/upload-deletions/${batch}`)));
+        if (cancelled) return;
+        if (results.some(({ data }) => data.status === "retrying")) setDeletionMessage("Neo4j cleanup is retrying. The deleted upload is queued for background synchronization.");
+        const completed = new Set(batches.filter((_, index) => results[index].data.complete));
+        if (completed.size) {
+          setDeletionBatches((current) => Object.fromEntries(Object.entries(current).filter(([batch]) => !completed.has(batch))));
+          const uploadIds = new Set([...completed].flatMap((batch) => deletionBatches[batch] ?? []));
+          forgetUploadResults(uploadIds);
+          await loadUploadHistory(false);
+          setDeletionMessage("Deletion complete in PostgreSQL and Neo4j.");
+        }
+        if (completed.size < batches.length) timer = window.setTimeout(check, 1200);
+      } catch {
+        if (!cancelled) { setDeletionMessage("Cleanup status is temporarily unavailable; background cleanup continues."); timer = window.setTimeout(check, 2500); }
+      }
+    };
+    void check();
+    return () => { cancelled = true; window.clearTimeout(timer); };
+  }, [deletionBatches, loadUploadHistory]);
 
   const addFiles = (selectedFiles: FileList | File[] | null) => {
     if (!selectedFiles?.length) return;
@@ -145,8 +174,11 @@ function UserUploadLogs() {
     const previousHistory = uploadHistory;
     setUploadHistory((current) => current.filter((upload) => upload.id !== item.id));
     try {
-      await api.delete(`/logs/uploads/${item.id}`);
-      forgetUploadResults(new Set([item.id]));
+      const { data } = await api.delete<{ graph_batch: string | null }>(`/logs/uploads/${item.id}`, { params: { receipt: true } });
+      setDeletionMessage("PostgreSQL records deleted; Neo4j cleanup pending.");
+      if (data.graph_batch) setDeletionBatches((current) => ({ ...current, [data.graph_batch!]: [item.id] }));
+      else { setDeletionMessage("Deletion complete in PostgreSQL and Neo4j."); await loadUploadHistory(false); }
+      if (!data.graph_batch) forgetUploadResults(new Set([item.id]));
     } catch (err) {
       setUploadHistory(previousHistory);
       setHistoryError(getErrorMessage(err, `Could not delete ${filename}.`));
@@ -164,7 +196,8 @@ function UserUploadLogs() {
     setUploadHistory((current) => current.filter((item) => !deletingIds.has(item.id)));
 
     const outcomes = await Promise.allSettled(deletableUploads.map(async (item) => {
-      await api.delete(`/logs/uploads/${item.id}`);
+      const { data } = await api.delete<{ graph_batch: string | null }>(`/logs/uploads/${item.id}`, { params: { receipt: true } });
+      if (data.graph_batch) setDeletionBatches((current) => ({ ...current, [data.graph_batch!]: [...(current[data.graph_batch!] ?? []), item.id] }));
     }));
     const failedIds = new Set<number>();
     const failures: string[] = [];
@@ -199,6 +232,7 @@ function UserUploadLogs() {
           Linux, Windows, Apache, Nginx and firewall logs in {ALLOWED.join(" · ")} format.
         </p>
       </div>
+      {deletionMessage && <p role="status" className="rounded-lg border border-primary/25 bg-primary/5 px-3 py-2 text-sm text-foreground">{deletionMessage}{Object.keys(deletionBatches).length > 0 && ` (${Object.keys(deletionBatches).length} cleanup operation${Object.keys(deletionBatches).length === 1 ? "" : "s"} pending)`}</p>}
 
       <div className="grid w-full gap-5">
         <Card className="overflow-hidden border-primary/25 bg-card shadow-xl">

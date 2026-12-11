@@ -679,7 +679,8 @@ export default function Alerts() {
                 )}
               </div>
 
-              {advice?.id === selectedAlert.id && (
+                  {actionError && <div role="alert" className="rounded-md border border-amber-500/25 bg-amber-500/5 p-3 text-sm text-amber-200">{actionError}<Button variant="outline" size="sm" className="ml-3" disabled={actionAlertId === selectedAlert.id} onClick={() => void handleInvestigate(selectedAlert)}>Retry AI investigation</Button></div>}
+                  {advice?.id === selectedAlert.id && (
                 <section aria-live="polite" className="rounded-lg border border-border p-3">
                   <h3 className="text-sm font-semibold">AI review recommendations</h3>
                   <p className="mt-2 whitespace-pre-wrap text-sm text-muted-foreground">{advice.analysis}</p>

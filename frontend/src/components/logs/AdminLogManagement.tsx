@@ -135,7 +135,7 @@ export default function AdminLogManagement() {
     let retryDelay = 100;
     async function check() {
       const statuses = await Promise.allSettled(graphBatches.map((batch) =>
-        api.get<{ complete: boolean }>(`/logs/admin/upload-deletions/${batch}`),
+        api.get<{ complete: boolean }>(`/logs/upload-deletions/${batch}`),
       ));
       if (cancelled) return;
       const pending = graphBatches.filter((_, index) => {

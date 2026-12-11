@@ -978,18 +978,20 @@ def delete_uploads(
     return _delete_upload_records(db, uploads, admin.username, bulk=True)
 
 
-@router.get("/admin/upload-deletions/{batch}")
+@router.get("/upload-deletions/{batch}")
 def upload_deletion_status(
-    batch: str, db: Session = Depends(get_db), _: User = Depends(require_admin),
+    batch: str, db: Session = Depends(get_db), _: User = Depends(get_current_user),
 ):
     if len(batch) != 32 or any(character not in "0123456789abcdef" for character in batch):
         raise HTTPException(404, "Deletion operation not found.")
-    total, remaining = db.query(
+    total, remaining, retrying = db.query(
         func.count(), func.count().filter(GraphSyncOutbox.status != "synced"),
+        func.count().filter(GraphSyncOutbox.status == "retry"),
     ).filter(GraphSyncOutbox.deletion_batch == batch).one()
     if not total:
         raise HTTPException(404, "Deletion operation not found.")
-    return {"complete": not remaining}
+    return {"complete": not remaining, "status": "complete" if not remaining else "retrying" if retrying else "pending",
+            "pending": remaining - retrying, "retrying": retrying}
 
 
 @router.delete("/uploads/{upload_id}", status_code=204)
@@ -1007,7 +1009,7 @@ def delete_upload(
     if upload.status in {"queued", "processing"}:
         raise HTTPException(status_code=409, detail="Upload is still processing")
     result = _delete_upload_records(db, [upload], current_user.username, bulk=False)
-    if receipt and role == "admin":
+    if receipt:
         return JSONResponse(result)
     return Response(status_code=204)
 
