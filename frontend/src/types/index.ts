@@ -128,6 +128,14 @@ export interface DayCount {
   count: number;
 }
 
+export interface SeverityTrendPoint extends DayCount {
+  critical: number;
+  high: number;
+  medium: number;
+  low: number;
+  other: number;
+}
+
 export interface DashboardSummary {
   total_logs: number;
   total_alerts: number;
@@ -136,6 +144,8 @@ export interface DashboardSummary {
   critical_open_alerts: number;
   confirmed_threats: number;
   threat_trend: DayCount[];
+  severity_trend?: SeverityTrendPoint[];
+  bucket?: "second" | "minute" | "hour" | "day" | "month" | "year";
   log_volume: DayCount[];
   attack_types: CountItem[];
   status_breakdown: CountItem[];

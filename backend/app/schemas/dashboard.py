@@ -1,5 +1,5 @@
 from typing import List
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 class CountItem(BaseModel):
     name: str
@@ -8,6 +8,15 @@ class CountItem(BaseModel):
 class DayCount(BaseModel):
     date: str   # "YYYY-MM-DD"
     count: int
+
+class SeverityBucket(BaseModel):
+    date: str
+    critical: int = 0
+    high: int = 0
+    medium: int = 0
+    low: int = 0
+    other: int = 0
+    count: int = 0
 
 class DashboardSummary(BaseModel):
     total_logs: int
@@ -24,3 +33,5 @@ class DashboardSummary(BaseModel):
     top_ips: List[CountItem]
     top_countries: List[CountItem]
     generated_at: str
+    severity_trend: List[SeverityBucket] = Field(default_factory=list)
+    bucket: str | None = None

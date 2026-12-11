@@ -177,9 +177,9 @@ def ensure_default_admin(db):
     username = settings.ADMIN_USERNAME.strip()
     email = settings.ADMIN_EMAIL.strip()
     password = settings.ADMIN_PASSWORD
-    if not settings.is_production and not email and not password:
+    if not settings.is_production and (not email or not password):
         logging.getLogger("siem.startup").info(
-            "Initial admin bootstrap is unset; skipping admin creation in development."
+            "Initial admin bootstrap credentials are incomplete; skipping admin creation in development."
         )
         return False
     local_part, separator, domain = email.partition("@")

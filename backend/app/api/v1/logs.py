@@ -29,7 +29,7 @@ from sqlalchemy.orm import Session
 from app.api.deps import get_db, get_current_user
 from app.config import settings
 from app.core import ttl_cache
-from app.core.scope import DataScope, Timeline, get_data_scope, timeline_filters, upload_owner
+from app.core.scope import DataScope, Timeline, get_data_scope, get_previous_session, get_timeline_scope, timeline_filters, upload_owner
 from app.core.security import get_access_session_id, get_session_started
 from app.core.security import require_admin
 from app.core.time_range import TimeRange, range_start
@@ -709,7 +709,11 @@ def list_uploads(
     if role not in {"admin", "analyst"}:
         query = query.filter(upload_owner(current_user))
         if timeline:
-            query = query.filter(*timeline_filters(timeline, date_from, date_to, session_started, session_id))
+            previous = get_previous_session(db, current_user.id, session_id) if timeline == "previous_session" else None
+            query = query.filter(*timeline_filters(
+                timeline, date_from, date_to, session_started, session_id,
+                previous.id if previous else None,
+            ))
     start = range_start(time_range)
     if start:
         query = query.filter(Upload.created_at >= start)
@@ -854,9 +858,12 @@ def get_logs(
     time_range: TimeRange = "all",
     uploader: str = Query("", max_length=255),
     search: str = Query(default="", max_length=200),
+    timeline: Timeline = "session",
+    date_from: date | None = None,
+    date_to: date | None = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
-    scope: DataScope = Depends(get_data_scope),
+    scope: DataScope = Depends(get_timeline_scope),
 ):
     """Retrieve paginated logs with optional filters."""
     if scope.is_empty:

@@ -1,5 +1,5 @@
 import { useMemo, useSyncExternalStore, type ComponentProps } from "react";
-import { AreaChart, BarChart, Tooltip } from "recharts";
+import { AreaChart, BarChart, LineChart, Tooltip } from "recharts";
 import { CHART_TOOLTIP } from "@/components/ui/chartTheme";
 
 type Point = { x: number; y: number };
@@ -106,6 +106,16 @@ export function AreaPlot({ children, width = 0, height = 0, ...props }: ChartPro
       {children}
       {plotTooltip({ pointer, layout: "horizontal", chartWidth: width, chartHeight: height })}
     </AreaChart>
+  );
+}
+
+export function LinePlot({ children, width = 0, height = 0, ...props }: ComponentProps<typeof LineChart>) {
+  const { pointer, events } = usePlotPointer();
+  return (
+    <LineChart {...props} {...events} width={width} height={height} accessibilityLayer>
+      {children}
+      {plotTooltip({ pointer, layout: "horizontal", chartWidth: width, chartHeight: height })}
+    </LineChart>
   );
 }
 

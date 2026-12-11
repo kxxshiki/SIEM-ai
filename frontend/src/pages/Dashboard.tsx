@@ -1,8 +1,8 @@
-import { AreaPlot, BarPlot, CHART_ACTIVE_BAR } from "@/components/ui/ChartPlot";
-import { CHART_AXIS, CHART_GRID, CHART_COLORS, CHART_PALETTE, CHART_LEGEND, CHART_TOOLTIP, CHART_STATUS, chartArea, chartGradients, chartPaint, useChartTheme } from "@/components/ui/chartTheme";
+import { AreaPlot, BarPlot, LinePlot, CHART_ACTIVE_BAR } from "@/components/ui/ChartPlot";
+import { CHART_AXIS, CHART_GRID, CHART_COLORS, CHART_PALETTE, CHART_LEGEND, CHART_TOOLTIP, CHART_STATUS, CHART_SEVERITY, chartArea, chartGradients, chartPaint, useChartTheme } from "@/components/ui/chartTheme";
 import { useState, type ReactNode } from "react";
 import {
-  Area, Bar, CartesianGrid, Cell, Pie, PieChart,
+  Area, Bar, CartesianGrid, Cell, Line, Pie, PieChart,
   Legend, ResponsiveContainer, Tooltip, XAxis, YAxis,
 } from "recharts";
 import { Activity, AlertTriangle, Bell, RefreshCw, ShieldAlert, ShieldCheck } from "lucide-react";
@@ -49,6 +49,20 @@ function ChartCard({
   );
 }
 
+const TREND_SERIES = [
+  ["critical", "Critical"], ["high", "High"], ["medium", "Medium"], ["low", "Low"], ["other", "Other"],
+] as const;
+
+function formatTimelineTick(value: string, bucket?: string) {
+  const date = new Date(/[zZ]|[+-]\d\d:\d\d$/.test(value) ? value : `${value}Z`);
+  if (Number.isNaN(date.getTime())) return value;
+  if (bucket === "second") return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", timeZone: "UTC" });
+  if (bucket === "minute" || bucket === "hour") return date.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", timeZone: "UTC" });
+  if (bucket === "year") return date.toLocaleDateString([], { year: "numeric", timeZone: "UTC" });
+  if (bucket === "month") return date.toLocaleDateString([], { month: "short", year: "numeric", timeZone: "UTC" });
+  return date.toLocaleDateString([], { month: "short", day: "numeric", timeZone: "UTC" });
+}
+
 export default function Dashboard() {
   const { user } = useAuth();
   if (user?.role === "admin") return <AdminCommandDashboard />;
@@ -58,7 +72,7 @@ export default function Dashboard() {
 
 function UserDashboard() {
   const chart = useChartTheme();
-  const { scopeKey, selection, ready } = usePortalTimeline();
+  const { scopeKey, selection, ready } = usePortalTimeline("dashboard");
   const { data, error, refetch } = useCachedQuery<DashboardSummary>(
     `${scopeKey}:dashboard`,
     (refresh, signal) => api.get<DashboardSummary>("/dashboard/summary", { params: { ...selection, refresh }, signal }).then((r) => r.data),
@@ -71,13 +85,19 @@ function UserDashboard() {
   }
 
   if (!data) return <EmptyDashboard state={error ? "failed" : "checking"} onRetry={() => void refetch()}
-    controls={<TimelineFilter />} />;
-  if (!data.has_data) return <EmptyDashboard state="empty" timeline={selection.timeline} controls={<TimelineFilter />} />;
+    controls={<TimelineFilter page="dashboard" />} />;
+  if (!data.has_data) return <EmptyDashboard state="empty" timeline={selection.timeline} controls={<TimelineFilter page="dashboard" />} />;
 
   const statusData = data.status_breakdown.map((s) => ({
     key: s.name,
     name: statusLabel(s.name),
     count: s.count,
+  }));
+  const trendData = (data.severity_trend ?? []).map((point) => ({
+    ...point, tooltipLabel: formatTimelineTick(point.date, data.bucket),
+  }));
+  const logVolumeData = data.log_volume.map((point) => ({
+    ...point, tooltipLabel: formatTimelineTick(point.date, data.bucket),
   }));
 
   return (
@@ -88,7 +108,7 @@ function UserDashboard() {
           <h1 className="text-2xl font-bold tracking-tight">Security Dashboard</h1>
         </div>
         <div className="flex items-center gap-3">
-          <TimelineFilter />
+          <TimelineFilter page="dashboard" />
           <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
             <Activity size={12} /> Updated {parseServerDate(data.generated_at).toLocaleTimeString()}
           </span>
@@ -122,15 +142,16 @@ function UserDashboard() {
         <ChartCard
           className="lg:col-span-2"
           title="Threat trend"
-          subtitle="Alerts by ingestion date (UTC)"
-          empty={data.threat_trend.every((d) => d.count === 0)}
+          subtitle={`Alerts by severity · ${data.bucket ?? "day"} buckets (UTC)`}
+          empty={!trendData.some((point) => point.count > 0)}
         >
           <ResponsiveContainer width="100%" height="100%">
-            <AreaPlot data={data.threat_trend}>{chartGradients(chart.id + "-threat", [CHART_COLORS.blue])}
+            <AreaPlot data={trendData} margin={{ top: 8, right: 8, bottom: 2, left: 0 }}>{chartGradients(chart.id + "-threat", TREND_SERIES.map(([key]) => CHART_SEVERITY[key]))}
               <CartesianGrid {...CHART_GRID} vertical={false} />
-              <XAxis dataKey="date" tick={CHART_AXIS} interval="preserveStartEnd" tickFormatter={(d: string) => d.slice(5)} axisLine={false} tickLine={false} />
+              <XAxis dataKey="date" tick={CHART_AXIS} minTickGap={28} interval="preserveStartEnd" tickFormatter={(d: string) => formatTimelineTick(d, data.bucket)} axisLine={false} tickLine={false} />
               <YAxis tick={CHART_AXIS} allowDecimals={false} axisLine={false} tickLine={false} />
-              <Area dataKey="count" name="Alerts" {...chartArea(chart.id + "-threat", CHART_COLORS.blue)} {...chart.animation} />
+              {TREND_SERIES.map(([key, label]) => <Area key={key} dataKey={key} name={label} stackId="severity" {...chartArea(chart.id + "-threat", CHART_SEVERITY[key])} {...chart.animation} />)}
+              <Legend {...CHART_LEGEND} />
             </AreaPlot>
           </ResponsiveContainer>
         </ChartCard>
@@ -156,16 +177,16 @@ function UserDashboard() {
         <ChartCard
           title="Log volume"
           subtitle="Logs by ingestion date (UTC)"
-          empty={data.log_volume.every((d) => d.count === 0)}
+          empty={!logVolumeData.some((d) => d.count > 0)}
         >
           <ResponsiveContainer width="100%" height="100%">
-            <AreaPlot data={data.log_volume}>{chartGradients(chart.id + "-logs", [CHART_COLORS.cyan])}
-
+            <LinePlot data={logVolumeData} margin={{ top: 8, right: 8, bottom: 2, left: 0 }}>
               <CartesianGrid {...CHART_GRID} vertical={false} />
-              <XAxis dataKey="date" tick={CHART_AXIS} interval="preserveStartEnd" tickFormatter={(d: string) => d.slice(5)} axisLine={false} tickLine={false} />
+              <XAxis dataKey="date" tick={CHART_AXIS} minTickGap={28} interval="preserveStartEnd" tickFormatter={(d: string) => formatTimelineTick(d, data.bucket)} axisLine={false} tickLine={false} />
               <YAxis tick={CHART_AXIS} allowDecimals={false} axisLine={false} tickLine={false} />
-              <Area dataKey="count" name="Logs" {...chartArea(chart.id + "-logs", CHART_COLORS.cyan)} {...chart.animation} />
-            </AreaPlot>
+              <Line dataKey="count" name="Logs ingested" type="stepAfter" stroke={CHART_COLORS.cyan} strokeWidth={2.5} dot={false} activeDot={{ r: 5, stroke: "hsl(var(--card))", strokeWidth: 2 }} {...chart.animation} />
+              <Legend {...CHART_LEGEND} />
+            </LinePlot>
           </ResponsiveContainer>
         </ChartCard>
 

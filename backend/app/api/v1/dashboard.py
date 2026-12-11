@@ -62,10 +62,127 @@ def _group_counts(db: Session, column, filters: list, limit: int = 0) -> List[Di
 def _empty_summary() -> Dict[str, Any]:
     return {
         "total_logs": 0, "total_alerts": 0, "active_alerts": 0, "threats_today": 0, "critical_open_alerts": 0,
-        "confirmed_threats": 0, "threat_trend": [], "log_volume": [], "attack_types": [],
+        "confirmed_threats": 0, "threat_trend": [], "severity_trend": [], "bucket": None,
+        "log_volume": [], "attack_types": [],
         "status_breakdown": [], "severity_breakdown": [], "top_ips": [], "top_countries": [],
         "generated_at": datetime.utcnow().isoformat(), "has_data": False,
     }
+
+
+def _floor_bucket(value: datetime, unit: str) -> datetime:
+    if unit == "second":
+        return value.replace(microsecond=0)
+    if unit == "minute":
+        return value.replace(second=0, microsecond=0)
+    if unit == "hour":
+        return value.replace(minute=0, second=0, microsecond=0)
+    if unit == "day":
+        return value.replace(hour=0, minute=0, second=0, microsecond=0)
+    if unit == "year":
+        return value.replace(month=1, day=1, hour=0, minute=0, second=0, microsecond=0)
+    return value.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+
+
+def _next_bucket(value: datetime, unit: str) -> datetime:
+    if unit == "second":
+        return value + timedelta(seconds=1)
+    if unit == "minute":
+        return value + timedelta(minutes=1)
+    if unit == "hour":
+        return value + timedelta(hours=1)
+    if unit == "day":
+        return value + timedelta(days=1)
+    if unit == "year":
+        return value.replace(year=value.year + 1)
+    return (value.replace(day=28) + timedelta(days=4)).replace(day=1)
+
+
+def _timeline_bucket(timeline: str, start: datetime, end: datetime) -> str:
+    duration = max(timedelta(0), end - start)
+    if timeline == "24h":
+        return "hour"
+    if timeline == "7d":
+        return "hour"
+    if timeline == "30d":
+        return "day"
+    if duration <= timedelta(minutes=10):
+        return "second"
+    if duration <= timedelta(hours=12):
+        return "minute"
+    if duration <= timedelta(days=45):
+        return "hour"
+    if duration <= timedelta(days=730):
+        return "day"
+    if duration <= timedelta(days=365 * 83):
+        return "month"
+    return "year"
+
+
+def _scoped_chart_series(db: Session, scope: DataScope):
+    """Aggregate only timeline-authorized uploads and zero-fill their UTC window."""
+    end = scope.end_at or datetime.utcnow()
+    start = scope.start_at
+    if start is None and scope.upload_ids:
+        start = db.query(func.min(Upload.created_at)).filter(Upload.id.in_(scope.upload_ids)).scalar()
+    if start is None:
+        start = end
+    if start > end:
+        start = end
+    unit = _timeline_bucket(scope.mode, start, end)
+    cursor = _floor_bucket(start, unit)
+    points: dict[str, dict[str, int]] = {}
+    # Bound the response size for very long sessions and unusual clock ranges.
+    for _ in range(1500):
+        if cursor >= end and points:
+            break
+        if cursor >= end and not points:
+            points[cursor.isoformat()] = {"critical": 0, "high": 0, "medium": 0, "low": 0, "other": 0}
+            break
+        points[cursor.isoformat()] = {"critical": 0, "high": 0, "medium": 0, "low": 0, "other": 0}
+        cursor = _next_bucket(cursor, unit)
+    # If the requested period exceeds the chart cap, choose a coarser bucket.
+    if cursor < end:
+        unit = "year" if (end - start).days > 365 * 83 else "month" if (end - start).days > 730 else "day"
+        cursor = _floor_bucket(start, unit)
+        points.clear()
+        for _ in range(1500):
+            if cursor >= end and points:
+                break
+            points[cursor.isoformat()] = {"critical": 0, "high": 0, "medium": 0, "low": 0, "other": 0}
+            cursor = _next_bucket(cursor, unit)
+
+    if scope.upload_ids:
+        alert_clock = func.timezone("UTC", Alert.created_at) if db.get_bind().dialect.name == "postgresql" else Alert.created_at
+        alert_bucket = func.date_trunc(unit, alert_clock)
+        alert_start = start.replace(tzinfo=timezone.utc) if start.tzinfo is None else start.astimezone(timezone.utc)
+        alert_end = end.replace(tzinfo=timezone.utc) if end.tzinfo is None else end.astimezone(timezone.utc)
+        rows = db.query(alert_bucket, func.lower(Alert.severity), func.count(Alert.id)).filter(
+            Alert.upload_id.in_(scope.upload_ids),
+            Alert.created_at >= alert_start,
+            Alert.created_at < alert_end,
+        ).group_by(alert_bucket, func.lower(Alert.severity)).all()
+        for timestamp, severity, count in rows:
+            key = _floor_bucket(timestamp, unit).isoformat()
+            point = points.setdefault(key, {"critical": 0, "high": 0, "medium": 0, "low": 0, "other": 0})
+            key_name = severity if severity in ("critical", "high", "medium", "low") else "other"
+            point[key_name] += int(count)
+
+        log_bucket = func.date_trunc(unit, LogEntry.created_at)
+        log_rows = db.query(log_bucket, func.count(LogEntry.id)).filter(
+            LogEntry.upload_id.in_(scope.upload_ids),
+            LogEntry.created_at >= start,
+            LogEntry.created_at < end,
+        ).group_by(log_bucket).all()
+        log_counts = {_floor_bucket(timestamp, unit).isoformat(): int(count) for timestamp, count in log_rows}
+    else:
+        log_counts = {}
+
+    ordered = []
+    for date_key in sorted(points):
+        counts = points[date_key]
+        ordered.append({"date": date_key, **counts, "count": sum(counts.values())})
+    log_volume = [{"date": point["date"], "count": log_counts.get(point["date"], 0)} for point in ordered]
+    return ordered, log_volume, unit
 
 
 def _build_summary(db: Session, scope: DataScope, trend_days: int, chart_offset: int | None = None) -> Dict[str, Any]:
@@ -104,11 +221,12 @@ def _build_summary(db: Session, scope: DataScope, trend_days: int, chart_offset:
         .all()
     )
 
-    def portal_trend(model, filters):
-        day = func.date(Upload.created_at)
-        rows = (db.query(day, func.count(model.id)).join(Upload, Upload.id == model.upload_id)
-                .filter(*filters).group_by(day).order_by(day))
-        return [{"date": str(value), "count": count} for value, count in rows]
+    if scope.unrestricted:
+        severity_trend = []
+        bucket_unit = "day"
+        log_volume = _daily_counts(db, LogEntry.created_at, chart_start, trend_days, log_f)
+    else:
+        severity_trend, log_volume, bucket_unit = _scoped_chart_series(db, scope)
 
     return {
         "total_logs": int(total_logs),
@@ -118,9 +236,10 @@ def _build_summary(db: Session, scope: DataScope, trend_days: int, chart_offset:
         "critical_open_alerts": int(critical_open),
         "confirmed_threats": int(confirmed),
         "threat_trend": _daily_counts(db, Alert.created_at, chart_start, trend_days, alert_f)
-        if scope.unrestricted else portal_trend(Alert, alert_f),
-        "log_volume": _daily_counts(db, LogEntry.created_at, chart_start, trend_days, log_f)
-        if scope.unrestricted else portal_trend(LogEntry, log_f),
+        if scope.unrestricted else [{"date": point["date"], "count": point["count"]} for point in severity_trend],
+        "severity_trend": severity_trend,
+        "bucket": bucket_unit,
+        "log_volume": log_volume,
         "attack_types": _group_counts(db, Alert.alert_type, chart_alert_f, limit=8),
         "status_breakdown": _group_counts(db, Alert.status, chart_alert_f),
         "severity_breakdown": _group_counts(db, Alert.severity, chart_alert_f),

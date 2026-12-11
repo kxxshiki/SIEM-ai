@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type DragEvent } from "react";
 import { useCallback } from "react";
 import { Link, useLocation } from "react-router-dom";
-import { enqueueUploads, forgetUploadResults, reconcileUploadResults, useUploadQueue } from "@/lib/uploadQueue";
+import { enqueueUploads, forgetUploadResults, useUploadQueue } from "@/lib/uploadQueue";
 import UploadTransferList from "@/components/logs/UploadTransferList";
 import { CheckCircle2, FileText, Loader2, RefreshCw, ServerCrash, Trash2, UploadCloud, XCircle } from "lucide-react";
 import { api, getErrorMessage } from "@/lib/api";
@@ -11,6 +11,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { cn } from "@/lib/utils";
 import { useAuth } from "@/context/AuthContext";
 import AdminLogManagement from "@/components/logs/AdminLogManagement";
+import { TimelineFilter, usePortalTimeline } from "@/context/PortalTimeline";
 
 const ALLOWED = [".log", ".txt", ".csv", ".json", ".jsonl", ".syslog"];
 
@@ -21,6 +22,9 @@ export default function UploadLogs() {
 }
 
 function UserUploadLogs() {
+  const { user } = useAuth();
+  const portal = user?.role === "user";
+  const timeline = usePortalTimeline("logs");
   const { hash } = useLocation();
   const inputRef = useRef<HTMLInputElement>(null);
   const [files, setFiles] = useState<File[]>([]);
@@ -43,20 +47,25 @@ function UserUploadLogs() {
   }, [hash]);
 
   const loadUploadHistory = useCallback(async (showLoader = true) => {
+    if (portal && !timeline.ready) return;
     if (showLoader) setHistoryLoading(true);
     try {
-      const response = await api.get<UploadHistoryItem[]>("/logs/uploads");
+      const response = await api.get<UploadHistoryItem[]>("/logs/uploads", { params: portal ? timeline.selection : undefined });
       setUploadHistory(response.data);
-      reconcileUploadResults(response.data);
       setHistoryError("");
     } catch (err) {
       setHistoryError(getErrorMessage(err, "Could not load uploaded files."));
     } finally {
       if (showLoader) setHistoryLoading(false);
     }
-  }, []);
+  }, [portal, timeline.ready, timeline.selection]);
 
-  useEffect(() => { void loadUploadHistory(); }, [loadUploadHistory]);
+  useEffect(() => {
+    if (!portal) { void loadUploadHistory(); return; }
+    setUploadHistory([]);
+    if (!timeline.ready) { setHistoryLoading(false); return; }
+    void loadUploadHistory();
+  }, [portal, timeline.ready, timeline.selection, loadUploadHistory]);
   useEffect(() => {
     if (!uploadHistory.some((item) => item.status === "queued" || item.status === "processing")) return;
     const timer = window.setInterval(() => { void loadUploadHistory(false); }, 1500);
@@ -306,6 +315,7 @@ function UserUploadLogs() {
             <div>
               <CardTitle className="text-base">Uploaded files</CardTitle>
               <CardDescription>Your upload history is saved and stays available while you review alerts.</CardDescription>
+              {portal && <div className="mt-2"><TimelineFilter page="logs" /></div>}
             </div>
             <div className="flex shrink-0 items-center gap-2">
               <Button

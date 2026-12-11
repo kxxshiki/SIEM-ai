@@ -14,6 +14,7 @@ from app.db.postgres import get_db
 from app.ml.models.audit_log import AuditLog
 from app.ml.models.user import User
 from app.models.upload import Upload
+from app.models.user_session import UserSession
 
 
 @dataclass(frozen=True)
@@ -23,6 +24,8 @@ class DataScope:
     logs: int
     alerts: int
     key: str
+    start_at: datetime | None = None
+    end_at: datetime | None = None
 
     @property
     def unrestricted(self) -> bool:
@@ -114,7 +117,16 @@ def get_data_scope(
     )
 
 
-Timeline = Literal["session", "24h", "7d", "30d", "all", "custom"]
+Timeline = Literal["session", "previous_session", "24h", "7d", "30d", "all", "custom"]
+
+
+def get_previous_session(db: Session, user_id: int, current_session_id: str | None) -> UserSession | None:
+    return db.scalar(
+        select(UserSession).where(
+            UserSession.user_id == user_id,
+            UserSession.id != (current_session_id or ""),
+        ).order_by(UserSession.created_at.desc(), UserSession.id.desc()).limit(1)
+    )
 
 
 def get_timeline_scope(
@@ -130,32 +142,57 @@ def get_timeline_scope(
     if user.role in {"admin", "analyst"}:
         return get_data_scope(user, started, db)
 
+    now = datetime.utcnow()
+    started_utc = started.astimezone(timezone.utc).replace(tzinfo=None)
+    selected_session = None
+    previous_session_id = None
+    if timeline == "previous_session":
+        selected_session = get_previous_session(db, user.id, session_id)
+        previous_session_id = selected_session.id if selected_session else None
+        start_at = selected_session.created_at if selected_session else None
+        end_at = min(selected_session.revoked_at or selected_session.expires_at, now) if selected_session else None
+    elif timeline == "session":
+        selected_session = db.get(UserSession, session_id) if session_id else None
+        start_at = selected_session.created_at if selected_session else started_utc
+        end_at = now
+    elif timeline == "custom":
+        if not date_from or not date_to or date_to < date_from or date_to == date.max:
+            raise HTTPException(422, "Select a valid start and end date.")
+        start_at = datetime.combine(date_from, datetime.min.time())
+        end_at = datetime.combine(date_to + timedelta(days=1), datetime.min.time())
+    elif timeline in {"24h", "7d", "30d"}:
+        days = {"24h": 1, "7d": 7, "30d": 30}[timeline]
+        start_at, end_at = now - timedelta(days=days), now
+    else:
+        start_at, end_at = None, now
+
     query = select(Upload.id, Upload.logs_parsed, Upload.alerts_created).where(
         upload_owner(user), Upload.status == "completed",
-        *timeline_filters(timeline, date_from, date_to, started, session_id),
+        *timeline_filters(timeline, date_from, date_to, started, session_id, previous_session_id),
     )
     rows = db.execute(query.order_by(Upload.id)).all()
     ids = [row.id for row in rows]
     signature = sha256(repr((session_id or started, timeline, date_from, date_to, rows)).encode()).hexdigest()
     return DataScope(timeline, ids, sum(row.logs_parsed or 0 for row in rows),
-                     sum(row.alerts_created or 0 for row in rows), f"portal:{user.id}:{signature}")
+                     sum(row.alerts_created or 0 for row in rows), f"portal:{user.id}:{signature}",
+                     start_at, end_at)
 
 
 def timeline_filters(
     timeline: Timeline, date_from: date | None, date_to: date | None,
-    started: datetime, session_id: str | None,
+    started: datetime, session_id: str | None, previous_session_id: str | None = None,
 ):
     if timeline == "session":
         if session_id:
             return (Upload.session_id == session_id,)
         return (Upload.session_id.is_(None), Upload.created_at >= started.astimezone(timezone.utc).replace(tzinfo=None))
+    if timeline == "previous_session":
+        return (Upload.session_id == previous_session_id,) if previous_session_id else (Upload.id == -1,)
     if timeline == "custom":
-        if not date_from or not date_to or date_to < date_from:
+        if not date_from or not date_to or date_to < date_from or date_to == date.max:
             raise HTTPException(422, "Select a valid start and end date.")
-        return (
-            Upload.created_at >= datetime.combine(date_from, datetime.min.time()),
-            Upload.created_at <= datetime.combine(date_to, datetime.max.time()),
-        )
+        return (Upload.created_at >= datetime.combine(date_from, datetime.min.time()),
+                Upload.created_at < datetime.combine(date_to + timedelta(days=1), datetime.min.time()))
     if timeline == "all":
         return ()
     days = {"24h": 1, "7d": 7, "30d": 30}[timeline]

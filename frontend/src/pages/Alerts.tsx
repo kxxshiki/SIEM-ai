@@ -88,7 +88,7 @@ const NO_ALERTS: Alert[] = [];
 
 export default function Alerts() {
   const { user } = useAuth();
-  const { scopeKey, selection, ready } = usePortalTimeline();
+  const { scopeKey, selection, ready } = usePortalTimeline("alerts");
   const portal = user?.role === "user";
   const [severity, setSeverity] = useState("");
   const [status, setStatus] = useState("");
@@ -243,7 +243,7 @@ export default function Alerts() {
         </Button>
       </div>
 
-      {portal && <TimelineFilter />}
+      {portal && <TimelineFilter page="alerts" />}
 
       {pageError && (
         <div className="flex items-start gap-2 rounded-lg border border-red-500/30 bg-red-500/10 p-4 text-sm text-red-300">

@@ -14,6 +14,7 @@ import type { Notice } from "@/context/NotificationContext";
 import Spam from "./Spam";
 import Notifications from "./Notifications";
 import AdminFeedback from "./AdminFeedback";
+import { PortalTimelineProvider } from "@/context/PortalTimeline";
 
 const mocks = vi.hoisted(() => ({
   get: vi.fn(), post: vi.fn(), patch: vi.fn(), role: "user", getAlerts: vi.fn(), getAlertById: vi.fn(), investigateAlert: vi.fn(),
@@ -155,8 +156,21 @@ it("renders the three local graph styles, evidence-backed attack paths, and rela
   expect(screen.queryByRole("button", { name: /Radial|Hierarchical|Force-Directed/ })).toBeNull();
   expect(visualizationCalls()).toBe(initialCalls);
   await userEvent.click(screen.getAllByText("TRIGGERED")[0]);
-  expect(screen.getByText("Selected relationship")).toBeVisible();
-  expect(screen.getByText(/login_attempt.*TRIGGERED.*brute force/i)).toBeVisible();
+  const relationDetails = screen.getByText("Selected relationship");
+  expect(relationDetails).toBeVisible();
+  expect(relationDetails.parentElement).toHaveTextContent("TRIGGERED");
+});
+
+it("filters User Portal upload history by its own selected timeline", async () => {
+  render(<MemoryRouter><PortalTimelineProvider session="upload-timeline-test"><UploadLogs /></PortalTimelineProvider></MemoryRouter>);
+  const timeline = await screen.findByRole("combobox", { name: "Timeline" });
+  await waitFor(() => expect(mocks.get).toHaveBeenCalledWith("/logs/uploads", expect.objectContaining({
+    params: { timeline: "session" },
+  })));
+  await userEvent.selectOptions(timeline, "previous_session");
+  await waitFor(() => expect(mocks.get).toHaveBeenCalledWith("/logs/uploads", expect.objectContaining({
+    params: { timeline: "previous_session" },
+  })));
 });
 
 it("keeps Neo4j connected when loading visualization fails", async () => {

@@ -1,9 +1,10 @@
-import { AreaPlot, BarPlot, CHART_ACTIVE_BAR } from "@/components/ui/ChartPlot";
+import { AreaPlot, BarPlot, LinePlot, CHART_ACTIVE_BAR } from "@/components/ui/ChartPlot";
 import { CHART_AXIS, CHART_GRID, CHART_COLORS, CHART_PALETTE, CHART_LEGEND, CHART_TOOLTIP, CHART_SEVERITY, CHART_STATUS, chartArea, chartGradients, chartPaint, severityColor, useChartTheme } from "@/components/ui/chartTheme";
 import { useState, type ReactNode } from "react";
 import {
-  Area, Bar, CartesianGrid, Cell, Legend,
+  Area, Bar, CartesianGrid, Cell, Legend, Line,
   Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis,
+  Treemap,
 } from "recharts";
 import { Activity, AlertTriangle, Download, FileText, RefreshCw, ShieldCheck } from "lucide-react";
 import { api, getErrorMessage } from "@/lib/api";
@@ -14,6 +15,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Select } from "@/components/ui/select";
 import type { DashboardSummary, UploadHistoryItem } from "@/types";
 import type { Alert } from "@/types/alert.types";
+import { TimelineFilter, usePortalTimeline } from "@/context/PortalTimeline";
 
 interface AlertResponse { total: number; alerts: Alert[] }
 interface ReportLog {
@@ -31,7 +33,7 @@ interface ControlEvidence {
 }
 interface ReportData {
   compliance?: ControlEvidence[];
-  bucket?: "hour" | "day" | "month";
+  bucket?: DashboardSummary["bucket"];
   total_uploads?: number;
   summary: DashboardSummary & { reviewed_alerts?: number };
   alerts: Alert[];
@@ -40,18 +42,15 @@ interface ReportData {
   generatedAt: string;
 }
 
-const CHART_RANGES = {
-  7: { offset: 0, label: "Last 7 days" },
-  30: { offset: 7, label: "Days 8–30" },
-  90: { offset: 30, label: "Days 31–90" },
-} as const;
-type ChartRange = keyof typeof CHART_RANGES;
-
 const REPORT_RANGES = {
   "24h": "Last 24 Hours", "7d": "Last 7 Days", "30d": "Last 30 Days",
   all: "All Time", custom: "Custom Date Range",
 } as const;
 type ReportRange = keyof typeof REPORT_RANGES;
+const USER_TIMELINE_LABELS = {
+  session: "Current Session", previous_session: "Previous Session", "24h": "Last 24 Hours",
+  "7d": "Last 7 Days", "30d": "Last 30 Days", all: "All Time", custom: "Custom Date Range",
+} as const;
 
 function dateText(value: string): string {
   const date = new Date(value);
@@ -62,6 +61,35 @@ function csvCell(value: unknown): string {
   let text = value == null ? "" : String(value);
   if (/^[=+@\-\t\r]/.test(text)) text = `'${text}`;
   return `"${text.replace(/"/g, '""')}"`;
+}
+
+const SEVERITY_SERIES = [
+  ["critical", "Critical"], ["high", "High"], ["medium", "Medium"], ["low", "Low"], ["other", "Other"],
+] as const;
+
+function formatBucket(value: string, bucket?: string) {
+  const date = new Date(/[zZ]|[+-]\d\d:\d\d$/.test(value) ? value : `${value}Z`);
+  if (Number.isNaN(date.getTime())) return value;
+  if (bucket === "second") return date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", timeZone: "UTC" });
+  if (bucket === "minute" || bucket === "hour") return date.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", timeZone: "UTC" });
+  if (bucket === "year") return date.toLocaleDateString([], { year: "numeric", timeZone: "UTC" });
+  if (bucket === "month") return date.toLocaleDateString([], { month: "short", year: "numeric", timeZone: "UTC" });
+  return date.toLocaleDateString([], { month: "short", day: "numeric", timeZone: "UTC" });
+}
+
+function AttackTypeTreemapCell({
+  x = 0, y = 0, width = 0, height = 0, index = 0, name = "", value = 0,
+}: { x?: number; y?: number; width?: number; height?: number; index?: number; name?: string; value?: number }) {
+  const color = CHART_PALETTE[index % CHART_PALETTE.length];
+  const label = String(name);
+  const count = Number(value).toLocaleString();
+  return <g>
+    <rect x={x} y={y} width={width} height={height} rx={5} fill={color} fillOpacity={0.68} stroke="hsl(var(--card))" strokeWidth={2} />
+    {width > 56 && height > 25 && <text x={x + 8} y={y + 17} fill="hsl(var(--foreground))" fontSize={Math.min(12, Math.max(9, width / 13))} fontWeight={600}>
+      {label.length > Math.floor(width / 7) ? `${label.slice(0, Math.max(4, Math.floor(width / 7) - 1))}…` : label}
+    </text>}
+    {width > 62 && height > 43 && <text x={x + 8} y={y + 34} fill="hsl(var(--foreground))" fillOpacity={0.8} fontSize={10}>{count} alerts</text>}
+  </g>;
 }
 
 function downloadReportCsv(report: ReportData, rangeLabel: string) {
@@ -80,8 +108,12 @@ function downloadReportCsv(report: ReportData, rangeLabel: string) {
     [report.compliance ? "Investigated in period" : "Threats today", report.summary.reviewed_alerts ?? report.summary.threats_today],
     ["Critical open", report.summary.critical_open_alerts],
     ["Confirmed threats", report.summary.confirmed_threats],
-    [], ["Threat trend"], ["Date", "Alerts"],
-    ...report.summary.threat_trend.map((item) => [item.date, item.count]),
+    [], ["Threat trend"], report.summary.severity_trend?.length
+      ? ["Bucket", "Critical", "High", "Medium", "Low", "Other"]
+      : ["Date", "Alerts"],
+    ...(report.summary.severity_trend?.length
+      ? report.summary.severity_trend.map((item) => [item.date, item.critical, item.high, item.medium, item.low, item.other])
+      : report.summary.threat_trend.map((item) => [item.date, item.count])),
     [], ["Log volume"], ["Date", "Logs"],
     ...report.summary.log_volume.map((item) => [item.date, item.count]),
     [], ["Attack types"], ["Attack type", "Alerts"],
@@ -131,7 +163,7 @@ function ChartPanel({ title, subtitle, children, empty }: { title: string; subti
 
 export default function Reports({ admin = false }: { admin?: boolean }) {
   const chart = useChartTheme(!admin);
-  const [rangeDays, setRangeDays] = useState<ChartRange>(7);
+  const reportTimeline = usePortalTimeline("reports");
   const [refreshing, setRefreshing] = useState(false);
   const [period, setPeriod] = useState<ReportRange>("24h");
   const [dateFrom, setDateFrom] = useState("");
@@ -142,19 +174,20 @@ export default function Reports({ admin = false }: { admin?: boolean }) {
     api.get<ReportData>("/reports/admin", { params: {
       time_range: period, date_from: custom ? dateFrom : undefined, date_to: custom ? dateTo : undefined,
     }, signal }).then(({ data }) => data), { enabled: admin && valid, pollMs: 30000 });
-  const range = CHART_RANGES[rangeDays];
-  const rangeLabel = admin ? REPORT_RANGES[period] : range.label;
-  const activityOptions = { pollMs: 30000, enabled: !admin };
+  const selection = reportTimeline.selection;
+  const rangeLabel = admin ? REPORT_RANGES[period] : selection.timeline === "custom"
+    ? `${selection.date_from ?? "Start"} – ${selection.date_to ?? "End"}` : USER_TIMELINE_LABELS[selection.timeline];
+  const activityOptions = { pollMs: 10000, enabled: !admin && reportTimeline.ready };
 
-  const overview = useCachedQuery(`report-summary-${rangeDays}`, async (fresh, signal) => {
+  const overview = useCachedQuery<DashboardSummary>(`${reportTimeline.scopeKey}:summary`, async (fresh, signal) => {
     const response = await api.get<DashboardSummary>("/dashboard/summary", {
-      params: { days: rangeDays - range.offset, chart_offset: range.offset, refresh: fresh || undefined }, signal,
+      params: { ...selection, refresh: fresh || undefined }, signal,
     });
-    return { range: rangeDays, summary: response.data };
+    return response.data;
   }, activityOptions);
-  const incidents = useCachedQuery("report-incidents", (fresh, signal) => api.get<AlertResponse>("/alerts", { params: { limit: 10, refresh: fresh || undefined }, signal }).then((r) => r.data), activityOptions);
-  const logs = useCachedQuery("report-logs", (_fresh, signal) => api.get<LogResponse>("/logs", { params: { limit: 10 }, signal }).then((r) => r.data), activityOptions);
-  const uploads = useCachedQuery("report-uploads", (_fresh, signal) => api.get<UploadHistoryItem[]>("/logs/uploads", { signal }).then((r) => r.data), activityOptions);
+  const incidents = useCachedQuery<AlertResponse>(`${reportTimeline.scopeKey}:incidents`, (fresh, signal) => api.get<AlertResponse>("/alerts", { params: { ...selection, limit: 10, refresh: fresh || undefined }, signal }).then((r) => r.data), activityOptions);
+  const logs = useCachedQuery<LogResponse>(`${reportTimeline.scopeKey}:logs`, (_fresh, signal) => api.get<LogResponse>("/logs", { params: { ...selection, limit: 10 }, signal }).then((r) => r.data), activityOptions);
+  const uploads = useCachedQuery<UploadHistoryItem[]>(`${reportTimeline.scopeKey}:uploads`, (_fresh, signal) => api.get<UploadHistoryItem[]>("/logs/uploads", { params: selection, signal }).then((r) => r.data), activityOptions);
 
   async function refreshReport() {
     setRefreshing(true);
@@ -168,7 +201,7 @@ export default function Reports({ admin = false }: { admin?: boolean }) {
   }
 
   const current = admin && valid ? activeReport.data : undefined;
-  const summary = admin ? current?.summary : overview.data?.summary;
+  const summary = admin ? current?.summary : overview.data;
   const chartSummary = summary;
   const reportError = admin ? activeReport.error : overview.error;
   const error = reportError ? getErrorMessage(reportError, "Could not load report data from the backend.") : "";
@@ -181,8 +214,13 @@ export default function Reports({ admin = false }: { admin?: boolean }) {
   const report: ReportData | undefined = admin ? current : chartSummary && incidentData && logData && uploadData ? {
     summary: chartSummary, alerts: recentAlerts, logs: recentLogs, uploads: uploadData, generatedAt: chartSummary.generated_at,
   } : undefined;
-  const formatBucket = (value: string) => current?.bucket === "hour" ? value.slice(5, 16).replace("T", " ")
-    : current?.bucket === "month" ? value.slice(0, 7) : value.slice(5, 10);
+  const bucket = current?.bucket ?? chartSummary?.bucket;
+  const scopedSeverityTrend = (chartSummary?.severity_trend ?? []).map((point) => ({
+    ...point, tooltipLabel: formatBucket(point.date, bucket),
+  }));
+  const scopedLogVolume = (chartSummary?.log_volume ?? []).map((point) => ({
+    ...point, tooltipLabel: formatBucket(point.date, bucket),
+  }));
   const severityData = chartSummary?.severity_breakdown.map((item) => ({
     ...item, color: severityColor(item.name.toLowerCase()),
   })) ?? [];
@@ -207,23 +245,22 @@ export default function Reports({ admin = false }: { admin?: boolean }) {
           <p className="mt-1 text-sm text-muted-foreground">{summary ? `Live report generated ${dateText(summary.generated_at)}` : "Live security summary and activity"}</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <label className="flex items-center gap-2 text-xs font-medium text-foreground">Chart range
-            {admin ? <Select aria-label="Report chart range" value={period} className="w-auto" onChange={(event) => setPeriod(event.target.value as ReportRange)}>
+          {admin ? <label className="flex items-center gap-2 text-xs font-medium text-foreground">Report range
+            <Select aria-label="Report chart range" value={period} className="w-auto" onChange={(event) => setPeriod(event.target.value as ReportRange)}>
               {Object.entries(REPORT_RANGES).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-            </Select> : <Select aria-label="Report chart range" value={String(rangeDays)} className="w-auto" onChange={(event) => setRangeDays(Number(event.target.value) as ChartRange)}>
-              {Object.entries(CHART_RANGES).map(([value, { label }]) => <option key={value} value={value}>{label}</option>)}
-            </Select>}
-          </label>
+            </Select>
+          </label> : <TimelineFilter page="reports" />}
           {admin && custom && <div className="flex flex-wrap gap-2 text-xs">
             <label>From (UTC)<input className="ml-1 rounded border border-border bg-card p-1" type="date" value={dateFrom} max={dateTo || undefined} onChange={(event) => setDateFrom(event.target.value)} /></label>
             <label>Through (UTC)<input className="ml-1 rounded border border-border bg-card p-1" type="date" value={dateTo} min={dateFrom || undefined} onChange={(event) => setDateTo(event.target.value)} /></label>
           </div>}
-          <Button variant="outline" size="sm" onClick={() => void refreshReport()} disabled={refreshing || (admin && !valid)}><RefreshCw size={14} className={refreshing ? "animate-spin" : ""} />Refresh</Button>
+          <Button variant="outline" size="sm" onClick={() => void refreshReport()} disabled={refreshing || (admin ? !valid : !reportTimeline.ready)}><RefreshCw size={14} className={refreshing ? "animate-spin" : ""} />Refresh</Button>
           <Button variant="gradient" size="sm" disabled={!report} onClick={() => report && downloadReportCsv(report, rangeLabel)}><Download size={14} />Export CSV</Button>
         </div>
       </header>
 
       {admin && !valid && <p role="status" className="text-sm text-muted-foreground">Select a valid start and end date.</p>}
+      {!admin && !reportTimeline.ready && <p role="status" className="text-sm text-muted-foreground">Select a valid start and end date.</p>}
       {error && <div role="alert" className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-2 text-sm text-amber-200">Could not load the selected report data. {error}</div>}
 
       <Card className="border-primary/25 bg-card">
@@ -244,15 +281,15 @@ export default function Reports({ admin = false }: { admin?: boolean }) {
         ))}
       </section>
 
-      {chartSummary ? <section aria-label="Report charts" className="grid gap-4 xl:grid-cols-2">
+      {chartSummary ? admin ? <section aria-label="Report charts" className="grid gap-4 xl:grid-cols-2">
         <ChartPanel title="Threat trend" subtitle={`Alerts created per ${current?.bucket ?? "day"} · ${rangeLabel}`} empty={!chartSummary.threat_trend.some((point) => point.count > 0)}>
-          <ResponsiveContainer width="100%" height="100%"><AreaPlot data={chartSummary.threat_trend}>{chartGradients(chart.id + "-trend", [CHART_COLORS.purple])}<CartesianGrid {...CHART_GRID} vertical={false} /><XAxis dataKey="date" tick={CHART_AXIS} interval="preserveStartEnd" tickFormatter={formatBucket} axisLine={false} tickLine={false} /><YAxis tick={CHART_AXIS} allowDecimals={false} axisLine={false} tickLine={false} /><Area dataKey="count" name="Alerts" {...chartArea(chart.id + "-trend", CHART_COLORS.purple)} {...chart.animation} /></AreaPlot></ResponsiveContainer>
+          <ResponsiveContainer width="100%" height="100%"><AreaPlot data={chartSummary.threat_trend}>{chartGradients(chart.id + "-trend", [CHART_COLORS.purple])}<CartesianGrid {...CHART_GRID} vertical={false} /><XAxis dataKey="date" tick={CHART_AXIS} interval="preserveStartEnd" tickFormatter={(value: string) => formatBucket(value, current?.bucket)} axisLine={false} tickLine={false} /><YAxis tick={CHART_AXIS} allowDecimals={false} axisLine={false} tickLine={false} /><Area dataKey="count" name="Alerts" {...chartArea(chart.id + "-trend", CHART_COLORS.purple)} {...chart.animation} /></AreaPlot></ResponsiveContainer>
         </ChartPanel>
         <ChartPanel title="Alert severity" subtitle="Severity breakdown across visible alerts" empty={!severityData.length}>
           <ResponsiveContainer width="100%" height="100%"><BarPlot data={severityData}>{chartGradients(chart.id + "-severity", Object.values(CHART_SEVERITY), "bar")}<CartesianGrid {...CHART_GRID} vertical={false} /><XAxis dataKey="name" tick={CHART_AXIS} tickFormatter={(name: string) => name.charAt(0).toUpperCase() + name.slice(1)} axisLine={false} tickLine={false} /><YAxis tick={CHART_AXIS} allowDecimals={false} axisLine={false} tickLine={false} /><Bar activeBar={CHART_ACTIVE_BAR} dataKey="count" name="Alerts" radius={[4, 4, 0, 0]} {...chart.animation}>{severityData.map((item) => <Cell key={item.name} {...chartPaint(chart.id + "-severity", item.color)} />)}</Bar></BarPlot></ResponsiveContainer>
         </ChartPanel>
         <ChartPanel title="Log volume" subtitle={`Logs ingested per ${current?.bucket ?? "day"} · ${rangeLabel}`} empty={!chartSummary.log_volume.some((point) => point.count > 0)}>
-          <ResponsiveContainer width="100%" height="100%"><AreaPlot data={chartSummary.log_volume}>{chartGradients(chart.id + "-logs", [CHART_COLORS.cyan])}<CartesianGrid {...CHART_GRID} vertical={false} /><XAxis dataKey="date" tick={CHART_AXIS} interval="preserveStartEnd" tickFormatter={formatBucket} axisLine={false} tickLine={false} /><YAxis tick={CHART_AXIS} allowDecimals={false} axisLine={false} tickLine={false} /><Area dataKey="count" name="Logs" {...chartArea(chart.id + "-logs", CHART_COLORS.cyan)} {...chart.animation} /></AreaPlot></ResponsiveContainer>
+          <ResponsiveContainer width="100%" height="100%"><AreaPlot data={chartSummary.log_volume}>{chartGradients(chart.id + "-logs", [CHART_COLORS.cyan])}<CartesianGrid {...CHART_GRID} vertical={false} /><XAxis dataKey="date" tick={CHART_AXIS} interval="preserveStartEnd" tickFormatter={(value: string) => formatBucket(value, current?.bucket)} axisLine={false} tickLine={false} /><YAxis tick={CHART_AXIS} allowDecimals={false} axisLine={false} tickLine={false} /><Area dataKey="count" name="Logs" {...chartArea(chart.id + "-logs", CHART_COLORS.cyan)} {...chart.animation} /></AreaPlot></ResponsiveContainer>
         </ChartPanel>
         <ChartPanel title="Alert status" subtitle="Current lifecycle status from the backend" empty={!statusData.length}>
           <ResponsiveContainer width="100%" height="100%"><PieChart>{chartGradients(chart.id + "-statuses", Object.values(CHART_STATUS), "radial")}<Pie data={statusData} dataKey="count" nameKey="label" innerRadius={52} outerRadius={82} paddingAngle={2} {...chart.animation}>{statusData.map((item) => <Cell key={item.name} {...chartPaint(chart.id + "-statuses", CHART_STATUS[item.name] ?? CHART_COLORS.blue)} />)}</Pie><Tooltip {...CHART_TOOLTIP} /><Legend {...CHART_LEGEND} payload={statusData.map((item) => ({
@@ -264,6 +301,35 @@ export default function Reports({ admin = false }: { admin?: boolean }) {
         </ChartPanel>
         <ChartPanel title="Remediation activity" subtitle="Alerts by current resolution status" empty={!statusData.length}>
           <ResponsiveContainer width="100%" height="100%"><BarPlot data={statusData} layout="vertical" margin={{ left: 18 }}>{chartGradients(chart.id + "-workflow", Object.values(CHART_STATUS), "horizontal")}<CartesianGrid {...CHART_GRID} horizontal={false} /><XAxis type="number" tick={CHART_AXIS} allowDecimals={false} axisLine={false} tickLine={false} /><YAxis type="category" dataKey="label" width={125} tick={CHART_AXIS} axisLine={false} tickLine={false} /><Bar activeBar={CHART_ACTIVE_BAR} dataKey="count" name="Alerts" radius={[0, 4, 4, 0]} {...chart.animation}>{statusData.map((item) => <Cell key={item.name} {...chartPaint(chart.id + "-workflow", CHART_STATUS[item.name] ?? CHART_COLORS.blue)} />)}</Bar></BarPlot></ResponsiveContainer>
+        </ChartPanel>
+      </section> : <section aria-label="Report charts" className="grid gap-4 xl:grid-cols-2">
+        <ChartPanel title="Threat trend" subtitle={`Alerts by severity · ${bucket ?? "day"} buckets (UTC) · ${rangeLabel}`} empty={!scopedSeverityTrend.some((point) => point.count > 0)}>
+          <ResponsiveContainer width="100%" height="100%"><AreaPlot data={scopedSeverityTrend} margin={{ top: 8, right: 8, bottom: 2, left: 0 }}>
+            {chartGradients(chart.id + "-user-trend", SEVERITY_SERIES.map(([key]) => CHART_SEVERITY[key]))}
+            <CartesianGrid {...CHART_GRID} vertical={false} />
+            <XAxis dataKey="date" tick={CHART_AXIS} minTickGap={28} interval="preserveStartEnd" tickFormatter={(value: string) => formatBucket(value, bucket)} axisLine={false} tickLine={false} />
+            <YAxis tick={CHART_AXIS} allowDecimals={false} axisLine={false} tickLine={false} />
+            {SEVERITY_SERIES.map(([key, label]) => <Area key={key} dataKey={key} name={label} stackId="severity" {...chartArea(chart.id + "-user-trend", CHART_SEVERITY[key])} {...chart.animation} />)}
+            <Legend {...CHART_LEGEND} />
+          </AreaPlot></ResponsiveContainer>
+        </ChartPanel>
+        <ChartPanel title="Alert severity" subtitle="Severity breakdown across visible alerts" empty={!severityData.length}>
+          <ResponsiveContainer width="100%" height="100%"><BarPlot data={severityData}>{chartGradients(chart.id + "-user-severity", Object.values(CHART_SEVERITY), "bar")}<CartesianGrid {...CHART_GRID} vertical={false} /><XAxis dataKey="name" tick={CHART_AXIS} tickFormatter={(name: string) => name.charAt(0).toUpperCase() + name.slice(1)} axisLine={false} tickLine={false} /><YAxis tick={CHART_AXIS} allowDecimals={false} axisLine={false} tickLine={false} /><Bar activeBar={CHART_ACTIVE_BAR} dataKey="count" name="Alerts" radius={[4, 4, 0, 0]} {...chart.animation}>{severityData.map((item) => <Cell key={item.name} {...chartPaint(chart.id + "-user-severity", item.color)} />)}</Bar></BarPlot></ResponsiveContainer>
+        </ChartPanel>
+        <ChartPanel title="Log volume" subtitle={`Logs ingested per ${bucket ?? "day"} · ${rangeLabel}`} empty={!scopedLogVolume.some((point) => point.count > 0)}>
+          <ResponsiveContainer width="100%" height="100%"><LinePlot data={scopedLogVolume} margin={{ top: 8, right: 8, bottom: 2, left: 0 }}><CartesianGrid {...CHART_GRID} vertical={false} /><XAxis dataKey="date" tick={CHART_AXIS} minTickGap={28} interval="preserveStartEnd" tickFormatter={(value: string) => formatBucket(value, bucket)} axisLine={false} tickLine={false} /><YAxis tick={CHART_AXIS} allowDecimals={false} axisLine={false} tickLine={false} /><Line dataKey="count" name="Logs ingested" type="stepAfter" stroke={CHART_COLORS.cyan} strokeWidth={2.5} dot={false} activeDot={{ r: 5, stroke: "hsl(var(--card))", strokeWidth: 2 }} {...chart.animation} /><Legend {...CHART_LEGEND} /></LinePlot></ResponsiveContainer>
+        </ChartPanel>
+        <ChartPanel title="Alert status" subtitle="Current lifecycle status from the backend" empty={!statusData.length}>
+          <ResponsiveContainer width="100%" height="100%"><PieChart>{chartGradients(chart.id + "-user-statuses", Object.values(CHART_STATUS), "radial")}<Pie data={statusData} dataKey="count" nameKey="label" innerRadius={52} outerRadius={82} paddingAngle={2} {...chart.animation}>{statusData.map((item) => <Cell key={item.name} {...chartPaint(chart.id + "-user-statuses", CHART_STATUS[item.name] ?? CHART_COLORS.blue)} />)}</Pie><Tooltip {...CHART_TOOLTIP} /><Legend {...CHART_LEGEND} payload={statusData.map((item) => ({ value: item.label, type: "circle", color: CHART_STATUS[item.name] ?? CHART_COLORS.blue }))} /></PieChart></ResponsiveContainer>
+        </ChartPanel>
+        <ChartPanel title="Attack types" subtitle="Alert distribution by detection category" empty={!chartSummary.attack_types.length}>
+          <ResponsiveContainer width="100%" height="100%"><Treemap data={chartSummary.attack_types} dataKey="count" nameKey="name" aspectRatio={4 / 3} stroke="hsl(var(--card))" content={<AttackTypeTreemapCell />} isAnimationActive={chart.animation.isAnimationActive} animationDuration={chart.animation.animationDuration}>
+            <Tooltip {...CHART_TOOLTIP} formatter={(value: number) => [`${value.toLocaleString()} alerts`, "Attack type"]} />
+          </Treemap></ResponsiveContainer>
+          <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-[10px] text-muted-foreground">{chartSummary.attack_types.slice(0, 8).map((item, index) => <span key={item.name} className="inline-flex items-center gap-1"><i className="h-2 w-2 rounded-sm" style={{ background: CHART_PALETTE[index % CHART_PALETTE.length] }} />{item.name}</span>)}</div>
+        </ChartPanel>
+        <ChartPanel title="Remediation activity" subtitle="Alerts by current resolution status" empty={!statusData.length}>
+          <ResponsiveContainer width="100%" height="100%"><BarPlot data={statusData} layout="vertical" margin={{ left: 18 }}>{chartGradients(chart.id + "-user-workflow", Object.values(CHART_STATUS), "horizontal")}<CartesianGrid {...CHART_GRID} horizontal={false} /><XAxis type="number" tick={CHART_AXIS} allowDecimals={false} axisLine={false} tickLine={false} /><YAxis type="category" dataKey="label" width={125} tick={CHART_AXIS} axisLine={false} tickLine={false} /><Bar activeBar={CHART_ACTIVE_BAR} dataKey="count" name="Alerts" radius={[0, 4, 4, 0]} {...chart.animation}>{statusData.map((item) => <Cell key={item.name} {...chartPaint(chart.id + "-user-workflow", CHART_STATUS[item.name] ?? CHART_COLORS.blue)} />)}</Bar></BarPlot></ResponsiveContainer>
         </ChartPanel>
       </section> : <section aria-label="Report charts" aria-busy={!error} className="grid gap-4 xl:grid-cols-2">
         <p role="status" className="sr-only">{error ? "Charts are unavailable for the selected period." : "Loading charts for the selected period…"}</p>

@@ -93,7 +93,7 @@ function findAttackPaths(nodes: GraphNode[], edges: GraphEdge[]): { nodes: Graph
 const EMPTY_GRAPH: GraphPayload = { nodes: [], edges: [] };
 
 export default function ThreatGraph() {
-  const { user } = useAuth(); const { scopeKey, selection, ready } = usePortalTimeline();
+  const { user } = useAuth(); const { scopeKey, selection, ready } = usePortalTimeline("graph");
   const portal = user?.role === "user", graphKey = portal ? scopeKey : "graph", params = portal ? selection : {};
   const [search, setSearch] = useState(""); const [term, setTerm] = useState(""); const [page, setPage] = useState<{ filter: string; before: number }>();
   useEffect(() => { const timer = window.setTimeout(() => setTerm(search.trim()), 220); return () => window.clearTimeout(timer); }, [search]);
@@ -145,7 +145,7 @@ export default function ThreatGraph() {
 
   return <div className="space-y-4">
     <div className="flex flex-wrap items-end justify-between gap-3"><div><p className="text-[11px] font-semibold uppercase tracking-widest text-muted-foreground">Investigation</p><h1 className="text-2xl font-bold tracking-tight">Graph Visualization</h1></div><div className="flex flex-wrap items-center gap-2">
-      {portal && <TimelineFilter />}
+      {portal && <TimelineFilter page="graph" />}
       <span className={cn("inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs", connected ? "border-emerald-500/25 bg-emerald-500/10 text-emerald-600 dark:text-emerald-300" : "border-amber-500/25 bg-amber-500/10 text-amber-700 dark:text-amber-300")}><span className={cn("h-1.5 w-1.5 rounded-full", connected ? "bg-emerald-500" : "bg-amber-500")} />{connectionLabel}</span>
       <Button variant="outline" size="sm" onClick={() => void refreshGraph()}><RefreshCw size={13} className={loading ? "animate-spin" : ""} />Refresh</Button>
     </div></div>

@@ -1,8 +1,10 @@
 import { act, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { expect, it, vi } from "vitest";
 import { api } from "@/lib/api";
 import { clearQueryCache } from "@/lib/queryCache";
 import Reports from "./Reports";
+import { PortalTimelineProvider } from "@/context/PortalTimeline";
 
 vi.mock("@/lib/api", () => ({
   api: { get: vi.fn() },
@@ -33,15 +35,23 @@ it("shows report controls immediately and renders the summary while activity req
     url === "/dashboard/summary" ? summaryResponse : new Promise(() => undefined),
   );
 
-  render(<Reports />);
+  render(<PortalTimelineProvider session="report-test-session"><Reports /></PortalTimelineProvider>);
   expect(screen.getByRole("heading", { name: "Security Reports" })).toBeVisible();
-  expect(screen.getByRole("combobox", { name: "Report chart range" })).toBeEnabled();
+  expect(screen.getByRole("combobox", { name: "Timeline" })).toBeEnabled();
   expect(screen.getByText("Loading system logs…")).toBeVisible();
-  expect(api.get).toHaveBeenCalledWith("/logs", expect.objectContaining({ params: { limit: 10 }, signal: expect.any(AbortSignal) }));
-  expect(api.get).toHaveBeenCalledWith("/alerts", expect.objectContaining({ params: expect.objectContaining({ limit: 10 }), signal: expect.any(AbortSignal) }));
+  expect(api.get).toHaveBeenCalledWith("/logs", expect.objectContaining({ params: { timeline: "session", limit: 10 }, signal: expect.any(AbortSignal) }));
+  expect(api.get).toHaveBeenCalledWith("/alerts", expect.objectContaining({ params: expect.objectContaining({ timeline: "session", limit: 10 }), signal: expect.any(AbortSignal) }));
 
   await act(async () => resolveSummary({ data: summary }));
   expect(screen.getByText("123 logs")).toBeVisible();
   expect(screen.getByText("Loading incidents…")).toBeVisible();
   expect(screen.getByRole("button", { name: "Export CSV" })).toBeDisabled();
+  await userEvent.selectOptions(screen.getByRole("combobox", { name: "Timeline" }), "previous_session");
+  await act(async () => { await Promise.resolve(); });
+  expect(api.get).toHaveBeenCalledWith("/dashboard/summary", expect.objectContaining({
+    params: expect.objectContaining({ timeline: "previous_session" }),
+  }));
+  expect(api.get).toHaveBeenCalledWith("/logs", expect.objectContaining({
+    params: expect.objectContaining({ timeline: "previous_session" }),
+  }));
 });

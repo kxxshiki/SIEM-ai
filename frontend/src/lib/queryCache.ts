@@ -53,6 +53,7 @@ export function invalidatePortalOperationalQueries(session: string): void {
   if (!session) return;
   invalidateCachedQueries(`portal:${session}:`, true, (key) =>
     key.endsWith(":dashboard") || key.includes(":alerts:") || key.endsWith(":alert-uploads") ||
+    key.includes(":reports:") || key.includes(":logs:") ||
     key.endsWith("-health") || key.includes("-visualization:"));
 }
 

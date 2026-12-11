@@ -5,6 +5,7 @@ import { TOKEN_KEY } from "@/lib/api";
 
 const timelines = {
   session: "Current Session",
+  previous_session: "Previous Session",
   "24h": "Last 24 Hours",
   "7d": "Last 7 Days",
   "30d": "Last 30 Days",
@@ -13,10 +14,14 @@ const timelines = {
 } as const;
 
 type Selection = { timeline: keyof typeof timelines; date_from?: string; date_to?: string };
+export type TimelinePage = "dashboard" | "logs" | "alerts" | "reports" | "graph";
 const initial: Selection = { timeline: "session" };
-const Context = createContext({
-  scopeKey: "", selection: initial, select: (_: Selection) => {}, ready: true,
-});
+type TimelineContextValue = {
+  session: string;
+  selections: Partial<Record<TimelinePage, Selection>>;
+  select: (page: TimelinePage, next: Selection) => void;
+};
+const Context = createContext<TimelineContextValue>({ session: "", selections: {}, select: () => {} });
 
 export function portalSessionKey(): string {
   const token = localStorage.getItem(TOKEN_KEY);
@@ -31,28 +36,36 @@ export function portalSessionKey(): string {
 }
 
 export function PortalTimelineProvider({ session, children }: { session: string; children: ReactNode }) {
-  const storageKey = `siem-portal-timeline:${session}`;
-  const [selection, setSelection] = useState<Selection>(() => {
-    try {
-      const saved = JSON.parse(sessionStorage.getItem(storageKey) ?? "null");
-      if (saved && Object.prototype.hasOwnProperty.call(timelines, saved.timeline)) return saved;
-    } catch { /* browser storage may be unavailable */ }
-    return initial;
+  const pages: TimelinePage[] = ["dashboard", "logs", "alerts", "reports", "graph"];
+  const [selections, setSelections] = useState<Partial<Record<TimelinePage, Selection>>>(() => {
+    const saved: Partial<Record<TimelinePage, Selection>> = {};
+    for (const page of pages) {
+      try {
+        const value = JSON.parse(sessionStorage.getItem(`siem-portal-timeline:${session}:${page}`) ?? "null");
+        if (value && Object.prototype.hasOwnProperty.call(timelines, value.timeline)) saved[page] = value;
+      } catch { /* browser storage may be unavailable */ }
+    }
+    return saved;
   });
-  const select = (next: Selection) => {
-    setSelection(next);
-    try { sessionStorage.setItem(storageKey, JSON.stringify(next)); } catch { /* in-memory selection remains usable */ }
+  const select = (page: TimelinePage, next: Selection) => {
+    setSelections((current) => ({ ...current, [page]: next }));
+    try { sessionStorage.setItem(`siem-portal-timeline:${session}:${page}`, JSON.stringify(next)); }
+    catch { /* in-memory selection remains usable */ }
   };
-  const { timeline, date_from, date_to } = selection;
-  const ready = timeline !== "custom" || Boolean(date_from && date_to && date_from <= date_to);
-  const scopeKey = `portal:${session}:${JSON.stringify([timeline, date_from, date_to])}`;
-  return <Context.Provider value={{ scopeKey, selection, select, ready }}>{children}</Context.Provider>;
+  return <Context.Provider value={{ session, selections, select }}>{children}</Context.Provider>;
 }
 
-export const usePortalTimeline = () => useContext(Context);
+export function usePortalTimeline(page: TimelinePage) {
+  const context = useContext(Context);
+  const selection = context.selections[page] ?? initial;
+  const { timeline, date_from, date_to } = selection;
+  const ready = timeline !== "custom" || Boolean(date_from && date_to && date_from <= date_to);
+  const scopeKey = `portal:${context.session}:${page}:${JSON.stringify([timeline, date_from, date_to])}`;
+  return { scopeKey, selection, select: (next: Selection) => context.select(page, next), ready };
+}
 
-export function TimelineFilter() {
-  const { selection, select, ready } = usePortalTimeline();
+export function TimelineFilter({ page }: { page: TimelinePage }) {
+  const { selection, select, ready } = usePortalTimeline(page);
   return <div className="flex flex-wrap items-center gap-2">
     <label className="flex items-center gap-2 text-xs font-medium">
       Timeline
