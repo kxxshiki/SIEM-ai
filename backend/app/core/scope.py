@@ -5,7 +5,7 @@ from typing import Literal
 from typing import List, Optional
 
 from fastapi import Depends, HTTPException
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -13,6 +13,8 @@ from app.core.security import get_access_session_id, get_current_user, get_sessi
 from app.db.postgres import get_db
 from app.ml.models.audit_log import AuditLog
 from app.ml.models.user import User
+from app.models.log_entry import LogEntry
+from app.models.alert import Alert
 from app.models.upload import Upload
 from app.models.user_session import UserSession
 
@@ -118,6 +120,7 @@ def get_data_scope(
 
 
 Timeline = Literal["session", "previous_session", "24h", "7d", "30d", "all", "custom"]
+TimeBasis = Literal["upload", "event"]
 
 
 def get_previous_session(db: Session, user_id: int, current_session_id: str | None) -> UserSession | None:
@@ -130,18 +133,29 @@ def get_previous_session(db: Session, user_id: int, current_session_id: str | No
 
 
 def get_timeline_scope(
-    timeline: Timeline = "session",
+    timeline: Timeline | None = None,
     date_from: date | None = None,
     date_to: date | None = None,
     user: User = Depends(get_current_user),
     started: datetime = Depends(get_session_started),
     session_id: str | None = Depends(get_access_session_id),
     db: Session = Depends(get_db),
+    time_basis: TimeBasis = "upload",
 ) -> DataScope:
     """Filter by ingestion time (UTC), using the same uploads for every portal view."""
-    if user.role in {"admin", "analyst"}:
-        return get_data_scope(user, started, db)
+    if timeline is None:
+        role = getattr(user.role, "value", user.role)
+        if role in {"admin", "analyst"}:
+            return get_data_scope(user=user, started=started, db=db)
+        timeline = "session"
+    return build_timeline_scope(timeline, date_from, date_to, user, started, session_id, db, time_basis)
 
+
+def build_timeline_scope(
+    timeline: Timeline, date_from: date | None, date_to: date | None,
+    user: User, started: datetime, session_id: str | None, db: Session,
+    time_basis: TimeBasis = "upload",
+) -> DataScope:
     now = datetime.utcnow()
     started_utc = started.astimezone(timezone.utc).replace(tzinfo=None)
     selected_session = None
@@ -166,15 +180,62 @@ def get_timeline_scope(
     else:
         start_at, end_at = None, now
 
-    query = select(Upload.id, Upload.logs_parsed, Upload.alerts_created).where(
-        upload_owner(user), Upload.status == "completed",
-        *timeline_filters(timeline, date_from, date_to, started, session_id, previous_session_id),
-    )
+    role = getattr(user.role, "value", user.role)
+    query = select(Upload.id, Upload.logs_parsed, Upload.alerts_created).where(Upload.status.notin_(("deleting", "deleted")))
+    if role not in {"admin", "analyst"}:
+        query = query.where(upload_owner(user))
+    if timeline in {"session", "previous_session"}:
+        selected_id = session_id if timeline == "session" else previous_session_id
+        query = query.where(Upload.session_id == selected_id) if selected_id else query.where(Upload.id == -1)
+    elif timeline == "custom":
+        if time_basis == "event":
+            end_at = datetime.combine(date_to + timedelta(days=1), datetime.min.time())
+            query = query.where(Upload.id.in_(select(LogEntry.upload_id).where(
+                LogEntry.timestamp >= datetime.combine(date_from, datetime.min.time()),
+                LogEntry.timestamp < end_at,
+                LogEntry.upload_id.is_not(None),
+            ).distinct()))
+        else:
+            query = query.where(*timeline_filters(timeline, date_from, date_to, started, session_id))
+    elif timeline != "all":
+        days = {"24h": 1, "7d": 7, "30d": 30}[timeline]
+        if time_basis == "event":
+            start_at, end_at = now - timedelta(days=days), now
+            query = query.where(Upload.id.in_(select(LogEntry.upload_id).where(
+                LogEntry.timestamp >= start_at, LogEntry.timestamp < end_at,
+                LogEntry.upload_id.is_not(None),
+            ).distinct()))
+        else:
+            query = query.where(Upload.created_at >= now - timedelta(days=days), Upload.created_at < now)
     rows = db.execute(query.order_by(Upload.id)).all()
     ids = [row.id for row in rows]
-    signature = sha256(repr((session_id or started, timeline, date_from, date_to, rows)).encode()).hexdigest()
-    return DataScope(timeline, ids, sum(row.logs_parsed or 0 for row in rows),
-                     sum(row.alerts_created or 0 for row in rows), f"portal:{user.id}:{signature}",
+    if time_basis == "event" and ids:
+        log_count = db.scalar(select(func.count(LogEntry.id)).where(
+            LogEntry.upload_id.in_(ids),
+            *([LogEntry.timestamp >= start_at] if start_at else []),
+            *([LogEntry.timestamp < end_at] if end_at else []),
+        )) or 0
+        alert_count = db.scalar(select(func.count(Alert.id)).where(
+            Alert.upload_id.in_(ids),
+            *([Alert.log_id.in_(select(LogEntry.id).where(
+                LogEntry.upload_id.in_(ids),
+                *([LogEntry.timestamp >= start_at] if start_at else []),
+                *([LogEntry.timestamp < end_at] if end_at else []),
+            ))]),
+        )) or 0
+    else:
+        log_count = sum(row.logs_parsed or 0 for row in rows)
+        alert_count = sum(row.alerts_created or 0 for row in rows)
+    signature = sha256(repr((user.id, session_id or started, timeline, time_basis, date_from, date_to, rows)).encode()).hexdigest()
+    if timeline == "session":
+        current_session = db.get(UserSession, session_id) if session_id else None
+        start_at = current_session.created_at if current_session else started_utc
+    elif timeline == "previous_session":
+        previous_session = get_previous_session(db, user.id, session_id)
+        start_at = previous_session.created_at if previous_session else None
+        end_at = min(previous_session.revoked_at or previous_session.expires_at, now) if previous_session else None
+    return DataScope(timeline, ids, log_count,
+                     alert_count, f"portal:{user.id}:{signature}",
                      start_at, end_at)
 
 

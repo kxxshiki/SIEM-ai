@@ -10,6 +10,7 @@ import { parseServerDate } from "@/lib/utils";
 import type { Alert, DashboardSummary } from "@/types";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
+import { TimelineFilter, usePortalTimeline } from "@/context/PortalTimeline";
 
 
 function Panel({ title, children, action }: { title: string; children: ReactNode; action?: ReactNode }) {
@@ -24,16 +25,17 @@ function Metric({ title, value, icon: Icon, tone }: { title: string; value: numb
 
 export default function AdminDashboard({ role }: { role: "admin" | "analyst" }) {
   const chart = useChartTheme();
-  const { data, error, mutate } = useCachedQuery<DashboardSummary>("admin-dashboard-summary", (_fresh, signal) => api.get<DashboardSummary>("/dashboard/summary", { params: { days: 7 }, signal }).then((r) => r.data), { pollMs: 15000 });
+  const { selection, scopeKey } = usePortalTimeline("dashboard");
+  const { data, error, mutate } = useCachedQuery<DashboardSummary>(`${scopeKey}:admin-dashboard`, (_fresh, signal) => api.get<DashboardSummary>("/dashboard/summary", { params: { ...selection, refresh: _fresh || undefined, days: 7 }, signal }).then((r) => r.data), { pollMs: 15000 });
   const [alerts, setAlerts] = useState<Alert[]>([]);
   const [alertsError, setAlertsError] = useState(false);
   const [busy, setBusy] = useState(false);
-  const loadAlerts = () => api.get<{ alerts: Alert[] }>("/alerts", { params: { limit: 100 } }).then((r) => { setAlerts(r.data.alerts); setAlertsError(false); }).catch(() => setAlertsError(true));
-  useEffect(() => { void loadAlerts(); }, []);
+  const loadAlerts = () => api.get<{ alerts: Alert[] }>("/alerts", { params: { ...selection, limit: 100 } }).then((r) => { setAlerts(r.data.alerts); setAlertsError(false); }).catch(() => setAlertsError(true));
+  useEffect(() => { void loadAlerts(); }, [scopeKey]);
   const refreshAll = async () => {
     setBusy(true);
     try {
-      const result = await api.get<DashboardSummary>("/dashboard/summary", { params: { refresh: true, days: 7 } });
+      const result = await api.get<DashboardSummary>("/dashboard/summary", { params: { ...selection, refresh: true, days: 7 } });
       mutate(() => result.data);
       await loadAlerts();
     } finally { setBusy(false); }
@@ -54,7 +56,7 @@ export default function AdminDashboard({ role }: { role: "admin" | "analyst" }) 
   const panelName = role === "admin" ? "Admin" : "Analyst";
 
   return <div className="min-h-[calc(100vh-3.5rem)] space-y-5 rounded-2xl p-4 text-foreground sm:p-6">
-    <header className="flex flex-wrap items-center justify-between gap-3"><div><p className="text-xs font-bold uppercase tracking-[.22em] text-violet-300">AI-SIEM · {panelName} Panel</p><h1 className="mt-1 text-2xl font-bold">{panelName} Dashboard</h1><p className="text-sm text-muted-foreground">Monitor security events across your infrastructure.</p></div><div className="flex items-center gap-3 text-xs text-muted-foreground"><span>{data ? `Updated ${parseServerDate(data.generated_at).toLocaleTimeString()}` : "Connecting…"}</span><Button variant="outline" size="sm" onClick={() => void refreshAll()} disabled={busy}><RefreshCw size={14} className={busy ? "animate-spin" : ""} /> Refresh</Button></div></header>
+    <header className="flex flex-wrap items-center justify-between gap-3"><div><p className="text-xs font-bold uppercase tracking-[.22em] text-violet-300">AI-SIEM · {panelName} Panel</p><h1 className="mt-1 text-2xl font-bold">{panelName} Dashboard</h1><p className="text-sm text-muted-foreground">Monitor security events across your infrastructure.</p></div><div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground"><TimelineFilter page="dashboard" /><span>{data ? `Updated ${parseServerDate(data.generated_at).toLocaleTimeString()}` : "Connecting…"}</span><Button variant="outline" size="sm" onClick={() => void refreshAll()} disabled={busy}><RefreshCw size={14} className={busy ? "animate-spin" : ""} /> Refresh</Button></div></header>
     {(error || alertsError) && <div role="alert" className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-sm text-amber-200">{error ? "Dashboard statistics could not be loaded. Values are unavailable until the backend responds." : "Alert data could not be loaded. Check the backend connection and retry."}</div>}
     <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4"><Metric title="Total Logs" value={error ? "—" : data?.total_logs ?? 0} icon={FileText} tone="sky" /><Metric title="Threats Detected" value={error ? "—" : data?.total_alerts ?? 0} icon={ShieldAlert} tone="rose" /><Metric title="Pending Alerts" value={error ? "—" : pendingCount} icon={Bell} tone="amber" /><Metric title="Confirmed Threats" value={error ? "—" : data?.confirmed_threats ?? 0} icon={ShieldCheck} tone="emerald" /></section>
     <section className="grid gap-4 xl:grid-cols-2">

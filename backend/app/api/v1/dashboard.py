@@ -259,8 +259,8 @@ def dashboard_summary(
     chart_offset: int | None = Query(None, ge=0, le=89, description="UTC days to skip before the chart period. When supplied, it also scopes alert breakdowns to that period."),
 ):
     """`?refresh=true` skips the cache (the dashboard's Refresh button)."""
-    if scope.is_empty or (not scope.unrestricted and scope.logs == 0):
-        return _empty_summary()   # fresh sign-in: nothing to count, answers at once
+    if scope.is_empty:
+        return _empty_summary()
     return ttl_cache.cached(
         f"summary:{scope.key}:{days}:{chart_offset}", settings.SUMMARY_CACHE_SECONDS,
         lambda: _build_summary(db, scope, days, chart_offset), force=refresh,

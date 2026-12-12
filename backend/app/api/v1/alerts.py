@@ -119,6 +119,8 @@ def get_admin_alerts(
 ):
     """System-wide alert directory for administrators; regular data scope does not apply."""
     query = db.query(Alert)
+    deleting_upload = db.query(Upload.id).filter(Upload.status.in_(("deleting", "deleted")))
+    query = query.filter(or_(Alert.upload_id.is_(None), ~Alert.upload_id.in_(deleting_upload)))
     if severity:
         query = query.filter(Alert.severity == severity)
     if status:
@@ -136,25 +138,28 @@ def admin_workspace(
     table_only: bool = False,
     db: Session = Depends(get_db),
     _: User = Depends(require_admin),
+    scope: DataScope = Depends(get_timeline_scope),
     refresh: bool = False,
 ):
-    query = security_evidence.evidence_query(filters)
+    query = security_evidence.evidence_query(
+        filters, upload_ids=scope.upload_ids if filters[8] in {"session", "previous_session"} else None,
+    )
     rows = security_evidence.alert_page(db, query, skip, limit + 1, detection_order=True)
     options = ttl_cache.cached("summary:admin-alert-types", settings.SUMMARY_CACHE_SECONDS, lambda: [
         value for value, in db.query(Alert.alert_type).distinct().order_by(Alert.alert_type)
     ], force=refresh)
     result = {"alerts": rows[:limit], "has_more": len(rows) > limit, "threat_types": options}
     if not table_only:
-        result["summary"] = _monitor_summary(db, filters, refresh)
+        result["summary"] = _monitor_summary(db, filters, refresh, scope if filters[8] in {"session", "previous_session"} else None)
     return result
 
 
-def _monitor_summary(db, filters, refresh=False):
+def _monitor_summary(db, filters, refresh=False, scope=None):
     signature = sha256(repr(filters).encode()).hexdigest()
     ttl = 45 if filters[0] in ("30d", "all") else 15
     return ttl_cache.cached(f"summary:admin-monitor:{signature}", ttl,
                             lambda: security_evidence.monitor_summary(
-                                db, security_evidence.evidence_query(filters), filters[0],
+                                db, security_evidence.evidence_query(filters, upload_ids=scope.upload_ids if scope and filters[8] in {"session", "previous_session"} else None), filters[0],
                             ), force=refresh)
 
 
@@ -163,6 +168,7 @@ def admin_monitoring(
     filters=Depends(security_evidence.evidence_filters),
     db: Session = Depends(get_db),
     _: User = Depends(require_admin),
+    scope: DataScope = Depends(get_timeline_scope),
     refresh: bool = False,
 ):
     return _monitor_summary(db, filters, refresh)

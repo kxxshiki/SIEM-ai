@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from time import perf_counter
 from unittest.mock import patch
 
 from app.db.postgres import SessionLocal
@@ -72,28 +73,89 @@ def test_bulk_delete_preserves_out_of_scope_records_and_retries_graph_cleanup(cl
     logs = client.get(base, params={"time_range": "24h", "uploader": "delete-user", "source": "syslog",
                                   "severity": "high", "search": "recent", "limit": 1}, headers=admin).json()
     assert logs["total"] == 1 and logs["logs"][0]["id"] == log_id
+    acceptance_started = perf_counter()
     response = client.delete(f"{base}/admin/uploads", params={**params, "confirm": True}, headers=admin)
+    acceptance_ms = (perf_counter() - acceptance_started) * 1000
     assert response.status_code == 200, response.text
     result = response.json()
     assert result["deleted_ids"] == ids[:1]
     status_url = f"{base}/upload-deletions/{result['graph_batch']}"
     assert client.get(status_url, headers=admin).json() == {"complete": False}
     with SessionLocal() as db:
-        assert db.get(LogEntry, log_id) is None and db.get(Alert, alert_id) is None
-        assert {row.id for row in db.query(Upload)} == set(ids[1:])
+        assert db.get(LogEntry, log_id) is not None and db.get(Alert, alert_id) is not None
+        assert db.get(Upload, ids[0]).status == "deleting"
+        assert {row.id for row in db.query(Upload)} == set(ids)
         assert db.query(AuditLog).filter_by(user="delete-admin", action="delete_log_upload").count() == 1
-        job = db.query(GraphSyncOutbox).one()
+        job = next(row for row in db.query(GraphSyncOutbox).filter_by(deletion_batch=result["graph_batch"])
+                   if row.postgres_deletion and not row.postgres_deletion.get("finalize"))
         assert job.deletion == {"log_ids": [log_id], "alert_ids": [alert_id]}
         job_id = job.id
 
     with patch.object(graph_sync_worker.graph_sync_service, "delete_projection", return_value=False):
-        graph_sync_worker._process(*graph_sync_worker._claim_one())
+        cleanup_started = perf_counter()
+        graph_sync_worker._process(*graph_sync_worker._claim_jobs(1, deletion_only=True)[0])
+        postgres_cleanup_ms = (perf_counter() - cleanup_started) * 1000
+    print(f"Delete acceptance: {acceptance_ms:.2f} ms; PostgreSQL chunk cleanup: {postgres_cleanup_ms:.2f} ms (Neo4j failure injected)")
     assert client.get(status_url, headers=admin).json() == {"complete": False}
     with SessionLocal() as db:
         job = db.get(GraphSyncOutbox, job_id)
         assert job.status == "retry"
+        assert db.get(LogEntry, log_id) is None and db.get(Alert, alert_id) is None
+    # The upload finalizer may complete independently once all PostgreSQL
+    # partitions are purged, while the graph receipt continues to retry.
+    with patch.object(graph_sync_worker.graph_sync_service, "delete_projection", return_value=True):
+        graph_sync_worker._process(*graph_sync_worker._claim_jobs(1, deletion_only=True)[0])
+    with SessionLocal() as db:
+        assert db.get(Upload, ids[0]) is None
+        job = db.get(GraphSyncOutbox, job_id)
         job.next_attempt_at = datetime.utcnow() - timedelta(seconds=1)
         db.commit()
     with patch.object(graph_sync_worker.graph_sync_service, "delete_projection", return_value=True):
-        graph_sync_worker._process(*graph_sync_worker._claim_one())
+        graph_sync_worker._process(*graph_sync_worker._claim_jobs(1, deletion_only=True)[0])
     assert client.get(status_url, headers=admin).json() == {"complete": True}
+
+
+def test_bulk_delete_large_upload_uses_bounded_receipts_and_purges_postgres_on_graph_failure(client):
+    admin = headers(client, "large-delete-admin", UserRole.admin)
+    now = datetime.utcnow()
+    with SessionLocal() as db:
+        upload = Upload(username="large-source", status="completed", filename="large.json", created_at=now)
+        db.add(upload)
+        db.flush()
+        logs = [LogEntry(upload_id=upload.id, source="syslog", raw_log=f"event-{index}", created_at=now,
+                         timestamp=now - timedelta(days=200) if index % 2 else now)
+                for index in range(2401)]
+        db.add_all(logs)
+        db.flush()
+        alerts = [Alert(upload_id=upload.id, log_id=event.id, alert_type="large-test", rule_name="test",
+                        severity="high") for event in logs[::10]]
+        db.add_all(alerts)
+        db.commit()
+        upload_id = upload.id
+
+    started = perf_counter()
+    response = client.delete("/api/v1/logs/admin/uploads", params={
+        "confirm": True, "time_range": "all", "before": (now + timedelta(seconds=1)).isoformat(),
+    }, headers=admin)
+    acceptance_ms = (perf_counter() - started) * 1000
+    assert response.status_code == 200, response.text
+    batch = response.json()["graph_batch"]
+    with SessionLocal() as db:
+        receipt_count = db.query(GraphSyncOutbox).filter_by(deletion_batch=batch).count()
+        assert receipt_count == 4  # three bounded event/alert partitions and a durable finalizer
+        assert db.query(Upload).filter_by(id=upload_id, status="deleting").count() == 1
+
+    started = perf_counter()
+    with patch.object(graph_sync_worker.graph_sync_service, "delete_projection", return_value=False):
+        jobs = graph_sync_worker._claim_jobs(100, deletion_only=True)
+        assert len(jobs) == receipt_count
+        graph_sync_worker._process_batch(jobs)
+    cleanup_ms = (perf_counter() - started) * 1000
+    with SessionLocal() as db:
+        assert db.query(LogEntry).count() == 0
+        assert db.query(Alert).count() == 0
+        assert db.get(Upload, upload_id) is None
+        assert db.query(AuditLog).filter_by(user="large-delete-admin", action="delete_log_uploads").count() == 1
+        assert db.query(GraphSyncOutbox).filter_by(deletion_batch=batch, status="retry").count() == receipt_count
+    assert client.get(f"/api/v1/logs/upload-deletions/{batch}", headers=admin).json() == {"complete": False}
+    print(f"Delete 2,401 logs + 241 alerts: accepted in {acceptance_ms:.2f} ms; PostgreSQL purge {cleanup_ms:.2f} ms (Neo4j unavailable)")

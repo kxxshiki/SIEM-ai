@@ -194,10 +194,9 @@ export function GraphCanvas({ nodes, edges, selectedId, onSelect, onSelectEdge, 
           const bend = Math.min(72, len * .22), path = `M${sx} ${sy} C${sx + dx / len * bend - dy / len * 12} ${sy + dy / len * bend + dx / len * 12},${tx - dx / len * bend - dy / len * 12} ${ty - dy / len * bend + dx / len * 12},${tx} ${ty}`;
           const active = Boolean(selectedId && (edge.source === selectedId || edge.target === selectedId)), evidence = highlightedEdges.has(edge.id), showLabel = hoveredEdge === edge.id || active || evidence || (layout === "semantic" && visibleEdges.length <= 24);
           const stroke = evidence ? "#e77d76" : active ? "#e0e6ee" : RELATION_COLORS[edge.type] ?? "#8291a4";
-          return <g key={edge.id} opacity={selectedId && !active ? .28 : .95} className="cursor-pointer" onMouseEnter={() => setHoveredEdge(edge.id)} onMouseLeave={() => setHoveredEdge(null)} onClick={(event) => { event.stopPropagation(); onSelectEdge(edge); }}>
+          return <g key={edge.id} {...({ title: `${edge.source} \u2192 ${edge.type} \u2192 ${edge.target}` } as Record<string, string>)} opacity={selectedId && !active ? .28 : .95} className="cursor-pointer" onMouseEnter={() => setHoveredEdge(edge.id)} onMouseLeave={() => setHoveredEdge(null)} onClick={(event) => { event.stopPropagation(); onSelectEdge(edge); }}>
             <path d={path} fill="none" stroke={stroke} strokeOpacity={active || evidence ? 1 : .76} strokeWidth={active || evidence ? 2.2 : 1.45} markerEnd={`url(#${id}-arrow${active || evidence ? "-active" : ""})`} /><path d={path} fill="none" stroke="transparent" strokeWidth="14" />
             {showLabel && <text x={(a.x + b.x) / 2} y={(a.y + b.y) / 2 - 6} textAnchor="middle" fill={evidence ? "#e4a39b" : "#aeb9c8"} fontSize="8" paintOrder="stroke" stroke="#171b22" strokeWidth="4" strokeLinejoin="round">{edge.type.replace(/_/g, " ")}</text>}
-            <title>{`${edge.source} → ${edge.type} → ${edge.target}`}</title>
           </g>;
         })}
         {visibleNodes.map((node) => {

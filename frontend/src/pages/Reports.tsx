@@ -20,7 +20,9 @@ import { TimelineFilter, usePortalTimeline } from "@/context/PortalTimeline";
 interface AlertResponse { total: number; alerts: Alert[] }
 interface ReportLog {
   id: number;
-  timestamp: string;
+  ingested_at?: string;
+  event_at?: string | null;
+  timestamp?: string;
   source?: string | null;
   event_type?: string | null;
   ip_address?: string | null;
@@ -35,15 +37,16 @@ interface ReportData {
   compliance?: ControlEvidence[];
   bucket?: DashboardSummary["bucket"];
   total_uploads?: number;
-  summary: DashboardSummary & { reviewed_alerts?: number };
+  summary: DashboardSummary & { reviewed_alerts?: number; remediation_activity?: ({ date: string } & Record<"critical" | "high" | "medium" | "low" | "other", number>)[] };
   alerts: Alert[];
   logs: ReportLog[];
   uploads: UploadHistoryItem[];
   generatedAt: string;
+  time_basis?: "upload" | "event";
 }
 
 const REPORT_RANGES = {
-  "24h": "Last 24 Hours", "7d": "Last 7 Days", "30d": "Last 30 Days",
+  session: "Current Session", previous_session: "Previous Session", "24h": "Last 24 Hours", "7d": "Last 7 Days", "30d": "Last 30 Days",
   all: "All Time", custom: "Custom Date Range",
 } as const;
 type ReportRange = keyof typeof REPORT_RANGES;
@@ -165,14 +168,15 @@ export default function Reports({ admin = false }: { admin?: boolean }) {
   const chart = useChartTheme(!admin);
   const reportTimeline = usePortalTimeline("reports");
   const [refreshing, setRefreshing] = useState(false);
-  const [period, setPeriod] = useState<ReportRange>("24h");
+  const [period, setPeriod] = useState<ReportRange>("session");
+  const [timeBasis, setTimeBasis] = useState<"upload" | "event">("upload");
   const [dateFrom, setDateFrom] = useState("");
   const [dateTo, setDateTo] = useState("");
   const custom = period === "custom";
   const valid = !custom || Boolean(dateFrom && dateTo && dateFrom <= dateTo);
-  const activeReport = useCachedQuery(`admin-report:${period}:${custom ? dateFrom : ""}:${custom ? dateTo : ""}`, (_fresh, signal) =>
+  const activeReport = useCachedQuery(`admin-report:${period}:${timeBasis}:${custom ? dateFrom : ""}:${custom ? dateTo : ""}`, (_fresh, signal) =>
     api.get<ReportData>("/reports/admin", { params: {
-      time_range: period, date_from: custom ? dateFrom : undefined, date_to: custom ? dateTo : undefined,
+      timeline: period, time_range: period, time_basis: timeBasis, date_from: custom ? dateFrom : undefined, date_to: custom ? dateTo : undefined,
     }, signal }).then(({ data }) => data), { enabled: admin && valid, pollMs: 30000 });
   const selection = reportTimeline.selection;
   const rangeLabel = admin ? REPORT_RANGES[period] : selection.timeline === "custom"
@@ -224,6 +228,8 @@ export default function Reports({ admin = false }: { admin?: boolean }) {
   const severityData = chartSummary?.severity_breakdown.map((item) => ({
     ...item, color: severityColor(item.name.toLowerCase()),
   })) ?? [];
+  const severityTotal = severityData.reduce((sum, item) => sum + item.count, 0);
+  const alertTotal = chartSummary?.total_alerts ?? 0;
   const statusData = chartSummary?.status_breakdown.map((item) => ({
     ...item, label: statusLabel(item.name),
   })) ?? [];
@@ -245,11 +251,15 @@ export default function Reports({ admin = false }: { admin?: boolean }) {
           <p className="mt-1 text-sm text-muted-foreground">{summary ? `Live report generated ${dateText(summary.generated_at)}` : "Live security summary and activity"}</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          {admin ? <label className="flex items-center gap-2 text-xs font-medium text-foreground">Report range
+          {admin ? <><label className="flex items-center gap-2 text-xs font-medium text-foreground">Timeline
             <Select aria-label="Report chart range" value={period} className="w-auto" onChange={(event) => setPeriod(event.target.value as ReportRange)}>
               {Object.entries(REPORT_RANGES).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
             </Select>
-          </label> : <TimelineFilter page="reports" />}
+          </label>{period !== "session" && period !== "previous_session" && <label className="flex items-center gap-2 text-xs font-medium">Time basis
+            <Select aria-label="Report time basis" value={timeBasis} className="w-auto" onChange={(event) => setTimeBasis(event.target.value as "upload" | "event")}>
+              <option value="upload">Upload Time</option><option value="event">Event Time</option>
+            </Select>
+          </label>}</> : <TimelineFilter page="reports" />}
           {admin && custom && <div className="flex flex-wrap gap-2 text-xs">
             <label>From (UTC)<input className="ml-1 rounded border border-border bg-card p-1" type="date" value={dateFrom} max={dateTo || undefined} onChange={(event) => setDateFrom(event.target.value)} /></label>
             <label>Through (UTC)<input className="ml-1 rounded border border-border bg-card p-1" type="date" value={dateTo} min={dateFrom || undefined} onChange={(event) => setDateTo(event.target.value)} /></label>
@@ -282,25 +292,23 @@ export default function Reports({ admin = false }: { admin?: boolean }) {
       </section>
 
       {chartSummary ? admin ? <section aria-label="Report charts" className="grid gap-4 xl:grid-cols-2">
-        <ChartPanel title="Threat trend" subtitle={`Alerts created per ${current?.bucket ?? "day"} · ${rangeLabel}`} empty={!chartSummary.threat_trend.some((point) => point.count > 0)}>
-          <ResponsiveContainer width="100%" height="100%"><AreaPlot data={chartSummary.threat_trend}>{chartGradients(chart.id + "-trend", [CHART_COLORS.purple])}<CartesianGrid {...CHART_GRID} vertical={false} /><XAxis dataKey="date" tick={CHART_AXIS} interval="preserveStartEnd" tickFormatter={(value: string) => formatBucket(value, current?.bucket)} axisLine={false} tickLine={false} /><YAxis tick={CHART_AXIS} allowDecimals={false} axisLine={false} tickLine={false} /><Area dataKey="count" name="Alerts" {...chartArea(chart.id + "-trend", CHART_COLORS.purple)} {...chart.animation} /></AreaPlot></ResponsiveContainer>
+        <ChartPanel title="Threat Trends" subtitle={`Alerts by severity · ${current?.time_basis === "event" ? "Event Time" : "Upload Time"} · ${current?.bucket ?? "day"} buckets · ${rangeLabel}`} empty={!scopedSeverityTrend.some((point) => point.count > 0)}>
+          <ResponsiveContainer width="100%" height="100%"><LinePlot data={scopedSeverityTrend} margin={{ top: 8, right: 8, bottom: 2, left: 0 }}><CartesianGrid {...CHART_GRID} vertical={false} /><XAxis dataKey="date" tick={CHART_AXIS} interval="preserveStartEnd" tickFormatter={(value: string) => formatBucket(value, current?.bucket)} axisLine={false} tickLine={false} /><YAxis tick={CHART_AXIS} allowDecimals={false} axisLine={false} tickLine={false} />{SEVERITY_SERIES.map(([key, label]) => <Line key={key} dataKey={key} name={label} type="monotone" stroke={CHART_SEVERITY[key]} strokeWidth={2} dot={{ r: 3 }} activeDot={{ r: 5 }} {...chart.animation} />)}<Tooltip {...CHART_TOOLTIP} /><Legend {...CHART_LEGEND} /></LinePlot></ResponsiveContainer>
         </ChartPanel>
-        <ChartPanel title="Alert severity" subtitle="Severity breakdown across visible alerts" empty={!severityData.length}>
-          <ResponsiveContainer width="100%" height="100%"><BarPlot data={severityData}>{chartGradients(chart.id + "-severity", Object.values(CHART_SEVERITY), "bar")}<CartesianGrid {...CHART_GRID} vertical={false} /><XAxis dataKey="name" tick={CHART_AXIS} tickFormatter={(name: string) => name.charAt(0).toUpperCase() + name.slice(1)} axisLine={false} tickLine={false} /><YAxis tick={CHART_AXIS} allowDecimals={false} axisLine={false} tickLine={false} /><Bar activeBar={CHART_ACTIVE_BAR} dataKey="count" name="Alerts" radius={[4, 4, 0, 0]} {...chart.animation}>{severityData.map((item) => <Cell key={item.name} {...chartPaint(chart.id + "-severity", item.color)} />)}</Bar></BarPlot></ResponsiveContainer>
+        <ChartPanel title="Alert Severity" subtitle={`${severityTotal.toLocaleString()} alerts · labels show counts and percentages`} empty={!severityData.length}>
+          <ResponsiveContainer width="100%" height="100%"><PieChart>{chartGradients(chart.id + "-severity", Object.values(CHART_SEVERITY), "radial")}<Pie data={severityData} dataKey="count" nameKey="name" innerRadius={58} outerRadius={86} paddingAngle={2} {...chart.animation}>{severityData.map((item) => <Cell key={item.name} {...chartPaint(chart.id + "-severity", item.color)} />)}</Pie><Tooltip {...CHART_TOOLTIP} formatter={(value: number, name: string) => [`${value.toLocaleString()} (${severityTotal ? ((value / severityTotal) * 100).toFixed(1) : "0.0"}%)`, name]} /><Legend {...CHART_LEGEND} formatter={(name) => { const item = severityData.find((entry) => entry.name === name); return `${name}: ${item?.count ?? 0} (${severityTotal ? (((item?.count ?? 0) / severityTotal) * 100).toFixed(1) : "0.0"}%)`; }} /></PieChart></ResponsiveContainer>
         </ChartPanel>
-        <ChartPanel title="Log volume" subtitle={`Logs ingested per ${current?.bucket ?? "day"} · ${rangeLabel}`} empty={!chartSummary.log_volume.some((point) => point.count > 0)}>
-          <ResponsiveContainer width="100%" height="100%"><AreaPlot data={chartSummary.log_volume}>{chartGradients(chart.id + "-logs", [CHART_COLORS.cyan])}<CartesianGrid {...CHART_GRID} vertical={false} /><XAxis dataKey="date" tick={CHART_AXIS} interval="preserveStartEnd" tickFormatter={(value: string) => formatBucket(value, current?.bucket)} axisLine={false} tickLine={false} /><YAxis tick={CHART_AXIS} allowDecimals={false} axisLine={false} tickLine={false} /><Area dataKey="count" name="Logs" {...chartArea(chart.id + "-logs", CHART_COLORS.cyan)} {...chart.animation} /></AreaPlot></ResponsiveContainer>
+        <ChartPanel title="Log Volume" subtitle={`Retained security logs by ${current?.time_basis === "event" ? "event" : "ingestion"} time · ${rangeLabel}`} empty={!chartSummary.log_volume.some((point) => point.count > 0)}>
+          <ResponsiveContainer width="100%" height="100%"><BarPlot data={scopedLogVolume}><CartesianGrid {...CHART_GRID} vertical={false} /><XAxis dataKey="date" tick={CHART_AXIS} interval="preserveStartEnd" tickFormatter={(value: string) => formatBucket(value, current?.bucket)} axisLine={false} tickLine={false} /><YAxis tick={CHART_AXIS} allowDecimals={false} axisLine={false} tickLine={false} /><Tooltip {...CHART_TOOLTIP} formatter={(value: number) => [value.toLocaleString(), "Logs"]} /><Bar activeBar={CHART_ACTIVE_BAR} dataKey="count" name="Logs" fill={CHART_COLORS.cyan} radius={[4, 4, 0, 0]} {...chart.animation} /></BarPlot></ResponsiveContainer>
         </ChartPanel>
-        <ChartPanel title="Alert status" subtitle="Current lifecycle status from the backend" empty={!statusData.length}>
-          <ResponsiveContainer width="100%" height="100%"><PieChart>{chartGradients(chart.id + "-statuses", Object.values(CHART_STATUS), "radial")}<Pie data={statusData} dataKey="count" nameKey="label" innerRadius={52} outerRadius={82} paddingAngle={2} {...chart.animation}>{statusData.map((item) => <Cell key={item.name} {...chartPaint(chart.id + "-statuses", CHART_STATUS[item.name] ?? CHART_COLORS.blue)} />)}</Pie><Tooltip {...CHART_TOOLTIP} /><Legend {...CHART_LEGEND} payload={statusData.map((item) => ({
-            value: item.label, type: "circle", color: CHART_STATUS[item.name] ?? CHART_COLORS.blue,
-          }))} /></PieChart></ResponsiveContainer>
+        <ChartPanel title="Alert Status" subtitle="Current persisted lifecycle status" empty={!statusData.length}>
+          <ResponsiveContainer width="100%" height="100%"><BarPlot data={statusData} layout="vertical" margin={{ left: 18 }}><CartesianGrid {...CHART_GRID} horizontal={false} /><XAxis type="number" tick={CHART_AXIS} allowDecimals={false} axisLine={false} tickLine={false} /><YAxis type="category" dataKey="label" width={125} tick={CHART_AXIS} axisLine={false} tickLine={false} /><Tooltip {...CHART_TOOLTIP} formatter={(value: number, _name, item) => [`${value.toLocaleString()} (${alertTotal ? ((value / alertTotal) * 100).toFixed(1) : "0.0"}%)`, item?.payload?.label ?? "Status"]} /><Bar activeBar={CHART_ACTIVE_BAR} dataKey="count" name="Alerts" radius={[0, 4, 4, 0]} {...chart.animation}>{statusData.map((item) => <Cell key={item.name} fill={CHART_STATUS[item.name] ?? CHART_COLORS.blue} />)}</Bar></BarPlot></ResponsiveContainer>
         </ChartPanel>
-        <ChartPanel title="Attack types" subtitle="Most common alert categories" empty={!chartSummary.attack_types.length}>
-          <ResponsiveContainer width="100%" height="100%"><BarPlot data={chartSummary.attack_types}>{chartGradients(chart.id + "-types", CHART_PALETTE, "bar")}<CartesianGrid {...CHART_GRID} vertical={false} /><XAxis dataKey="name" tick={CHART_AXIS} interval={0} angle={-15} textAnchor="end" height={55} axisLine={false} tickLine={false} /><YAxis tick={CHART_AXIS} allowDecimals={false} axisLine={false} tickLine={false} /><Bar activeBar={CHART_ACTIVE_BAR} dataKey="count" name="Alerts" radius={[4, 4, 0, 0]} {...chart.animation}>{chartSummary.attack_types.map((item, index) => <Cell key={item.name} {...chartPaint(chart.id + "-types", CHART_PALETTE[index % CHART_PALETTE.length])} />)}</Bar></BarPlot></ResponsiveContainer>
+        <ChartPanel title="Attack Type" subtitle="Detected alert classifications, ranked by count" empty={!chartSummary.attack_types.length}>
+          <ResponsiveContainer width="100%" height="100%"><BarPlot data={chartSummary.attack_types.slice(0, 12)} layout="vertical" margin={{ left: 18 }}><CartesianGrid {...CHART_GRID} horizontal={false} /><XAxis type="number" tick={CHART_AXIS} allowDecimals={false} axisLine={false} tickLine={false} /><YAxis type="category" dataKey="name" width={145} tick={CHART_AXIS} axisLine={false} tickLine={false} /><Tooltip {...CHART_TOOLTIP} formatter={(value: number) => [value.toLocaleString(), "Alerts"]} /><Bar activeBar={CHART_ACTIVE_BAR} dataKey="count" name="Alerts" radius={[0, 4, 4, 0]} fill={CHART_COLORS.purple} {...chart.animation} /></BarPlot></ResponsiveContainer>
         </ChartPanel>
-        <ChartPanel title="Remediation activity" subtitle="Alerts by current resolution status" empty={!statusData.length}>
-          <ResponsiveContainer width="100%" height="100%"><BarPlot data={statusData} layout="vertical" margin={{ left: 18 }}>{chartGradients(chart.id + "-workflow", Object.values(CHART_STATUS), "horizontal")}<CartesianGrid {...CHART_GRID} horizontal={false} /><XAxis type="number" tick={CHART_AXIS} allowDecimals={false} axisLine={false} tickLine={false} /><YAxis type="category" dataKey="label" width={125} tick={CHART_AXIS} axisLine={false} tickLine={false} /><Bar activeBar={CHART_ACTIVE_BAR} dataKey="count" name="Alerts" radius={[0, 4, 4, 0]} {...chart.animation}>{statusData.map((item) => <Cell key={item.name} {...chartPaint(chart.id + "-workflow", CHART_STATUS[item.name] ?? CHART_COLORS.blue)} />)}</Bar></BarPlot></ResponsiveContainer>
+        <ChartPanel title="Recorded Alert Resolutions" subtitle={`Resolved alerts by severity · resolution time · ${rangeLabel}`} empty={!(chartSummary.remediation_activity ?? []).some((item) => [item.critical, item.high, item.medium, item.low, item.other].some((count) => count > 0))}>
+          <ResponsiveContainer width="100%" height="100%"><BarPlot data={chartSummary.remediation_activity ?? []}><CartesianGrid {...CHART_GRID} vertical={false} /><XAxis dataKey="date" tick={CHART_AXIS} interval="preserveStartEnd" tickFormatter={(value: string) => formatBucket(value, current?.bucket)} axisLine={false} tickLine={false} /><YAxis tick={CHART_AXIS} allowDecimals={false} axisLine={false} tickLine={false} /><Tooltip {...CHART_TOOLTIP} /><Legend {...CHART_LEGEND} />{SEVERITY_SERIES.map(([key, label]) => <Bar key={key} dataKey={key} name={label} fill={CHART_SEVERITY[key]} radius={[3, 3, 0, 0]} {...chart.animation} />)}</BarPlot></ResponsiveContainer>
         </ChartPanel>
       </section> : <section aria-label="Report charts" className="grid gap-4 xl:grid-cols-2">
         <ChartPanel title="Threat trend" subtitle={`Alerts by severity · ${bucket ?? "day"} buckets (UTC) · ${rangeLabel}`} empty={!scopedSeverityTrend.some((point) => point.count > 0)}>
@@ -379,7 +387,7 @@ export default function Reports({ admin = false }: { admin?: boolean }) {
       <div className="grid gap-4 xl:grid-cols-2">
         <Card className="overflow-hidden border-border bg-card">
           <CardHeader className="border-b border-border pb-3"><CardTitle className="text-sm">System logs</CardTitle><CardDescription>{logData ? `Latest ${recentLogs.length} of ${logData.total.toLocaleString()} logs visible to your account.` : "Latest logs visible to your account."}</CardDescription></CardHeader>
-          <CardContent className="overflow-x-auto p-0"><table className="w-full min-w-[650px] text-left text-xs"><thead className="bg-card text-[10px] uppercase tracking-wider text-muted-foreground"><tr>{["Timestamp", "File", "Source", "Event", "Severity", "IP"].map((label) => <th key={label} className="px-3 py-3 font-semibold">{label}</th>)}</tr></thead><tbody className="divide-y divide-border/70">{recentLogs.length ? recentLogs.map((log) => <tr key={log.id} className="hover:bg-accent"><td className="whitespace-nowrap px-3 py-2.5 text-muted-foreground">{dateText(log.timestamp)}</td><td className="max-w-28 truncate px-3 py-2.5" title={log.source_file || ""}>{log.source_file || "—"}</td><td className="px-3 py-2.5">{log.source || "—"}</td><td className="px-3 py-2.5">{log.event_type || "—"}</td><td className="px-3 py-2.5">{log.severity || "—"}</td><td className="px-3 py-2.5 font-mono">{log.ip_address || "—"}</td></tr>) : <tr><td colSpan={6} className="px-3 py-10 text-center text-muted-foreground">{(admin ? activeReport.error : logs.error) ? "System logs unavailable." : logData ? "No logs found." : "Loading system logs…"}</td></tr>}</tbody></table></CardContent>
+          <CardContent className="overflow-x-auto p-0"><table className="w-full min-w-[650px] text-left text-xs"><thead className="bg-card text-[10px] uppercase tracking-wider text-muted-foreground"><tr>{["Timestamp", "File", "Source", "Event", "Severity", "IP"].map((label) => <th key={label} className="px-3 py-3 font-semibold">{label}</th>)}</tr></thead><tbody className="divide-y divide-border/70">{recentLogs.length ? recentLogs.map((log) => <tr key={log.id} className="hover:bg-accent"><td className="whitespace-nowrap px-3 py-2.5 text-muted-foreground">{dateText(log.timestamp ?? log.event_at ?? log.ingested_at ?? "")}</td><td className="max-w-28 truncate px-3 py-2.5" title={log.source_file || ""}>{log.source_file || "—"}</td><td className="px-3 py-2.5">{log.source || "—"}</td><td className="px-3 py-2.5">{log.event_type || "—"}</td><td className="px-3 py-2.5">{log.severity || "—"}</td><td className="px-3 py-2.5 font-mono">{log.ip_address || "—"}</td></tr>) : <tr><td colSpan={6} className="px-3 py-10 text-center text-muted-foreground">{(admin ? activeReport.error : logs.error) ? "System logs unavailable." : logData ? "No logs found." : "Loading system logs…"}</td></tr>}</tbody></table></CardContent>
         </Card>
         <Card className="overflow-hidden border-border bg-card">
           <CardHeader className="border-b border-border pb-3"><CardTitle className="text-sm">Recent uploads</CardTitle><CardDescription>{uploadData ? `Latest ${recentUploads.length} of ${current?.total_uploads ?? uploadData.length} upload records.` : "Latest upload records."}</CardDescription></CardHeader>

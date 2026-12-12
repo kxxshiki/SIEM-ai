@@ -1,4 +1,5 @@
 from collections import Counter
+from datetime import date
 from hashlib import sha256
 
 from fastapi import APIRouter, Depends, Query
@@ -7,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from app.api.deps import get_db
 from app.core import ttl_cache
-from app.core.scope import DataScope, get_data_scope
+from app.core.scope import DataScope, Timeline, TimeBasis, get_timeline_scope
 from app.core.security import require_staff
 from app.models.mitre_technique import MitreTechnique
 from app.schemas.mitre import MitreTechniqueListResponse
@@ -35,13 +36,16 @@ def detections(
     filters=Depends(security_evidence.evidence_filters),
     db: Session = Depends(get_db),
     _: User = Depends(require_staff),
-    scope: DataScope = Depends(get_data_scope),
+    scope: DataScope = Depends(get_timeline_scope),
     refresh: bool = False,
 ):
-    key = sha256(repr((scope.mode, scope.upload_ids, filters)).encode()).hexdigest()
+    key = sha256(repr((scope.key, scope.mode, scope.upload_ids, filters)).encode()).hexdigest()
 
     def build():
-        evidence = security_evidence.evidence_query(filters, mapped_only=True, upload_ids=scope.upload_ids).subquery()
+        evidence = security_evidence.evidence_query(
+            filters, mapped_only=True,
+            upload_ids=scope.upload_ids if filters[8] in {"session", "previous_session"} else None,
+        ).subquery()
         e = evidence.c
         rows = db.execute(select(e.technique, e.tactic, func.count(), func.max(e.event_time))
                           .group_by(e.technique, e.tactic).order_by(func.max(e.event_time).desc(), e.technique)).all()
@@ -68,8 +72,11 @@ def detection_evidence(
     limit: int = Query(10, ge=1, le=50),
     db: Session = Depends(get_db),
     _: User = Depends(require_staff),
-    scope: DataScope = Depends(get_data_scope),
+    scope: DataScope = Depends(get_timeline_scope),
 ):
-    query = security_evidence.evidence_query(filters, mapped_only=True, upload_ids=scope.upload_ids)
+    query = security_evidence.evidence_query(
+        filters, mapped_only=True,
+        upload_ids=scope.upload_ids if filters[8] in {"session", "previous_session"} else None,
+    )
     rows = security_evidence.alert_page(db, query, skip, limit + 1)
     return {"alerts": rows[:limit], "has_more": len(rows) > limit}

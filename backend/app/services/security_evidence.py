@@ -2,6 +2,7 @@
 
 from collections import Counter
 from datetime import datetime, timedelta, timezone
+from datetime import date
 
 from fastapi import Query
 from sqlalchemy import String, cast, func, literal_column, or_, select, union_all
@@ -9,6 +10,7 @@ from sqlalchemy import String, cast, func, literal_column, or_, select, union_al
 from app.core.time_range import TimeRange, range_start
 from app.models.alert import Alert
 from app.models.log_entry import LogEntry
+from app.models.upload import Upload
 from app.models.mitre_technique import MitreTechnique
 from app.schemas.alert import AlertOut, AlertStatus
 from app.services.normalization_service import normalize_ip
@@ -32,12 +34,16 @@ def evidence_filters(
     ip: str = Query("", max_length=100),
     tactic: str = Query("", max_length=100),
     technique: str = Query("", max_length=50),
+    timeline: str | None = None,
+    time_basis: str | None = None,
+    date_from: date | None = None,
+    date_to: date | None = None,
 ):
-    return time_range, severity, status, threat_type, search.strip(), ip, tactic, technique
+    return time_range, severity, status, threat_type, search.strip(), ip, tactic, technique, timeline, time_basis, date_from, date_to
 
 
 def evidence_query(filters, *, mapped_only=False, upload_ids=None):
-    window, severity, status, kind, search, ip, tactic, technique = filters
+    window, severity, status, kind, search, ip, tactic, technique = filters[:8]
     query = (
         select(Alert.id.label("id"), EVENT_TIME.label("event_time"), LogEntry.timestamp.label("observed_at"),
                SOURCE_IP.label("source_ip"), SEVERITY.label("severity"), Alert.status.label("status"),
@@ -46,6 +52,9 @@ def evidence_query(filters, *, mapped_only=False, upload_ids=None):
         .select_from(Alert)
         .join(LogEntry, LogEntry.id == Alert.log_id)
         .join(MitreTechnique, MitreTechnique.id == Alert.mitre_technique_fk, isouter=not mapped_only)
+        .where(or_(Alert.upload_id.is_(None), ~Alert.upload_id.in_(
+            select(Upload.id).where(Upload.status.in_(("deleting", "deleted")))
+        )))
     )
     if upload_ids is not None:
         query = query.where(Alert.upload_id.in_(upload_ids), LogEntry.upload_id == Alert.upload_id)
@@ -67,7 +76,43 @@ def evidence_query(filters, *, mapped_only=False, upload_ids=None):
             columns.extend([cast(Alert.id, String), Alert.alert_type, Alert.rule_name, Alert.description,
                             Alert.status, Alert.severity, SOURCE_IP])
         query = query.where(or_(*(column.icontains(search, autoescape=True) for column in columns)))
+    timeline = filters[8] if len(filters) > 8 else None
+    time_basis = filters[9] if len(filters) > 9 else None
+    date_from = filters[10] if len(filters) > 10 else None
+    date_to = filters[11] if len(filters) > 11 else None
     start = range_start(window)
+    # Older API clients supply only ``time_range`` and historically filtered
+    # alert event time. Keep that contract; portal timeline requests pass both
+    # timeline and time_basis explicitly.
+    explicit_timeline = timeline is not None
+    if timeline is None:
+        timeline = "legacy"
+        time_basis = "event"
+    if timeline in {"session", "previous_session"}:
+        return query
+    if timeline in {"24h", "7d", "30d", "all", "custom"} and explicit_timeline:
+        start = None if timeline == "all" else datetime.utcnow() - timedelta(days={"24h": 1, "7d": 7, "30d": 30}.get(timeline, 0))
+        if timeline == "custom" and date_from and date_to:
+            start = datetime.combine(date_from, datetime.min.time())
+            custom_end = datetime.combine(date_to + timedelta(days=1), datetime.min.time())
+            window_end = custom_end
+        else:
+            window_end = datetime.utcnow()
+        if time_basis == "upload":
+            if upload_ids is not None:
+                query = query.join(Upload, Upload.id == Alert.upload_id)
+                if start:
+                    query = query.where(Upload.created_at >= start)
+                query = query.where(Upload.created_at < window_end)
+            return query
+        now = window_end
+        if start is None:
+            return query.where(LogEntry.timestamp < now)
+        return union_all(
+            query.where(LogEntry.timestamp.between(start, now)),
+            query.where(LogEntry.timestamp.is_(None),
+                        Alert.created_at.between(start.replace(tzinfo=timezone.utc), now.replace(tzinfo=timezone.utc))),
+        )
     if start is None:
         return query
     now = datetime.utcnow()

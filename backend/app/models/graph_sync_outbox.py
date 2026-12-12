@@ -25,6 +25,7 @@ class GraphSyncOutbox(Base):
     alert_id = Column(Integer, ForeignKey("alerts.id", ondelete="CASCADE"), nullable=True)
     deletion_batch = Column(String(32), nullable=True)
     deletion = Column(JSON(none_as_null=True), nullable=True)
+    postgres_deletion = Column(JSON(none_as_null=True), nullable=True)
     status = Column(String(16), nullable=False, default="queued", server_default="queued")
     attempts = Column(Integer, nullable=False, default=0, server_default="0")
     generation = Column(Integer, nullable=False, default=1, server_default="1")

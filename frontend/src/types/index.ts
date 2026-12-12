@@ -151,6 +151,7 @@ export interface DashboardSummary {
   attack_types: CountItem[];
   status_breakdown: CountItem[];
   severity_breakdown: CountItem[];
+  remediation_activity?: ({ date: string } & Record<"critical" | "high" | "medium" | "low" | "other", number>)[];
   top_ips: CountItem[];
   top_countries: CountItem[];
   generated_at: string;

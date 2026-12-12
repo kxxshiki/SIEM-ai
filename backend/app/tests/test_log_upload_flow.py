@@ -1,11 +1,12 @@
 import json
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 from threading import Event
 from time import perf_counter
 
 from app.db.postgres import SessionLocal
-from app.graph import graph_client
+from app.graph import graph_client, graph_schema
 from app.models.alert import Alert
 from app.models.graph_sync_outbox import GraphSyncOutbox
 from app.models.log_entry import LogEntry
@@ -292,6 +293,10 @@ def test_real_log_upload_flows_through_detection_and_projection_outbox(client, m
     assert result["alerts_created"] == 1
     summary = client.get(SUMMARY, headers=headers).json()
     assert summary["total_logs"] == 2 and summary["total_alerts"] == 1
+    assert client.get("/api/v1/logs", params={"timeline": "session", "time_basis": "event"},
+                      headers=headers).json()["total"] == 2
+    assert client.get("/api/v1/logs", params={"timeline": "24h", "time_basis": "event"},
+                      headers=headers).json()["total"] == 0
     visible_alerts = client.get("/api/v1/alerts", headers=headers).json()
     assert visible_alerts["total"] == 1
     assert visible_alerts["alerts"][0]["rule_name"] == "signature_match"
@@ -337,12 +342,10 @@ def test_real_log_upload_flows_through_detection_and_projection_outbox(client, m
         assert db.query(GraphSyncOutbox).count() == 3
 
     if os.environ.get("SIEM_TEST_LIVE_GRAPH") == "1":
-        _verify_live_projection(client, monkeypatch, headers, other)
+        _verify_live_projection(client, monkeypatch, headers, other, admin)
 
 
-def _verify_live_projection(client, monkeypatch, owner, other):
-    from neo4j import GraphDatabase, basic_auth
-
+def _verify_live_projection(client, monkeypatch, owner, other, admin):
     uri = settings.NEO4J_URI
     monkeypatch.setattr(settings, "NEO4J_URI", "bolt://127.0.0.1:1")
     graph_client.close_driver()
@@ -357,44 +360,59 @@ def _verify_live_projection(client, monkeypatch, owner, other):
     while not graph_client.check_connectivity(force=True):
         assert monotonic() < deadline, graph_client.status(probe=False)["message"]
         sleep(1)
+    assert graph_schema.setup_constraints()
+    with SessionLocal() as db:
+        log_ids = [row[0] for row in db.query(LogEntry.id).all()]
+        alert_ids = [row[0] for row in db.query(Alert.id).all()]
+    assert graph_client.run_read("MATCH (n:Event) WHERE n.log_id IN $ids RETURN count(n) AS n", {"ids": log_ids}) == [{"n": 0}]
+    assert graph_client.run_read("MATCH (n:Alert) WHERE n.alert_id IN $ids RETURN count(n) AS n", {"ids": alert_ids}) == [{"n": 0}]
 
-    # Exercise the actual Cypher and worker in a dedicated test database. Keep
-    # graph writes in an explicit transaction so failures also roll them back.
-    with GraphDatabase.driver(uri, auth=basic_auth(settings.NEO4J_USER, settings.NEO4J_PASSWORD)) as driver:
-        with driver.session(database=settings.NEO4J_DATABASE) as session:
-            with session.begin_transaction() as tx:
-                with SessionLocal() as db:
-                    log_ids = [result[0] for result in db.query(LogEntry.id).all()]
-                    alert_ids = [result[0] for result in db.query(Alert.id).all()]
-                # A graph fixture must not reuse an existing ID, even transiently.
-                assert tx.run("MATCH (n:Event) WHERE n.log_id IN $ids RETURN count(n) AS n", ids=log_ids).single()["n"] == 0
-                assert tx.run("MATCH (n:Alert) WHERE n.alert_id IN $ids RETURN count(n) AS n", ids=alert_ids).single()["n"] == 0
+    while item := graph_sync_worker._claim_one():
+        graph_sync_worker._process(*item)
+    with SessionLocal() as db:
+        assert db.query(GraphSyncOutbox).filter_by(status="synced").count() == 3
+    body = client.get("/api/v1/graph/visualization", headers=owner).json()
+    assert sum("Event" in node["labels"] for node in body["nodes"]) == 2
+    assert sum("Alert" in node["labels"] for node in body["nodes"]) == 1
+    edges = {(edge["source"], edge["target"], edge["type"]) for edge in body["edges"]}
+    assert len(edges) == len(body["edges"])
+    assert client.get("/api/v1/graph/visualization", headers=other).json()["nodes"] == []
 
-                def write(query, params=None):
-                    tx.run(query, params or {}).consume()
-                    return True
+    report = client.get("/api/v1/reports/admin", params={"timeline": "all", "time_range": "all"}, headers=admin).json()
+    assert report["summary"]["total_logs"] == 2 and report["summary"]["total_alerts"] == 1
+    mitre = client.get("/api/v1/mitre/detections", params={"timeline": "all", "time_range": "all"}, headers=admin)
+    assert mitre.status_code == 200
 
-                def read(query, params=None):
-                    return tx.run(query, params or {}).data()
+    now = datetime.now(timezone.utc).isoformat()
+    deleted = client.delete("/api/v1/logs/admin/uploads", params={"confirm": True, "time_range": "all", "before": now}, headers=admin)
+    assert deleted.status_code == 200, deleted.text
+    assert client.get("/api/v1/logs", params={"timeline": "all"}, headers=owner).json()["total"] == 0
+    assert client.get("/api/v1/alerts", params={"timeline": "all"}, headers=owner).json()["total"] == 0
+    for _ in range(10):
+        items = graph_sync_worker._claim_jobs(100, deletion_only=True)
+        if not items:
+            break
+        graph_sync_worker._process_batch(items)
+    assert client.get(f"/api/v1/logs/upload-deletions/{deleted.json()['graph_batch']}", headers=admin).json() == {"complete": True}
+    assert graph_client.run_read("MATCH (n) RETURN count(n) AS n") == [{"n": 0}]
 
-                monkeypatch.setattr(graph_client, "run_write", write)
-                monkeypatch.setattr(graph_client, "run_read", read)
-                items = [graph_sync_worker._claim_one() for _ in range(3)]
-                assert all(items)
-                for item in items:
-                    graph_sync_worker._process(*item)
-                    graph_sync_worker._process(*item)
-
-                with SessionLocal() as db:
-                    assert db.query(GraphSyncOutbox).filter_by(status="synced").count() == 3
-                body = client.get("/api/v1/graph/visualization", headers=owner).json()
-                assert sum("Event" in node["labels"] for node in body["nodes"]) == 2
-                assert sum("Alert" in node["labels"] for node in body["nodes"]) == 1
-                historical = client.get("/api/v1/graph/visualization?timeline=all", headers=owner).json()
-                assert {node["id"] for node in historical["nodes"]} == {node["id"] for node in body["nodes"]}
-                for row in tx.run("MATCH (e:Event) RETURN e.owner_id AS owner, e.session_id AS sid, e.upload_id AS upload"):
-                    assert row["owner"] is not None and row["sid"] and row["upload"] is not None
-                edges = {(edge["source"], edge["target"], edge["type"]) for edge in body["edges"]}
-                assert len(edges) == len(body["edges"])
-                assert client.get("/api/v1/graph/visualization", headers=other).json()["nodes"] == []
-                tx.rollback()
+    payload = [{"timestamp": "2026-12-06T10:00:00Z", "username": "backup", "ip_address": "203.0.113.77",
+                "platform": "Linux", "raw_log": "Failed password for invalid user backup from 203.0.113.77 port 22 ssh2"},
+               {"timestamp": "2026-12-06T10:00:01Z", "username": "backup", "ip_address": "192.0.2.80",
+                "platform": "Linux", "raw_log": "Accepted publickey for backup from 192.0.2.80 port 53022 ssh2"}]
+    reupload = client.post("/api/v1/logs/upload", headers=owner,
+                           files={"file": ("auth.json", json.dumps(payload), "application/json")})
+    assert reupload.status_code == 200, reupload.text
+    assert reupload.json()["file_results"][0]["logs_saved"] == 2
+    session_summary = client.get(SUMMARY, headers=owner).json()
+    assert session_summary["total_logs"] == 2 and session_summary["total_alerts"] == 1
+    while item := graph_sync_worker._claim_one():
+        graph_sync_worker._process(*item)
+    counts = graph_client.run_read("MATCH (e:Event) RETURN count(e) AS n")
+    assert counts == [{"n": 2}]
+    alert_counts = graph_client.run_read("MATCH (a:Alert) RETURN count(a) AS n")
+    with SessionLocal() as db:
+        persisted_logs = db.query(LogEntry).count()
+        persisted_alerts = db.query(Alert).count()
+    assert persisted_logs == 2 and persisted_alerts == 1
+    assert counts == [{"n": persisted_logs}] and alert_counts == [{"n": persisted_alerts}]

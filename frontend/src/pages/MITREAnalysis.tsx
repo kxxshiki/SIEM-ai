@@ -17,6 +17,7 @@ import { formatDateTime } from "@/lib/utils";
 import { bucketLabel, type EvidenceBucket } from "@/lib/evidenceTimeline";
 import { api, getErrorMessage } from "@/lib/api";
 import type { Alert } from "@/types/alert.types";
+import { TimelineFilter, usePortalTimeline } from "@/context/PortalTimeline";
 
 type Technique = { id: number; technique_id: string; name: string; tactic: string; description?: string | null };
 type TechniquePayload = { total: number; techniques: Technique[] };
@@ -37,6 +38,7 @@ function StatCard({ label, value, icon: Icon, tint }: { label: string; value: st
 export default function MITREAnalysis() {
   const chart = useChartTheme();
   const { user } = useAuth();
+  const portalTimeline = usePortalTimeline("mitre");
   const [selectedId, setSelectedId] = useState("");
   const [search, setSearch] = useState("");
   const [tactic, setTactic] = useState("");
@@ -49,12 +51,12 @@ export default function MITREAnalysis() {
   const signature = JSON.stringify(filters);
   const catalog = useCachedQuery("mitre-catalog", (_fresh, signal) =>
     api.get<TechniquePayload>("/mitre/techniques", { signal }).then(({ data }) => data), { staleMs: 300_000 });
-  const detections = useCachedQuery(`mitre-detections:${signature}`, (fresh, signal) =>
-    api.get<Detections>("/mitre/detections", { params: { ...filters, refresh: fresh || undefined }, signal }).then(({ data }) => data), { staleMs: 15_000 });
+  const detections = useCachedQuery(`mitre-detections:${portalTimeline.scopeKey}:${signature}`, (fresh, signal) =>
+    api.get<Detections>("/mitre/detections", { params: { ...filters, ...portalTimeline.selection, refresh: fresh || undefined }, signal }).then(({ data }) => data), { staleMs: 15_000 });
   const selectedTechnique = selectedId && (!technique || selectedId === technique) ? selectedId : "";
   const evidence = useCachedQuery(`mitre-evidence:${signature}:${selectedTechnique}:${page}`, (_fresh, signal) =>
     selectedTechnique ? api.get<AlertPage>("/mitre/detections/evidence", {
-      params: { ...filters, technique: selectedTechnique, skip: (page - 1) * 10, limit: 10 }, signal,
+      params: { ...filters, ...portalTimeline.selection, technique: selectedTechnique, skip: (page - 1) * 10, limit: 10 }, signal,
     }).then(({ data }) => data) : Promise.resolve(null), { staleMs: 15_000 });
   const techniques = catalog.data?.techniques ?? NO_TECHNIQUES;
   const loading = !detections.data && !detections.error;
@@ -94,7 +96,7 @@ export default function MITREAnalysis() {
   return <section className="space-y-4 text-foreground">
     <header className="flex flex-wrap items-start justify-between gap-3">
       <div><div className="flex items-center gap-2"><Shield className="text-sky-300" size={21} /><h1 className="text-2xl font-semibold tracking-tight">MITRE ATT&amp;CK Analysis</h1></div><p className="mt-1 text-sm text-muted-foreground">Threat detection and mapping based on the ATT&amp;CK framework</p></div>
-      <button onClick={() => { void catalog.refetch(); void detections.refetch(); void evidence.refetch(); }} disabled={loading} className="inline-flex items-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-sm text-foreground hover:border-sky-500/60 disabled:opacity-60"><RefreshCw size={15} className={loading ? "animate-spin" : ""} /> Refresh data</button>
+      <div className="flex flex-wrap items-center gap-2"><TimelineFilter page="mitre" /><button onClick={() => { void catalog.refetch(); void detections.refetch(); void evidence.refetch(); }} disabled={loading} className="inline-flex items-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-sm text-foreground hover:border-sky-500/60 disabled:opacity-60"><RefreshCw size={15} className={loading ? "animate-spin" : ""} /> Refresh data</button></div>
     </header>
 
     {Boolean(error) && <p role="alert" className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm text-rose-200">{getErrorMessage(error, "MITRE evidence could not be loaded.")}</p>}
@@ -106,7 +108,6 @@ export default function MITREAnalysis() {
     </div>
 
     <div className="flex flex-wrap items-center gap-2">
-      <TimeRangeSelect label="MITRE time range" includeMonth value={range} onChange={(value) => { setRange(value); setPage(1); }} className={FILTER} />
       <select aria-label="MITRE tactic" className={FILTER} value={tactic} onChange={(event) => { setTactic(event.target.value); setTechnique(""); setPage(1); }}>
         <option value="">All tactics</option>{tactics.map((value) => <option key={value}>{value}</option>)}
       </select>

@@ -15,6 +15,7 @@ import { bucketLabel, type EvidenceBucket } from "@/lib/evidenceTimeline";
 import { formatDateTime } from "@/lib/utils";
 import { invalidateCachedQueries, useCachedQuery } from "@/lib/queryCache";
 import { api, getErrorMessage } from "@/lib/api";
+import { TimelineFilter, usePortalTimeline } from "@/context/PortalTimeline";
 import type { Alert } from "@/types/alert.types";
 
 type Workspace = { alerts: Alert[]; summary?: { reviewed: number; risky: number; open: number;
@@ -58,6 +59,8 @@ const severityTone = (severity?: string) => {
 
 export default function AIAnalysis({ userPortal = false }: { userPortal?: boolean }) {
 
+  const timelineScope = usePortalTimeline("ai");
+
   const [selectedId, setSelectedId] = useState<number | "">("");
   const [focus, setFocus] = useState("overview");
   const [mode, setMode] = useState<"auto" | "manual">("auto");
@@ -70,10 +73,10 @@ export default function AIAnalysis({ userPortal = false }: { userPortal?: boolea
   const [search, setSearch] = useState("");
 
   const appliedSearch = useDeferredValue(search.trim());
-  const workspace = useCachedQuery(`ai-workspace:${userPortal ? "user" : appliedSearch}`, (fresh, signal) => userPortal
+  const workspace = useCachedQuery(`ai-workspace:${userPortal ? "user" : timelineScope.scopeKey}:${appliedSearch}`, (fresh, signal) => userPortal
     ? api.get<Workspace>("/alerts", { params: { limit: 500 }, signal }).then(({ data }) => data)
-    : api.get<Workspace>("/ai/workspace", { params: { search: appliedSearch, refresh: fresh || undefined }, signal }).then(({ data }) => data),
-    { staleMs: 15_000 });
+    : api.get<Workspace>("/ai/workspace", { params: { ...timelineScope.selection, search: appliedSearch, refresh: fresh || undefined }, signal }).then(({ data }) => data),
+    { staleMs: 15_000, enabled: userPortal || timelineScope.ready });
   const saved = useCachedQuery(`ai-history:${userPortal}:${historyRange}:${historyPage}`, (_fresh, signal) => userPortal
     ? Promise.resolve(null)
     : api.get<HistoryPage>("/ai/history", { params: { time_range: historyRange, skip: (historyPage - 1) * 12, limit: 12 }, signal })
@@ -129,6 +132,7 @@ export default function AIAnalysis({ userPortal = false }: { userPortal?: boolea
       const response = await api.post<AnalysisResult>(userPortal ? "/ai/assistant" : "/ai/analyze", {
         focus,
         alert_id: mode === "manual" ? selected?.id : undefined,
+        ...(!userPortal ? timelineScope.selection : {}),
       });
       setResult(response.data);
       if (userPortal) {
@@ -166,6 +170,7 @@ export default function AIAnalysis({ userPortal = false }: { userPortal?: boolea
         <button type="button" onClick={() => { if (userPortal) void workspace.refresh(); else { void workspace.refetch(); void saved.refetch(); } }} disabled={loadingAlerts} className="inline-flex items-center gap-2 rounded-lg border border-border bg-card px-3 py-2 text-sm text-foreground hover:border-sky-500/60 disabled:opacity-60">
           <RefreshCw size={15} className={loadingAlerts ? "animate-spin" : ""} /> Refresh data
         </button>
+        {!userPortal && <TimelineFilter page="ai" />}
       </header>
 
       <div className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-muted-foreground"><Activity size={14} className="text-sky-300" /> AI analysis statistics</div>

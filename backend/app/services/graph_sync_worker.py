@@ -116,7 +116,7 @@ def _claim_one() -> tuple[int, int] | None:
     return next(iter(_claim_jobs(1)), None)
 
 
-def _claim_jobs(limit: int, *, newer_than: int | None = None) -> list[tuple[int, int]]:
+def _claim_jobs(limit: int, *, newer_than: int | None = None, deletion_only: bool = False) -> list[tuple[int, int]]:
     db = SessionLocal()
     try:
         now = datetime.utcnow()
@@ -132,6 +132,8 @@ def _claim_jobs(limit: int, *, newer_than: int | None = None) -> list[tuple[int,
             text("graph_sync_outbox.status IN ('queued', 'retry', 'processing')"),
             ~uncommitted_upload,
         )
+        if deletion_only:
+            query = query.where(GraphSyncOutbox.deletion_batch.isnot(None))
         if newer_than is not None:
             query = query.where(GraphSyncOutbox.id > newer_than)
         eligible = (
@@ -184,6 +186,40 @@ def _process(outbox_id: int, generation: int) -> None:
         claimed_at = row.locked_at
         error = None
         try:
+            postgres_deletion = row.postgres_deletion
+            if postgres_deletion and postgres_deletion.get("finalize"):
+                pending_siblings = db.scalar(select(func.count()).select_from(GraphSyncOutbox).where(
+                    GraphSyncOutbox.deletion_batch == row.deletion_batch,
+                    GraphSyncOutbox.id != row.id,
+                    GraphSyncOutbox.postgres_deletion.isnot(None),
+                )) or 0
+                if pending_siblings:
+                    row.status = "retry"
+                    row.locked_at = None
+                    row.last_error = "Waiting for PostgreSQL and Neo4j deletion batches."
+                    row.next_attempt_at = datetime.utcnow() + timedelta(seconds=1)
+                    db.commit()
+                    return
+            if postgres_deletion:
+                log_ids = postgres_deletion.get("log_ids", [])
+                alert_ids = postgres_deletion.get("alert_ids", [])
+                if alert_ids or log_ids:
+                    alert_filter = []
+                    if alert_ids:
+                        alert_filter.append(Alert.id.in_(alert_ids))
+                    if log_ids:
+                        alert_filter.append(Alert.log_id.in_(log_ids))
+                    db.execute(delete(Alert).where(or_(*alert_filter)).execution_options(synchronize_session=False))
+                if log_ids:
+                    db.execute(delete(LogEntry).where(LogEntry.id.in_(log_ids)).execution_options(synchronize_session=False))
+                if postgres_deletion.get("finalize"):
+                    upload_ids = postgres_deletion.get("upload_ids", [])
+                    if upload_ids:
+                        db.execute(delete(Upload).where(Upload.id.in_(upload_ids)).execution_options(synchronize_session=False))
+                row.postgres_deletion = None
+                db.commit()
+                ttl_cache.invalidate_prefix("summary:")
+                ttl_cache.invalidate_prefix("graph-health:")
             if row.deletion is not None:
                 synced = graph_sync_service.delete_projection(row.deletion)
             else:
@@ -200,6 +236,7 @@ def _process(outbox_id: int, generation: int) -> None:
             if not synced and error is None:
                 error = "Neo4j write failed or Neo4j is unavailable."
         except Exception as exc:
+            db.rollback()
             synced = False
             detail = str(exc).partition("\n")[0][:240]
             error = f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
@@ -219,6 +256,7 @@ def _process(outbox_id: int, generation: int) -> None:
             row.last_error = None
             # Retain the operation receipt without retaining the deleted identifiers.
             row.deletion = None
+            row.postgres_deletion = None
         else:
             row.status = "retry"
             row.last_error = error
@@ -350,6 +388,11 @@ def _run() -> None:
             if now >= next_compaction:
                 _compact_projection_receipts()
                 next_compaction = now + 3600
+            if not graph_available or not storage_available:
+                deletion_jobs = _claim_jobs(50, deletion_only=True)
+                if deletion_jobs:
+                    _process_batch(deletion_jobs)
+                    continue
             if graph_available and storage_available and (_constraints_ready or graph_schema.setup_constraints()):
                 _constraints_ready = True
                 # Keep a lane open for new work without starving the historical queue.

@@ -56,11 +56,13 @@ def test_admin_report_uses_one_date_window_for_evidence_and_records(client):
     assert client.get(base, headers=admin, params={"time_range": "custom"}).status_code == 422
     now = datetime.now(timezone.utc)
     with SessionLocal() as db:
-        for timestamp in (now - timedelta(minutes=1), now - timedelta(days=8)):
+        for index, timestamp in enumerate((now - timedelta(minutes=1), now - timedelta(days=8))):
             row = LogEntry(created_at=timestamp.replace(tzinfo=None), source="test")
             db.add(row)
             db.flush()
-            db.add(Alert(log_id=row.id, alert_type="test alert", rule_name="test", severity="low", created_at=timestamp))
+            db.add(Alert(log_id=row.id, alert_type="test alert", rule_name="test", severity="low", created_at=timestamp,
+                         status="RESOLVED" if index == 0 else "NEW",
+                         resolved_at=now if index == 0 else None))
         db.commit()
     recent = client.get(base, headers=admin)
     assert recent.status_code == 200, recent.text
@@ -68,6 +70,7 @@ def test_admin_report_uses_one_date_window_for_evidence_and_records(client):
     assert report["summary"]["total_logs"] == report["summary"]["total_alerts"] == 1
     assert len(report["alerts"]) == len(report["logs"]) == 1
     assert sum(point["count"] for point in report["summary"]["threat_trend"]) == 1
+    assert sum(point["low"] for point in report["summary"]["remediation_activity"]) == 1
     assert any(item["status"] == "Not Assessed" for item in report["compliance"])
     all_time = client.get(base, headers=admin, params={"time_range": "all"}).json()
     assert all_time["summary"]["total_alerts"] == 2

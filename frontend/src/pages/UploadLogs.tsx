@@ -93,9 +93,8 @@ function UserUploadLogs() {
     let timer = 0;
     const check = async () => {
       try {
-        const results = await Promise.all(batches.map((batch) => api.get<{ complete: boolean; status: string }>(`/logs/upload-deletions/${batch}`)));
+        const results = await Promise.all(batches.map((batch) => api.get<{ complete: boolean }>(`/logs/upload-deletions/${batch}`)));
         if (cancelled) return;
-        if (results.some(({ data }) => data.status === "retrying")) setDeletionMessage("Neo4j cleanup is retrying. The deleted upload is queued for background synchronization.");
         const completed = new Set(batches.filter((_, index) => results[index].data.complete));
         if (completed.size) {
           setDeletionBatches((current) => Object.fromEntries(Object.entries(current).filter(([batch]) => !completed.has(batch))));
@@ -175,7 +174,7 @@ function UserUploadLogs() {
     setUploadHistory((current) => current.filter((upload) => upload.id !== item.id));
     try {
       const { data } = await api.delete<{ graph_batch: string | null }>(`/logs/uploads/${item.id}`, { params: { receipt: true } });
-      setDeletionMessage("PostgreSQL records deleted; Neo4j cleanup pending.");
+      setDeletionMessage("Deletion accepted; PostgreSQL and Neo4j cleanup is queued.");
       if (data.graph_batch) setDeletionBatches((current) => ({ ...current, [data.graph_batch!]: [item.id] }));
       else { setDeletionMessage("Deletion complete in PostgreSQL and Neo4j."); await loadUploadHistory(false); }
       if (!data.graph_batch) forgetUploadResults(new Set([item.id]));

@@ -13,6 +13,7 @@ import { TimeRangeSelect, timeRangeLabels, type TimeRange } from "@/components/T
 import UploadTransferList from "./UploadTransferList";
 import DuplicateFilesDialog from "./DuplicateFilesDialog";
 import { resolveDuplicateUploads } from "@/lib/uploadQueue";
+import { portalSessionKey, TimelineFilter, usePortalTimeline } from "@/context/PortalTimeline";
 
 const PAGE_SIZE = 50;
 const FIELD = "h-9 rounded-md border border-border bg-card px-3 text-sm text-foreground";
@@ -41,6 +42,8 @@ function escapeCsv(value: unknown) {
 }
 
 export default function AdminLogManagement() {
+  const currentSession = portalSessionKey();
+  const timeline = usePortalTimeline("logs");
   const fileRef = useRef<HTMLInputElement>(null);
   const [files, setFiles] = useState<File[]>([]);
   const [dragging, setDragging] = useState(false);
@@ -89,8 +92,8 @@ export default function AdminLogManagement() {
       params: { limit: 100, time_range: historyRange }, signal,
     })).data;
   }, { staleMs: 10_000 });
-  const directoryParams = { search: appliedSearch, source, severity, event_type: eventType, uploader, time_range: directoryRange };
-  const directoryKey = `admin-log-directory:${dataVersion}:${JSON.stringify([directoryParams, page])}`;
+  const directoryParams = { ...timeline.selection, search: appliedSearch, source, severity, event_type: eventType, uploader, time_range: directoryRange };
+  const directoryKey = `admin-log-directory:${timeline.scopeKey}:${dataVersion}:${JSON.stringify([directoryParams, page])}`;
   const directory = useCachedQuery(directoryKey, (_fresh, signal) => api.get<LogListResponse>("/logs", {
     params: { ...directoryParams, skip: (page - 1) * PAGE_SIZE, limit: PAGE_SIZE }, signal,
   }).then((response) => response.data), { staleMs: 15_000 });
@@ -236,15 +239,17 @@ export default function AdminLogManagement() {
       if (ids.size) {
         invalidateCachedQueries("admin-", true);
         invalidateCachedQueries("staff:alerts", true);
+        invalidateCachedQueries(`portal:${currentSession}:`, true);
+        for (const prefix of ["admin-report:", "admin-alert-workspace:", "admin-monitoring:", "ai-workspace:", "mitre-detections:", "mitre-evidence:"]) invalidateCachedQueries(prefix, true);
         setPage(1);
         refresh();
       }
       if (data.graph_batch) {
         setGraphCleanupObserved(false);
         setGraphBatches((current) => [...current, data.graph_batch!]);
-        setActivityMessage(`Removed ${ids.size} upload(s) from PostgreSQL.`);
+        setActivityMessage(`Deletion accepted. Records are hidden while PostgreSQL and graph cleanup runs for ${ids.size} upload(s).`);
       } else {
-        setActivityMessage(ids.size ? `Deleted ${ids.size} upload(s).` : "No completed or failed uploads matched this time range.");
+        setActivityMessage(ids.size ? `Deletion completed for ${ids.size} upload(s).` : "No completed or failed uploads matched this time range.");
       }
     } catch (err) {
       setActivityMessage("");
@@ -299,8 +304,8 @@ export default function AdminLogManagement() {
 
       {Boolean(error || loadError) && <p role="alert" className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm text-rose-300">{error || getErrorMessage(loadError, "Could not load log management data.")}</p>}
       {(activityMessage || graphBatches.length > 0) && <p role="status" className="rounded-lg border border-primary/30 bg-primary/10 px-3 py-2 text-sm text-foreground">
-        {activityMessage}{graphBatches.length > 0 ? " Neo4j cleanup is pending." :
-          graphCleanupObserved && deletingId === null ? " Deletion complete in PostgreSQL and Neo4j." : ""}
+        {activityMessage}{graphBatches.length > 0 ? " Neo4j cleanup is pending or retrying." :
+          graphCleanupObserved && deletingId === null ? " Database visibility and Neo4j projection cleanup completed." : ""}
       </p>}
       <UploadTransferList transfers={transfers} history={uploads} />
 
@@ -375,7 +380,7 @@ export default function AdminLogManagement() {
       </section>
 
       <section className={cn(PANEL, "overflow-hidden")}>
-        <div className="border-b border-border px-4 py-3"><h2 className="font-semibold">Log Directory</h2></div>
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-3"><h2 className="font-semibold">Log Directory</h2><div className="flex flex-wrap items-center gap-2"><TimelineFilter page="logs" /><Button type="button" size="sm" variant="outline" aria-label="Refresh logs" disabled={loading} onClick={() => void directory.refetch()}><RefreshCw size={14} className={loading ? "animate-spin" : ""} /> Refresh</Button></div></div>
         <div className="flex flex-wrap gap-2 p-3">
           <label className="relative min-w-52 flex-1">
             <Search size={15} className="absolute left-3 top-2.5 text-muted-foreground" />

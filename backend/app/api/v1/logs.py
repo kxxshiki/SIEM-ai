@@ -29,7 +29,7 @@ from sqlalchemy.orm import Session
 from app.api.deps import get_db, get_current_user
 from app.config import settings
 from app.core import ttl_cache
-from app.core.scope import DataScope, Timeline, get_data_scope, get_previous_session, get_timeline_scope, timeline_filters, upload_owner
+from app.core.scope import DataScope, TimeBasis, Timeline, build_timeline_scope, get_data_scope, get_previous_session, get_timeline_scope, timeline_filters, upload_owner
 from app.core.security import get_access_session_id, get_session_started
 from app.core.security import require_admin
 from app.core.time_range import TimeRange, range_start
@@ -210,7 +210,7 @@ def _queue_uploads(files: list[UploadFile], db: Session, user: User, background_
     results: list[dict[str, Any]] = []
     jobs = []
     owner = user.username
-    session_id = session_id if user.role == UserRole.user else None
+    session_id = session_id
     bytes_read = 0
     fingerprint_results = []
     reserved_bytes = 0
@@ -372,7 +372,6 @@ async def upload_logs(
     session_id: str | None = Depends(get_access_session_id),
 ):
     """Upload one or multiple log files."""
-    session_id = session_id if current_user.role == UserRole.user else None
     files = [*(files or []), *([single_file] if single_file is not None else [])]
     if not files:
         raise HTTPException(
@@ -712,15 +711,15 @@ def list_uploads(
     session_id: str | None = Depends(get_access_session_id),
 ):
     query = db.query(Upload)
+    query = query.filter(Upload.status.notin_(("deleting", "deleted")))
     role = getattr(current_user.role, "value", current_user.role)
     if role not in {"admin", "analyst"}:
         query = query.filter(upload_owner(current_user))
-        if timeline:
-            previous = get_previous_session(db, current_user.id, session_id) if timeline == "previous_session" else None
-            query = query.filter(*timeline_filters(
-                timeline, date_from, date_to, session_started, session_id,
-                previous.id if previous else None,
-            ))
+    if timeline is not None:
+        timeline_scope = build_timeline_scope(timeline, date_from, date_to, current_user,
+            session_started, session_id, db)
+        if timeline_scope.upload_ids is not None:
+            query = query.filter(Upload.id.in_(timeline_scope.upload_ids))
     start = range_start(time_range)
     if start:
         query = query.filter(Upload.created_at >= start)
@@ -729,7 +728,7 @@ def list_uploads(
     return query.order_by(Upload.created_at.desc(), Upload.id.desc()).limit(limit).all()
 
 
-def _queue_upload_graph_deletions(db: Session, ids: list[int], batch: str, queued_at: datetime) -> bool:
+def _queue_upload_graph_deletions(db: Session, ids: list[int], batch: str, queued_at: datetime, *, include_postgres: bool = True) -> bool:
     if not ids:
         return False
     # Build bounded graph deletion receipts in PostgreSQL. Materializing every
@@ -756,17 +755,32 @@ def _queue_upload_graph_deletions(db: Session, ids: list[int], batch: str, queue
         ), batch_numbers AS (
             SELECT batch_no FROM log_batches UNION SELECT batch_no FROM alert_batches
         )
-        INSERT INTO graph_sync_outbox (sync_key, deletion_batch, deletion, next_attempt_at, created_at)
+        INSERT INTO graph_sync_outbox (sync_key, deletion_batch, deletion, postgres_deletion, next_attempt_at, created_at)
         SELECT 'delete:' || :batch || ':' || n.batch_no::text, :batch,
                json_build_object(
                    'log_ids', COALESCE(l.ids, ARRAY[]::integer[]),
                    'alert_ids', COALESCE(a.ids, ARRAY[]::integer[])
-               ), :queued_at, :queued_at
+               ),
+               CASE WHEN :include_postgres THEN
+                   json_build_object('log_ids', COALESCE(l.ids, ARRAY[]::integer[]),
+                                     'alert_ids', COALESCE(a.ids, ARRAY[]::integer[]))
+                    ELSE NULL END,
+               :queued_at, :queued_at
         FROM batch_numbers AS n
         LEFT JOIN log_batches AS l USING (batch_no)
         LEFT JOIN alert_batches AS a USING (batch_no)
-    """), {"upload_ids": ids, "batch": batch, "queued_at": queued_at})
-    return bool(receipt_insert.rowcount)
+    """), {"upload_ids": ids, "batch": batch, "queued_at": queued_at,
+           "include_postgres": include_postgres})
+    if include_postgres:
+        db.execute(text("""
+            INSERT INTO graph_sync_outbox
+                (sync_key, deletion_batch, deletion, postgres_deletion, next_attempt_at, created_at)
+            VALUES (:key, :batch, '{"log_ids": [], "alert_ids": []}'::json,
+                    json_build_object('upload_ids', CAST(:upload_ids AS integer[]), 'finalize', true),
+                    :queued_at, :queued_at)
+        """), {"key": f"delete:{batch}:finalize", "batch": batch,
+               "upload_ids": ids, "queued_at": queued_at})
+    return bool(receipt_insert.rowcount) or include_postgres
 
 
 def _delete_upload_records(db: Session, uploads: list[Upload], actor: str, *, bulk: bool) -> dict:
@@ -776,18 +790,17 @@ def _delete_upload_records(db: Session, uploads: list[Upload], actor: str, *, bu
     batch = uuid4().hex
     queued_at = datetime.utcnow()
     graph_batch = batch if _queue_upload_graph_deletions(db, ids, batch, queued_at) else None
-    alert_ids = select(Alert.id).where(Alert.upload_id.in_(ids)).union(
-        select(Alert.id).join(LogEntry, Alert.log_id == LogEntry.id).where(LogEntry.upload_id.in_(ids))
-    )
-    db.execute(delete(Alert).where(Alert.id.in_(alert_ids)).execution_options(synchronize_session=False))
-    db.execute(delete(LogEntry).where(LogEntry.upload_id.in_(ids)).execution_options(synchronize_session=False))
+    for upload in uploads:
+        upload.status = "deleting"
+    # Release the exact-file de-duplication key at acceptance so a deliberate
+    # re-upload can be accepted while the old rows are being physically purged.
+    db.execute(delete(UploadFingerprint).where(UploadFingerprint.upload_id.in_(ids)))
     db.add_all([
         AuditLog(user=actor, action="delete_log_upload", target=f"{upload.filename or 'Upload'} [#{upload.id}]")
         for upload in uploads
     ])
     if bulk:
         db.add(AuditLog(user=actor, action="delete_log_uploads", target=f"{len(ids)} uploads"))
-    db.execute(delete(Upload).where(Upload.id.in_(ids)).execution_options(synchronize_session=False))
     db.commit()
     ttl_cache.invalidate_prefix("summary:")
     ttl_cache.invalidate_prefix("graph-health:")
@@ -868,7 +881,7 @@ def overwrite_upload(
     target = db.scalar(select(Upload).where(Upload.id == upload_id))
     if target is None or (role != "admin" and not db.scalar(select(Upload.id).where(Upload.id == upload_id, upload_owner(current_user)))):
         raise HTTPException(404, "Duplicate upload not found.")
-    if target.status in {"queued", "processing"}:
+    if target.status in {"queued", "processing", "deleting"}:
         raise HTTPException(409, "The matching upload is still processing.")
     if db.scalar(select(UploadFingerprint.user_id).where(
         UploadFingerprint.user_id == current_user.id, UploadFingerprint.upload_id == upload_id,
@@ -889,10 +902,10 @@ def overwrite_upload(
             raise HTTPException(404, "Duplicate upload not found.")
         if role != "admin" and not db.scalar(select(Upload.id).where(Upload.id == upload_id, upload_owner(current_user))):
             raise HTTPException(404, "Duplicate upload not found.")
-        if upload.status in {"queued", "processing"}:
+        if upload.status in {"queued", "processing", "deleting"}:
             raise HTTPException(409, "The matching upload is still processing.")
         batch, queued_at = uuid4().hex, datetime.utcnow()
-        graph_batch = batch if _queue_upload_graph_deletions(db, [upload_id], batch, queued_at) else None
+        graph_batch = batch if _queue_upload_graph_deletions(db, [upload_id], batch, queued_at, include_postgres=False) else None
         alert_ids = select(Alert.id).where(Alert.upload_id == upload_id).union(
             select(Alert.id).join(LogEntry, Alert.log_id == LogEntry.id).where(LogEntry.upload_id == upload_id)
         )
@@ -901,7 +914,7 @@ def overwrite_upload(
         upload.filename = filename
         upload.size_bytes = size
         upload.owner_id = current_user.id
-        upload.session_id = session_id if role == "user" else None
+        upload.session_id = session_id
         upload.logs_parsed = upload.logs_failed = upload.alerts_created = 0
         upload.status = "queued"
         upload.error_message = None
@@ -909,8 +922,7 @@ def overwrite_upload(
         upload.created_at = queued_at
         upload.graph_compacted_at = None
         db.add(AuditLog(user=current_user.username, action="overwrite_log_upload", target=f"{filename} [#{upload_id}]"))
-        owner_session = session_id if role == "user" else None
-        register_batch(db, current_user, [upload_id], session_id=owner_session)
+        register_batch(db, current_user, [upload_id], session_id=session_id)
         db.commit()
         ttl_cache.invalidate_prefix("summary:")
         ttl_cache.invalidate_prefix("graph-")
@@ -990,8 +1002,7 @@ def upload_deletion_status(
     ).filter(GraphSyncOutbox.deletion_batch == batch).one()
     if not total:
         raise HTTPException(404, "Deletion operation not found.")
-    return {"complete": not remaining, "status": "complete" if not remaining else "retrying" if retrying else "pending",
-            "pending": remaining - retrying, "retrying": retrying}
+    return {"complete": not remaining}
 
 
 @router.delete("/uploads/{upload_id}", status_code=204)
@@ -1008,6 +1019,8 @@ def delete_upload(
         raise HTTPException(status_code=404, detail="Upload not found")
     if upload.status in {"queued", "processing"}:
         raise HTTPException(status_code=409, detail="Upload is still processing")
+    if upload.status in {"deleting", "deleted"}:
+        raise HTTPException(status_code=409, detail="Upload deletion is already queued.")
     result = _delete_upload_records(db, [upload], current_user.username, bulk=False)
     if receipt:
         return JSONResponse(result)
@@ -1035,7 +1048,8 @@ def get_logs(
     time_range: TimeRange = "all",
     uploader: str = Query("", max_length=255),
     search: str = Query(default="", max_length=200),
-    timeline: Timeline = "session",
+    timeline: Timeline | None = None,
+    time_basis: TimeBasis = "upload",
     date_from: date | None = None,
     date_to: date | None = None,
     db: Session = Depends(get_db),
@@ -1043,15 +1057,26 @@ def get_logs(
     scope: DataScope = Depends(get_timeline_scope),
 ):
     """Retrieve paginated logs with optional filters."""
-    if scope.is_empty:
+    if timeline is not None and scope.is_empty:
         return LogListResponse(total=0, logs=[])
     query = db.query(LogEntry)
+    deleting_upload = select(Upload.id).where(Upload.status.in_(("deleting", "deleted")))
+    query = query.filter(or_(LogEntry.upload_id.is_(None), ~LogEntry.upload_id.in_(deleting_upload)))
 
-    if not scope.unrestricted:
+    if timeline is not None and not scope.unrestricted:
         query = query.filter(LogEntry.upload_id.in_(scope.upload_ids))
 
+    # Session views are tied to the upload session so historical event
+    # timestamps cannot hide files uploaded in the current session. Other
+    # timelines honor event-time selection when requested.
+    if timeline not in {None, "session", "previous_session"} and time_basis == "event":
+        if scope.start_at is not None:
+            query = query.filter(LogEntry.timestamp >= scope.start_at)
+        if scope.end_at is not None:
+            query = query.filter(LogEntry.timestamp < scope.end_at)
+
     start = range_start(time_range)
-    if start:
+    if start and timeline in {None, "24h"}:
         query = query.filter(func.coalesce(LogEntry.timestamp, LogEntry.created_at) >= start)
     if uploader:
         query = query.filter(LogEntry.upload_id.in_(select(Upload.id).where(Upload.username == uploader)))

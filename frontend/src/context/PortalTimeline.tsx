@@ -13,8 +13,8 @@ const timelines = {
   custom: "Custom Date Range",
 } as const;
 
-type Selection = { timeline: keyof typeof timelines; date_from?: string; date_to?: string };
-export type TimelinePage = "dashboard" | "logs" | "alerts" | "reports" | "graph";
+type Selection = { timeline: keyof typeof timelines; date_from?: string; date_to?: string; time_basis?: "upload" | "event" };
+export type TimelinePage = "dashboard" | "logs" | "alerts" | "reports" | "graph" | "ai" | "mitre";
 const initial: Selection = { timeline: "session" };
 type TimelineContextValue = {
   session: string;
@@ -36,7 +36,7 @@ export function portalSessionKey(): string {
 }
 
 export function PortalTimelineProvider({ session, children }: { session: string; children: ReactNode }) {
-  const pages: TimelinePage[] = ["dashboard", "logs", "alerts", "reports", "graph"];
+  const pages: TimelinePage[] = ["dashboard", "logs", "alerts", "reports", "graph", "ai", "mitre"];
   const [selections, setSelections] = useState<Partial<Record<TimelinePage, Selection>>>(() => {
     const saved: Partial<Record<TimelinePage, Selection>> = {};
     for (const page of pages) {
@@ -58,9 +58,9 @@ export function PortalTimelineProvider({ session, children }: { session: string;
 export function usePortalTimeline(page: TimelinePage) {
   const context = useContext(Context);
   const selection = context.selections[page] ?? initial;
-  const { timeline, date_from, date_to } = selection;
+  const { timeline, date_from, date_to, time_basis } = selection;
   const ready = timeline !== "custom" || Boolean(date_from && date_to && date_from <= date_to);
-  const scopeKey = `portal:${context.session}:${page}:${JSON.stringify([timeline, date_from, date_to])}`;
+  const scopeKey = `portal:${context.session}:${page}:${JSON.stringify([timeline, date_from, date_to, time_basis])}`;
   return { scopeKey, selection, select: (next: Selection) => context.select(page, next), ready };
 }
 
@@ -74,6 +74,13 @@ export function TimelineFilter({ page }: { page: TimelinePage }) {
         {Object.entries(timelines).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
       </Select>
     </label>
+    {selection.timeline !== "session" && selection.timeline !== "previous_session" && <label className="flex items-center gap-2 text-xs font-medium">
+      Time basis
+      <Select aria-label="Time basis" className="w-auto" value={selection.time_basis ?? "upload"}
+        onChange={(event) => select({ ...selection, time_basis: event.target.value as "upload" | "event" })}>
+        <option value="upload">Upload Time</option><option value="event">Event Time</option>
+      </Select>
+    </label>}
     {selection.timeline === "custom" && <>
       <Input type="date" className="w-auto" aria-label="Start date (UTC)"
         value={selection.date_from ?? ""} onChange={(event) => select({ ...selection, date_from: event.target.value })} />
