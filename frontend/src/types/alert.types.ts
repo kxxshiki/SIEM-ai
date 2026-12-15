@@ -14,7 +14,7 @@ export interface Alert {
   rule_name: string;
   severity: string;
   risk_score: number;
-  confidence: number;
+  confidence: number | null;
 
   ip_address?: string | null;
   description?: string | null;

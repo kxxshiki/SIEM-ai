@@ -5,7 +5,7 @@ import { enqueueUploads, forgetUploadResults, useUploadQueue } from "@/lib/uploa
 import UploadTransferList from "@/components/logs/UploadTransferList";
 import DuplicateFilesDialog from "@/components/logs/DuplicateFilesDialog";
 import { resolveDuplicateUploads } from "@/lib/uploadQueue";
-import { CheckCircle2, FileText, Loader2, RefreshCw, ServerCrash, Trash2, UploadCloud, XCircle } from "lucide-react";
+import { CheckCircle2, FileText, Loader2, RefreshCw, Trash2, UploadCloud, XCircle } from "lucide-react";
 import { api, getErrorMessage } from "@/lib/api";
 import type { UploadHistoryItem } from "@/types";
 import { Button } from "@/components/ui/button";
@@ -13,7 +13,9 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { cn } from "@/lib/utils";
 import { useAuth } from "@/context/AuthContext";
 import AdminLogManagement from "@/components/logs/AdminLogManagement";
-import { TimelineFilter, usePortalTimeline } from "@/context/PortalTimeline";
+import { portalSessionKey, TimelineFilter, usePortalTimeline } from "@/context/PortalTimeline";
+import { useOperationNotifications } from "@/context/OperationNotificationContext";
+import { invalidateCachedQueries, invalidatePortalOperationalQueries } from "@/lib/queryCache";
 
 const ALLOWED = [".log", ".txt", ".csv", ".json", ".jsonl", ".syslog"];
 
@@ -27,6 +29,7 @@ function UserUploadLogs() {
   const { user } = useAuth();
   const portal = user?.role === "user";
   const timeline = usePortalTimeline("logs");
+  const operations = useOperationNotifications();
   const { hash } = useLocation();
   const inputRef = useRef<HTMLInputElement>(null);
   const [files, setFiles] = useState<File[]>([]);
@@ -34,13 +37,10 @@ function UserUploadLogs() {
   const transfers = useUploadQueue();
   const uploading = transfers.some((item) => item.state === "uploading" || item.state === "queued");
   const [error, setError] = useState("");
-  const [failureAlert, setFailureAlert] = useState("");
   const [uploadHistory, setUploadHistory] = useState<UploadHistoryItem[]>([]);
   const [historyLoading, setHistoryLoading] = useState(true);
   const [historyError, setHistoryError] = useState("");
   const [deletingUploadId, setDeletingUploadId] = useState<number | null>(null);
-  const [deletionBatches, setDeletionBatches] = useState<Record<string, number[]>>({});
-  const [deletionMessage, setDeletionMessage] = useState("");
   const [deletingAll, setDeletingAll] = useState(false);
   const [deleteAllConfirmOpen, setDeleteAllConfirmOpen] = useState(false);
 
@@ -86,32 +86,6 @@ function UserUploadLogs() {
     if (transfers.some((item) => ["queued", "processing"].includes(item.result?.status ?? ""))) void loadUploadHistory(false);
   }, [transferStatusKey, loadUploadHistory]);
 
-  useEffect(() => {
-    const batches = Object.keys(deletionBatches);
-    if (!batches.length) return;
-    let cancelled = false;
-    let timer = 0;
-    const check = async () => {
-      try {
-        const results = await Promise.all(batches.map((batch) => api.get<{ complete: boolean }>(`/logs/upload-deletions/${batch}`)));
-        if (cancelled) return;
-        const completed = new Set(batches.filter((_, index) => results[index].data.complete));
-        if (completed.size) {
-          setDeletionBatches((current) => Object.fromEntries(Object.entries(current).filter(([batch]) => !completed.has(batch))));
-          const uploadIds = new Set([...completed].flatMap((batch) => deletionBatches[batch] ?? []));
-          forgetUploadResults(uploadIds);
-          await loadUploadHistory(false);
-          setDeletionMessage("Deletion complete in PostgreSQL and Neo4j.");
-        }
-        if (completed.size < batches.length) timer = window.setTimeout(check, 1200);
-      } catch {
-        if (!cancelled) { setDeletionMessage("Cleanup status is temporarily unavailable; background cleanup continues."); timer = window.setTimeout(check, 2500); }
-      }
-    };
-    void check();
-    return () => { cancelled = true; window.clearTimeout(timer); };
-  }, [deletionBatches, loadUploadHistory]);
-
   const addFiles = (selectedFiles: FileList | File[] | null) => {
     if (!selectedFiles?.length) return;
     const accepted: File[] = [];
@@ -128,7 +102,6 @@ function UserUploadLogs() {
       return next;
     });
 
-    setFailureAlert("");
     setError(rejected.length ? `Unsupported file type: ${rejected.join(", ")}. Use ${ALLOWED.join(", ")}.` : "");
   };
 
@@ -141,13 +114,14 @@ function UserUploadLogs() {
   const upload = async () => {
     if (!files.length) return;
     setError("");
-    setFailureAlert("");
     try {
       await enqueueUploads(files);
       setFiles([]);
       if (inputRef.current) inputRef.current.value = "";
     } catch (err) {
-      setFailureAlert(getErrorMessage(err, "Could not queue the selected files."));
+      const message = getErrorMessage(err, "Could not queue the selected files.");
+      setError(message);
+      operations.notify({ id: `upload-queue-failure:${crypto.randomUUID()}`, title: "Upload could not start", message, status: "failure" });
     }
   };
 
@@ -171,16 +145,30 @@ function UserUploadLogs() {
     setDeletingUploadId(item.id);
     setHistoryError("");
     const previousHistory = uploadHistory;
+    const operationId = `delete-upload:${item.id}`;
+    operations.notify({ id: operationId, title: "Deleting uploaded logs", message: "Deletion is being accepted; records will be hidden while cleanup runs.",
+      status: "processing", steps: [
+        { label: "PostgreSQL cleanup", status: "pending" },
+        { label: "Neo4j graph cleanup", status: "pending" },
+        { label: "Dashboard synchronization", status: "pending" },
+      ] });
     setUploadHistory((current) => current.filter((upload) => upload.id !== item.id));
     try {
       const { data } = await api.delete<{ graph_batch: string | null }>(`/logs/uploads/${item.id}`, { params: { receipt: true } });
-      setDeletionMessage("Deletion accepted; PostgreSQL and Neo4j cleanup is queued.");
-      if (data.graph_batch) setDeletionBatches((current) => ({ ...current, [data.graph_batch!]: [item.id] }));
-      else { setDeletionMessage("Deletion complete in PostgreSQL and Neo4j."); await loadUploadHistory(false); }
-      if (!data.graph_batch) forgetUploadResults(new Set([item.id]));
+      forgetUploadResults(new Set([item.id]));
+      invalidatePortalOperationalQueries(portalSessionKey());
+      invalidateCachedQueries("admin-", true);
+      if (data.graph_batch) operations.update(operationId, { monitorPath: `/logs/upload-deletions/${data.graph_batch}` });
+      else operations.update(operationId, { status: "success", message: "There were no persisted records requiring cleanup.", steps: [
+        { label: "PostgreSQL cleanup", status: "complete" }, { label: "Neo4j graph cleanup", status: "complete" },
+        { label: "Dashboard synchronization", status: "complete" },
+      ] });
+      await loadUploadHistory(false);
     } catch (err) {
       setUploadHistory(previousHistory);
-      setHistoryError(getErrorMessage(err, `Could not delete ${filename}.`));
+      const message = getErrorMessage(err, `Could not delete ${filename}.`);
+      operations.update(operationId, { status: "failure", message, monitorPath: undefined });
+      setHistoryError(message);
     } finally {
       setDeletingUploadId(null);
     }
@@ -191,12 +179,20 @@ function UserUploadLogs() {
     if (deletableUploads.length === 0 || deletingAll) return;
     setDeletingAll(true);
     setHistoryError("");
+    const operationId = `delete-all:${crypto.randomUUID()}`;
+    operations.notify({ id: operationId, title: "Deleting uploaded logs", message: `Deletion requests for ${deletableUploads.length} uploads are being accepted.`,
+      status: "processing", steps: [
+        { label: "PostgreSQL cleanup", status: "pending" },
+        { label: "Neo4j graph cleanup", status: "pending" },
+        { label: "Dashboard synchronization", status: "pending" },
+      ] });
     const deletingIds = new Set(deletableUploads.map((item) => item.id));
     setUploadHistory((current) => current.filter((item) => !deletingIds.has(item.id)));
 
+    const batches: string[] = [];
     const outcomes = await Promise.allSettled(deletableUploads.map(async (item) => {
       const { data } = await api.delete<{ graph_batch: string | null }>(`/logs/uploads/${item.id}`, { params: { receipt: true } });
-      if (data.graph_batch) setDeletionBatches((current) => ({ ...current, [data.graph_batch!]: [...(current[data.graph_batch!] ?? []), item.id] }));
+      if (data.graph_batch) batches.push(data.graph_batch);
     }));
     const failedIds = new Set<number>();
     const failures: string[] = [];
@@ -208,13 +204,28 @@ function UserUploadLogs() {
     });
     const removedIds = new Set([...deletingIds].filter((id) => !failedIds.has(id)));
     if (removedIds.size) forgetUploadResults(removedIds);
+    if (removedIds.size) {
+      invalidatePortalOperationalQueries(portalSessionKey());
+      invalidateCachedQueries("admin-", true);
+    }
     if (failures.length > 0) {
       const failedUploads = deletableUploads.filter((item) => failedIds.has(item.id));
       setUploadHistory((current) => {
         const currentIds = new Set(current.map((item) => item.id));
         return [...failedUploads.filter((item) => !currentIds.has(item.id)), ...current];
       });
-      setHistoryError(`Could not start deletion for ${failures.length} file(s): ${failures.join(", ")}.`);
+      const message = `Could not start deletion for ${failures.length} file(s): ${failures.join(", ")}.`;
+      operations.update(operationId, { status: batches.length ? "warning" : "failure", message,
+        monitorPaths: batches.length ? batches.map((batch) => `/logs/upload-deletions/${batch}`) : undefined,
+        monitorPath: undefined });
+      setHistoryError(message);
+    } else if (batches.length) {
+      operations.update(operationId, { message: `Deletion accepted for ${removedIds.size} upload(s); cleanup is running in the background.`,
+        monitorPaths: batches.map((batch) => `/logs/upload-deletions/${batch}`), monitorPath: undefined });
+    } else {
+      operations.update(operationId, { status: "success", message: "No completed or failed uploads matched the selected scope.",
+        steps: [{ label: "PostgreSQL cleanup", status: "not_required" }, { label: "Neo4j graph cleanup", status: "not_required" },
+          { label: "Dashboard synchronization", status: "complete" }] });
     }
     setDeletingAll(false);
   };
@@ -231,8 +242,6 @@ function UserUploadLogs() {
           Linux, Windows, Apache, Nginx and firewall logs in {ALLOWED.join(" · ")} format.
         </p>
       </div>
-      {deletionMessage && <p role="status" className="rounded-lg border border-primary/25 bg-primary/5 px-3 py-2 text-sm text-foreground">{deletionMessage}{Object.keys(deletionBatches).length > 0 && ` (${Object.keys(deletionBatches).length} cleanup operation${Object.keys(deletionBatches).length === 1 ? "" : "s"} pending)`}</p>}
-
       <div className="grid w-full gap-5">
         <Card className="overflow-hidden border-primary/25 bg-card shadow-xl">
           <CardHeader className="flex flex-row items-center justify-between gap-4 border-b border-border px-5 py-4">
@@ -435,29 +444,6 @@ function UserUploadLogs() {
         </div>
       )}
       <DuplicateFilesDialog transfers={transfers} history={uploadHistory} onResolve={resolveDuplicateUploads} />
-      {failureAlert && (
-        <div className="fixed inset-0 z-[100] grid place-items-center bg-black/65 p-5" onClick={() => setFailureAlert("")}>
-          <button
-            type="button"
-            role="alert"
-            aria-label="Server error. Click to dismiss."
-            onClick={() => setFailureAlert("")}
-            className="group relative w-full max-w-lg cursor-pointer overflow-hidden rounded-2xl border border-rose-400/60 bg-card p-6 text-left text-white shadow-[0_0_45px_rgba(168,85,247,0.35)] outline-none transition hover:scale-[1.02] focus-visible:ring-2 focus-visible:ring-purple-400"
-          >
-            <span className="relative flex items-start gap-4">
-              <span className="flex h-12 w-12 shrink-0 animate-pulse items-center justify-center rounded-xl border border-rose-400/40 bg-rose-500/15 text-rose-300 shadow-[0_0_24px_rgba(244,63,94,0.3)]">
-                <ServerCrash size={25} />
-              </span>
-              <span className="min-w-0 flex-1">
-                <strong className="block text-lg font-semibold text-rose-200">Server error</strong>
-                <span className="mt-1 block whitespace-pre-line break-words text-sm text-white/75">{failureAlert}</span>
-                <span className="mt-4 block text-xs text-purple-300 group-hover:text-purple-200">Click anywhere on this alert to dismiss</span>
-              </span>
-              <XCircle size={18} className="shrink-0 text-white/50 transition group-hover:text-white" />
-            </span>
-          </button>
-        </div>
-      )}
     </div>
   );
 }

@@ -1,5 +1,7 @@
 import hashlib
 import ipaddress
+import ast
+import json
 import re
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
@@ -32,6 +34,42 @@ _SUSPICIOUS_EXECUTION = re.compile(
     r"\b(?:suspicious|malicious|unauthorized) (?:powershell|process|script|execution)\b"
 )
 
+_GROUND_TRUTH_FIELDS = {"label", "attack_type"}
+
+
+def detection_text(raw_log: Any) -> str:
+    """Return detector text with dataset ground-truth fields removed.
+
+    Structured CSV/JSON records are sometimes serialized into ``raw_log``.
+    Removing these fields here prevents both rule classification and the ML
+    length feature from learning evaluation labels. The original raw log stays
+    available as evidence.
+    """
+    text = str(raw_log or "")
+    record = None
+    try:
+        record = json.loads(text)
+    except (json.JSONDecodeError, TypeError):
+        try:
+            record = ast.literal_eval(text)
+        except (ValueError, SyntaxError):
+            return text
+
+    def strip_ground_truth(value):
+        if isinstance(value, dict):
+            return {
+                key: strip_ground_truth(item)
+                for key, item in value.items()
+                if str(key).strip().lower().replace("-", "_") not in _GROUND_TRUTH_FIELDS
+            }
+        if isinstance(value, list):
+            return [strip_ground_truth(item) for item in value]
+        return value
+
+    if isinstance(record, (dict, list)):
+        return json.dumps(strip_ground_truth(record), ensure_ascii=False, sort_keys=True, default=str)
+    return text
+
 
 def has_suspicious_execution(raw_log: str) -> bool:
     return bool(_SUSPICIOUS_EXECUTION.search(str(raw_log or "").lower()))
@@ -43,7 +81,7 @@ def _text(record: Dict[str, Any]) -> str:
 
 
 def classify_severity(raw_log: str) -> str:
-    text = str(raw_log or "").lower()
+    text = detection_text(raw_log).lower()
     for severity in ("critical", "high", "medium", "low"):
         if any(keyword in text for keyword in SEVERITY_KEYWORDS[severity]):
             return severity
@@ -51,7 +89,7 @@ def classify_severity(raw_log: str) -> str:
 
 
 def classify_event_type(raw_log: str) -> str:
-    text = _CLEAN_MALWARE_VERDICT.sub("", str(raw_log or "").lower())
+    text = _CLEAN_MALWARE_VERDICT.sub("", detection_text(raw_log).lower())
     for event_type, keywords in EVENT_TYPE_KEYWORDS.items():
         if event_type == "malware":
             if _MALWARE_WORDS.search(text):
@@ -146,7 +184,7 @@ def normalize(parsed_line: Dict[str, Any]) -> Dict[str, Any]:
 
     event_type = str(parsed_line.get("event_type") or classify_event_type(raw_log))
     if event_type.strip().lower().replace(" ", "_").replace("-", "_") in _SPAM_EVENT_TYPES or (
-        event_type == "general" and _SPAM_VERDICT.search(raw_log)
+        event_type == "general" and _SPAM_VERDICT.search(detection_text(raw_log))
     ):
         event_type = "spam"
 

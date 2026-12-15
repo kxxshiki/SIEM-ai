@@ -80,7 +80,11 @@ def test_bulk_delete_preserves_out_of_scope_records_and_retries_graph_cleanup(cl
     result = response.json()
     assert result["deleted_ids"] == ids[:1]
     status_url = f"{base}/upload-deletions/{result['graph_batch']}"
-    assert client.get(status_url, headers=admin).json() == {"complete": False}
+    status = client.get(status_url, headers=admin).json()
+    assert status["complete"] is False
+    assert status["status"] == "processing"
+    assert status["postgresql"] == status["neo4j"] == "pending"
+    assert status["dashboard"] == "complete"
     with SessionLocal() as db:
         assert db.get(LogEntry, log_id) is not None and db.get(Alert, alert_id) is not None
         assert db.get(Upload, ids[0]).status == "deleting"
@@ -96,7 +100,12 @@ def test_bulk_delete_preserves_out_of_scope_records_and_retries_graph_cleanup(cl
         graph_sync_worker._process(*graph_sync_worker._claim_jobs(1, deletion_only=True)[0])
         postgres_cleanup_ms = (perf_counter() - cleanup_started) * 1000
     print(f"Delete acceptance: {acceptance_ms:.2f} ms; PostgreSQL chunk cleanup: {postgres_cleanup_ms:.2f} ms (Neo4j failure injected)")
-    assert client.get(status_url, headers=admin).json() == {"complete": False}
+    status = client.get(status_url, headers=admin).json()
+    assert status["complete"] is False
+    # The upload row remains until the durable finalizer has completed, so the
+    # PostgreSQL stage must stay pending even after a chunk has been purged.
+    assert status["postgresql"] == "pending" and status["neo4j"] == "retrying"
+    assert status["dashboard"] == "complete"
     with SessionLocal() as db:
         job = db.get(GraphSyncOutbox, job_id)
         assert job.status == "retry"
@@ -112,7 +121,9 @@ def test_bulk_delete_preserves_out_of_scope_records_and_retries_graph_cleanup(cl
         db.commit()
     with patch.object(graph_sync_worker.graph_sync_service, "delete_projection", return_value=True):
         graph_sync_worker._process(*graph_sync_worker._claim_jobs(1, deletion_only=True)[0])
-    assert client.get(status_url, headers=admin).json() == {"complete": True}
+    status = client.get(status_url, headers=admin).json()
+    assert status["complete"] is True
+    assert status["postgresql"] == status["neo4j"] == status["dashboard"] == "complete"
 
 
 def test_bulk_delete_large_upload_uses_bounded_receipts_and_purges_postgres_on_graph_failure(client):
@@ -157,5 +168,55 @@ def test_bulk_delete_large_upload_uses_bounded_receipts_and_purges_postgres_on_g
         assert db.get(Upload, upload_id) is None
         assert db.query(AuditLog).filter_by(user="large-delete-admin", action="delete_log_uploads").count() == 1
         assert db.query(GraphSyncOutbox).filter_by(deletion_batch=batch, status="retry").count() == receipt_count
-    assert client.get(f"/api/v1/logs/upload-deletions/{batch}", headers=admin).json() == {"complete": False}
+    status = client.get(f"/api/v1/logs/upload-deletions/{batch}", headers=admin).json()
+    assert status["complete"] is False and status["neo4j"] == "retrying"
+    assert status["postgresql"] == status["dashboard"] == "complete"
     print(f"Delete 2,401 logs + 241 alerts: accepted in {acceptance_ms:.2f} ms; PostgreSQL purge {cleanup_ms:.2f} ms (Neo4j unavailable)")
+
+
+def test_upload_operation_status_reports_ingestion_detection_graph_and_scope(client):
+    owner = headers(client, "operation-status-owner", UserRole.user)
+    other = headers(client, "operation-status-other", UserRole.user)
+    with SessionLocal() as db:
+        upload = Upload(username="operation-status-owner", status="processing", filename="status.log")
+        db.add(upload)
+        db.flush()
+        log = LogEntry(upload_id=upload.id, raw_log="failed password", created_at=datetime.utcnow())
+        db.add(log)
+        db.flush()
+        job = GraphSyncOutbox(sync_key=f"status-log:{log.id}", log_id=log.id)
+        db.add(job)
+        db.commit()
+        upload_id, job_id = upload.id, job.id
+
+    path = f"/api/v1/logs/uploads/{upload_id}/operation-status"
+    assert client.get(path, headers=other).status_code == 404
+    status = client.get(path, headers=owner).json()
+    assert status["status"] == "processing"
+    assert {step["label"]: step["status"] for step in status["steps"]} == {
+        "Upload receipt": "complete", "PostgreSQL ingestion": "processing",
+        "Threat detection": "pending", "Neo4j graph synchronization": "pending",
+        "Dashboard synchronization": "pending",
+    }
+
+    with SessionLocal() as db:
+        upload = db.get(Upload, upload_id)
+        upload.status = "completed"
+        upload.logs_parsed = 1
+        upload.alerts_created = 1
+        graph_job = db.get(GraphSyncOutbox, job_id)
+        graph_job.status = "retry"
+        graph_job.last_error = "temporary test failure"
+        db.commit()
+    status = client.get(path, headers=owner).json()
+    assert status["status"] == "warning"
+    assert next(step for step in status["steps"] if step["label"] == "Neo4j graph synchronization")["status"] == "retrying"
+
+    with SessionLocal() as db:
+        graph_job = db.get(GraphSyncOutbox, job_id)
+        graph_job.status = "synced"
+        graph_job.last_error = None
+        db.commit()
+    status = client.get(path, headers=owner).json()
+    assert status["status"] == "success"
+    assert all(step["status"] == "complete" for step in status["steps"])

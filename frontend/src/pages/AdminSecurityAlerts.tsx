@@ -17,6 +17,7 @@ import { api, getErrorMessage } from "@/lib/api";
 import { alertsApi } from "@/api/alertsApi";
 import type { Alert, AlertStatus } from "@/types/alert.types";
 import { TimelineFilter, usePortalTimeline } from "@/context/PortalTimeline";
+import { useOperationNotifications } from "@/context/OperationNotificationContext";
 
 type Source = { ip: string; count: number; severities: Record<string, number>; threats: Record<string, number> };
 type Summary = { total: number; critical: number; high: number; resolved: number; timeline: EvidenceBucket[];
@@ -42,6 +43,7 @@ function ChartAvailability({ empty, error, loading, children, emptyMessage = "No
 
 export default function AdminSecurityAlerts() {
   const timeline = usePortalTimeline("alerts");
+  const operations = useOperationNotifications();
   const [params] = useSearchParams();
   const alertLink = params.get("alert");
   const [page, setPage] = useState(1);
@@ -111,11 +113,15 @@ export default function AdminSecurityAlerts() {
   }, []);
 
   async function updateAlert(alert: Alert, action: "investigate" | AlertStatus) {
+    const operationId = `alert-action:${alert.id}:${action}:${crypto.randomUUID()}`;
+    operations.notify({ id: operationId, title: action === "investigate" ? "AI threat investigation" : "Alert status update",
+      message: action === "investigate" ? "Investigation is processing." : `Updating alert ${alert.id} status.`, status: "processing" });
     setBusy(true); setError("");
     try {
       if (action === "investigate") {
         const result = await alertsApi.investigateAlert(String(alert.id));
         setAdvice({ id: alert.id, analysis: result.analysis });
+        operations.update(operationId, { status: "success", message: "Threat investigation completed." });
         return;
       }
       const updated = await alertsApi.updateAlertStatus(String(alert.id), action);
@@ -127,9 +133,12 @@ export default function AdminSecurityAlerts() {
       invalidateCachedQueries("admin-report:");
       setSelected((current) => current?.id === updated.id ? { ...current, ...updated } : current);
       await Promise.all([workspace.refresh(), monitoring.refresh()]);
+      operations.update(operationId, { status: "success", message: `Alert ${alert.id} updated to ${updated.status.replace(/_/g, " ").toLowerCase()}.` });
     } catch (err) {
       const detail = (err as { response?: { data?: { detail?: string } } }).response?.data?.detail;
-      setError(typeof detail === "string" ? detail : "The alert action could not be completed.");
+      const message = typeof detail === "string" ? detail : "The alert action could not be completed.";
+      setError(message);
+      operations.update(operationId, { status: "failure", message });
     } finally { setBusy(false); }
   }
 

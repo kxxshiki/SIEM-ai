@@ -4,7 +4,7 @@ from hashlib import sha256
 from typing import Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import func, or_
+from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session
 from app.config import settings
 from app.core import ttl_cache
@@ -12,6 +12,7 @@ from app.core.scope import DataScope, get_data_scope, get_timeline_scope, upload
 from app.core.security import require_admin
 from app.api.deps import get_db, get_current_user
 from app.models.alert import Alert
+from app.models.correlation_incident import CorrelationIncident, CorrelationIncidentEvidence
 from app.models.mitre_technique import MitreTechnique
 from app.models.notification import Notification
 from app.models.upload import Upload
@@ -24,7 +25,7 @@ from app.schemas.alert import (
     AlertStatus,
     TimelineAlertListResponse,
 )
-from app.services.ai_investigation import InvestigationResult, investigate
+from app.services.ai_investigation import EvidenceMode, InvestigationResult, investigate
 from app.services import analysis_history, graph_sync_worker, security_evidence
 from app.services.notifications import record_ai_result, record_alert_event
 
@@ -226,15 +227,43 @@ def _scoped_alert(db: Session, alert_id: int, scope: DataScope):
     return query.first()
 
 
-@router.post("/{alert_id}/investigate", response_model=InvestigationResult)
-def investigate_alert(
+@router.get("/{alert_id}/evidence")
+def correlation_evidence(
     alert_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
     scope: DataScope = Depends(get_data_scope),
 ):
+    """Return bounded, authorized source records attached to a correlation incident."""
+    alert = _scoped_alert(db, alert_id, scope)
+    if alert is None:
+        raise HTTPException(404, f"Alert with ID {alert_id} not found")
+    incident = db.scalar(select(CorrelationIncident).where(CorrelationIncident.alert_id == alert_id))
+    if incident is None:
+        return {"incident_id": None, "event_count": 0, "evidence": []}
+    query = select(
+        LogEntry.id, LogEntry.event_type, LogEntry.severity,
+        LogEntry.ip_address, CorrelationIncidentEvidence.event_timestamp,
+    ).join(CorrelationIncidentEvidence, CorrelationIncidentEvidence.log_id == LogEntry.id).where(
+        CorrelationIncidentEvidence.incident_id == incident.id,
+    ).order_by(CorrelationIncidentEvidence.event_timestamp, LogEntry.id).limit(500)
+    if not scope.unrestricted:
+        query = query.where(LogEntry.upload_id.in_(scope.upload_ids))
+    evidence = db.execute(query).mappings().all()
+    return {"incident_id": incident.id, "event_count": len(evidence), "truncated": len(evidence) == 500,
+            "evidence": [dict(row) for row in evidence]}
+
+
+@router.post("/{alert_id}/investigate", response_model=InvestigationResult)
+def investigate_alert(
+    alert_id: int,
+    evidence_mode: EvidenceMode = Query(default="postgres"),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+    scope: DataScope = Depends(get_data_scope),
+):
     account_id = current_user.id
-    result = investigate(db, scope, account_id, alert_id=alert_id)
+    result = investigate(db, scope, account_id, alert_id=alert_id, evidence_mode=evidence_mode)
     if scope.unrestricted and current_user.role in (UserRole.admin, UserRole.analyst):
         analysis_history.record_run(db, account_id, "overview", alert_id, result)
     record_ai_result(db, current_user, "overview", alert_id, result)

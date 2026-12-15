@@ -27,6 +27,7 @@ from app.models.log_entry import LogEntry
 from app.models.upload import Upload
 from app.models.graph_sync_outbox import GraphSyncOutbox
 from app.services import ml_service, rule_engine_service
+from app.services.correlation_incident_service import correlate_batch, INCIDENT_TYPES
 from app.services import graph_sync_worker, investigation_worker
 from app.services.log_parser_service import iter_file_records
 from app.services.normalization_service import normalize
@@ -145,12 +146,15 @@ def reprocess_existing_upload(upload_id: int, actor: str) -> None:
             last_id = batch[-1].id
             rows = [{column.name: getattr(log, column.name) for column in LogEntry.__table__.columns} for log in batch]
             ids = [log.id for log in batch]
-            rule_alerts = rule_engine_service.evaluate_batch(rows, ids, correlation_scope=username, count_thresholds=False)
+            rule_alerts = rule_engine_service.evaluate_batch(rows, ids, correlation_scope=username,
+                                                              count_thresholds=False, include_incident_events=False)
             already_flagged = {alert["log_id"] for alert in rule_alerts}
-            ml_alerts = ml_service.evaluate_batch(rows, ids, skip_ids=already_flagged)
+            correlated_ids = correlate_batch(db, upload_id, rows, ids)
+            incident_event_ids = {log_id for row, log_id in zip(rows, ids) if row.get("event_type") in INCIDENT_TYPES}
+            ml_alerts = ml_service.evaluate_batch(rows, ids, skip_ids=already_flagged | incident_event_ids)
             custom_alerts = rule_engine_service.evaluate_custom_rules(db, rows, ids)
             candidates = rule_alerts + ml_alerts + custom_alerts
-            if not candidates:
+            if not candidates and not correlated_ids:
                 continue
             existing = set(db.execute(select(Alert.log_id, Alert.alert_type, Alert.rule_name)
                                       .where(Alert.log_id.in_(ids))).all())
@@ -168,6 +172,7 @@ def reprocess_existing_upload(upload_id: int, actor: str) -> None:
                     {"sync_key": f"alert:{alert_id}", "log_id": log_id, "alert_id": alert_id}
                     for alert_id, log_id in inserted
                 ])
+            new_alert_ids.extend(correlated_ids)
             db.commit()
         upload = db.scalar(select(Upload).where(Upload.id == upload_id).with_for_update())
         if upload is None:
@@ -357,6 +362,7 @@ def _process_single_upload(
                     normalized_batch,
                     log_ids,
                     correlation_scope=correlation_scope,
+                    include_incident_events=False,
                 )
                 rule_seconds = time.perf_counter() - rule_started
 
@@ -364,13 +370,18 @@ def _process_single_upload(
                     alert["log_id"]
                     for alert in rule_alerts
                 }
+                correlated_ids = correlate_batch(db, upload_id, normalized_batch, log_ids)
+                incident_event_ids = {
+                    log_id for row, log_id in zip(normalized_batch, log_ids)
+                    if row.get("event_type") in INCIDENT_TYPES
+                }
 
                 # ML detection only for logs without a rule-based alert.
                 ml_started = time.perf_counter()
                 ml_alerts = ml_service.evaluate_batch(
                     normalized_batch,
                     log_ids,
-                    skip_ids=already_flagged,
+                    skip_ids=already_flagged | incident_event_ids,
                 )
                 ml_seconds = time.perf_counter() - ml_started
 
@@ -412,6 +423,9 @@ def _process_single_upload(
 
                     alerts_created += len(alert_ids)
                     investigation_ids.extend(alert_ids)
+                if correlated_ids:
+                    alerts_created += len(correlated_ids)
+                    investigation_ids.extend(correlated_ids)
 
             # Persist progress even if every row in this batch failed
             # normalization.

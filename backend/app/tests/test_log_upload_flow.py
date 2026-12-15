@@ -393,7 +393,11 @@ def _verify_live_projection(client, monkeypatch, owner, other, admin):
         if not items:
             break
         graph_sync_worker._process_batch(items)
-    assert client.get(f"/api/v1/logs/upload-deletions/{deleted.json()['graph_batch']}", headers=admin).json() == {"complete": True}
+    deletion_status = client.get(
+        f"/api/v1/logs/upload-deletions/{deleted.json()['graph_batch']}", headers=admin,
+    ).json()
+    assert deletion_status["complete"] is True
+    assert deletion_status["postgresql"] == deletion_status["neo4j"] == deletion_status["dashboard"] == "complete"
     assert graph_client.run_read("MATCH (n) RETURN count(n) AS n") == [{"n": 0}]
 
     payload = [{"timestamp": "2026-12-06T10:00:00Z", "username": "backup", "ip_address": "203.0.113.77",

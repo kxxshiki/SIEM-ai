@@ -12,6 +12,8 @@ import SpamAlertNotice, { useSpamAlerts } from "@/components/SpamAlertNotice";
 import NotificationPopup from "@/components/NotificationPopup";
 import { NotificationProvider, useNotifications } from "@/context/NotificationContext";
 import { PortalTimelineProvider, portalSessionKey } from "@/context/PortalTimeline";
+import { OperationNotificationProvider } from "@/context/OperationNotificationContext";
+import { useOperationNotifications } from "@/context/OperationNotificationContext";
 import { useAuth } from "@/context/AuthContext";
 import { cn } from "@/lib/utils";
 import { portalPreloads, preloadAIAnalysis, preloadReports } from "@/lib/prefetch";
@@ -49,16 +51,20 @@ const STAFF_NAV_ITEMS: NavItem[] = [
 
 export default function AppLayout() {
   const { user } = useAuth();
-  if (user?.role !== "user") return <NotificationProvider key={portalSessionKey()} enabled={user?.role === "admin"}><PortalLayout /></NotificationProvider>;
   const session = portalSessionKey();
   return <PortalTimelineProvider key={session} session={session}>
-    <NotificationProvider key={session} enabled session={session}><PortalLayout /></NotificationProvider>
+    <OperationNotificationProvider key={`operations:${session}`}>
+      <NotificationProvider key={session} enabled={user?.role === "user" || user?.role === "admin"} session={session}>
+        <PortalLayout />
+      </NotificationProvider>
+    </OperationNotificationProvider>
   </PortalTimelineProvider>;
 }
 
 function PortalLayout() {
   const [open, setOpen] = useState(false);
   const { user, logout, showWelcome, dismissWelcome, refreshUser } = useAuth();
+  const operationNotice = useOperationNotifications();
   const { unread, markAll } = useNotifications();
   const navigate = useNavigate();
   const { key: locationKey, pathname } = useLocation();
@@ -248,8 +254,8 @@ function PortalLayout() {
         </div>
       </main>
 
-      {!showWelcome && user?.role === "user" && <NotificationPopup onOpen={() => setOpen(false)} />}
-      {!showWelcome && user?.role === "admin" && spam.unread.length > 0 && (
+      {!showWelcome && !operationNotice.active && user?.role === "user" && <NotificationPopup onOpen={() => setOpen(false)} />}
+      {!showWelcome && !operationNotice.active && user?.role === "admin" && spam.unread.length > 0 && (
         <SpamAlertNotice count={spam.unread.length} onReview={() => {
           const latest = spam.unread[0];
           spam.acknowledge();

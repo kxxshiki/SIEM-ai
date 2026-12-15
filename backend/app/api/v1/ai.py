@@ -14,7 +14,7 @@ from app.db.postgres import get_db
 from app.ml.models.user import User, UserRole
 from app.models.alert import Alert
 from app.services import analysis_history, security_evidence
-from app.services.ai_investigation import Focus, InvestigationResult, investigate, provider_details
+from app.services.ai_investigation import EvidenceMode, Focus, InvestigationResult, investigate, provider_details
 from app.services.notifications import record_ai_result
 
 router = APIRouter(prefix="/ai", tags=["AI"])
@@ -24,6 +24,7 @@ class AnalysisRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     focus: Focus = "overview"
     alert_id: PositiveInt | None = None
+    evidence_mode: EvidenceMode = "postgres"
     timeline: Timeline | None = None
     time_basis: TimeBasis = "upload"
     date_from: date | None = None
@@ -45,7 +46,7 @@ def analyze(payload: AnalysisRequest, user: User = Depends(require_staff), db: S
                                   user, started, session_id, db, payload.time_basis)
              if payload.timeline else get_data_scope(user=user, started=started, db=db))
     account_id = user.id
-    result = investigate(db, scope, account_id, payload.focus, payload.alert_id)
+    result = investigate(db, scope, account_id, payload.focus, payload.alert_id, payload.evidence_mode)
     analysis_history.record_run(db, account_id, payload.focus, payload.alert_id, result)
     return result
 
@@ -100,6 +101,6 @@ def assistant(payload: AnalysisRequest, user: User = Depends(get_current_user), 
         raise HTTPException(403, "The User Portal assistant requires a user account.")
     if payload.focus not in ("overview", "correlation", "mitre"):
         raise HTTPException(422, "This analysis question is available in the staff workspace only.")
-    result = investigate(db, scope, user.id, payload.focus, payload.alert_id)
+    result = investigate(db, scope, user.id, payload.focus, payload.alert_id, payload.evidence_mode)
     record_ai_result(db, user, payload.focus, payload.alert_id, result)
     return result

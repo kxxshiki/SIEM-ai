@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from sqlalchemy import select
 
 from app.models.detection_rule import DetectionRule
+from app.config import settings
 
 from app.core.redis_client import (
     increment_and_get_count,
@@ -53,59 +54,50 @@ SIGNATURE_RULES: Dict[str, Dict[str, Any]] = {
     "spam": {
         "alert_type": "Spam Detected",
         "base_score": 55,
-        "confidence": 0.80,
     },
     "brute_force": {
         "alert_type": "Brute Force Attempt",
         "base_score": 70,
-        "confidence": 0.75,
     },
     "sql_injection": {
         "alert_type": "SQL Injection Attempt",
         "base_score": 80,
-        "confidence": 0.85,
     },
     "port_scan": {
         "alert_type": "Port Scan Detected",
         "base_score": 55,
-        "confidence": 0.70,
     },
     "ddos": {
         "alert_type": "DDoS Activity",
         "base_score": 90,
-        "confidence": 0.80,
     },
     "malware": {
         "alert_type": "Malware Signature",
         "base_score": 95,
-        "confidence": 0.90,
     },
     "unauthorized_access": {
         "alert_type": "Unauthorized Access",
         "base_score": 75,
-        "confidence": 0.75,
     },
     "powershell_activity": {
         "alert_type": "Suspicious PowerShell Activity",
         "base_score": 65,
-        "confidence": 0.70,
     },
     "process_creation": {
         "alert_type": "Suspicious Process Creation",
         "base_score": 60,
-        "confidence": 0.60,
     },
 }
 
 THRESHOLD_RULES: Dict[str, Dict[str, Any]] = {
     "brute_force": {
-        "count": 5,
-        "window_seconds": 300,
+        "count": settings.BRUTE_FORCE_THRESHOLD,
+        "window_seconds": settings.BRUTE_FORCE_WINDOW_SECONDS,
         "escalated_score": 95,
     },
     "port_scan": {
-        "count": 10,
-        "window_seconds": 120,
+        "count": settings.PORT_SCAN_THRESHOLD,
+        "window_seconds": settings.PORT_SCAN_WINDOW_SECONDS,
         "escalated_score": 85,
     },
 }
@@ -134,7 +126,6 @@ def _build_alert(
     log_id: int,
     *,
     base_score: float,
-    confidence: float,
     rule_name: str,
     description: str,
 ) -> Dict[str, Any]:
@@ -158,7 +149,7 @@ def _build_alert(
         "rule_name": rule_name,
         "severity": score_to_severity(base_score),
         "risk_score": float(base_score),
-        "confidence": float(confidence),
+        "confidence": None,
         "ip_address": normalized.get("ip_address"),
         "description": description,
         "mitre_technique_fk": mitre_technique_fk,
@@ -180,18 +171,15 @@ def _evaluate_threshold(
     event_type: str,
     ip: Optional[str],
     count: int,
-) -> Tuple[Optional[float], Optional[float], str, Optional[str]]:
+) -> Tuple[Optional[float], str, Optional[str]]:
     """Return escalation details when a correlation threshold is reached."""
     threshold_rule = THRESHOLD_RULES.get(event_type)
 
     if not threshold_rule or not ip or ip == "0.0.0.0":
-        return None, None, "signature_match", None
+        return None, "signature_match", None
 
     if count < threshold_rule["count"]:
-        return None, None, "signature_match", None
-
-    signature = SIGNATURE_RULES[event_type]
-    confidence = min(signature["confidence"] + 0.15, 0.99)
+        return None, "signature_match", None
 
     description = (
         f"{count} '{event_type}' events from {ip} within "
@@ -201,7 +189,6 @@ def _evaluate_threshold(
 
     return (
         float(threshold_rule["escalated_score"]),
-        confidence,
         "threshold_correlation",
         description,
     )
@@ -220,7 +207,6 @@ def evaluate(
 
     ip = normalized.get("ip_address")
     base_score = float(signature["base_score"])
-    confidence = float(signature["confidence"])
     rule_name = "signature_match"
     description = _make_description(event_type, ip)
 
@@ -236,14 +222,12 @@ def evaluate(
 
         (
             escalated_score,
-            escalated_confidence,
             escalated_rule,
             escalated_description,
         ) = _evaluate_threshold(event_type, ip, count)
 
         if escalated_score is not None:
             base_score = escalated_score
-            confidence = escalated_confidence
             rule_name = escalated_rule
             description = escalated_description or description
 
@@ -251,7 +235,6 @@ def evaluate(
         normalized,
         log_id,
         base_score=base_score,
-        confidence=confidence,
         rule_name=rule_name,
         description=description,
     )
@@ -263,6 +246,7 @@ def evaluate_batch(
     *,
     correlation_scope: str = "system",
     count_thresholds: bool = True,
+    include_incident_events: bool = True,
 ) -> List[Dict[str, Any]]:
     """
     Evaluate normalized logs in a batch.
@@ -294,6 +278,9 @@ def evaluate_batch(
         signature = _match_signature(row)
 
         if signature is None:
+            continue
+
+        if not include_incident_events and event_type in THRESHOLD_RULES:
             continue
 
         ip = row.get("ip_address")
@@ -356,7 +343,6 @@ def evaluate_batch(
         ip = row.get("ip_address")
 
         base_score = float(signature["base_score"])
-        confidence = float(signature["confidence"])
         rule_name = "signature_match"
         description = _make_description(event_type, ip)
 
@@ -367,14 +353,12 @@ def evaluate_batch(
 
             (
                 escalated_score,
-                escalated_confidence,
                 escalated_rule,
                 escalated_description,
             ) = _evaluate_threshold(event_type, ip, count)
 
             if escalated_score is not None:
                 base_score = escalated_score
-                confidence = escalated_confidence
                 rule_name = escalated_rule
                 description = escalated_description or description
 
@@ -383,7 +367,6 @@ def evaluate_batch(
                 row,
                 log_id,
                 base_score=base_score,
-                confidence=confidence,
                 rule_name=rule_name,
                 description=description,
             )

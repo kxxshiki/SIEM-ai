@@ -53,6 +53,7 @@ from app.models.log_entry import LogEntry
 from app.models.alert import Alert
 from app.models.mitre_technique import MitreTechnique
 from app.models.graph_sync_outbox import GraphSyncOutbox
+from app.models.correlation_incident import CorrelationIncident, CorrelationIncidentEvidence
 
 from app.api.v1 import auth, logs, alerts, ml, mitre, graph, oauth, dashboard
 from app.core.security import get_password_hash

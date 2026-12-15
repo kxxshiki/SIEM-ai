@@ -41,7 +41,7 @@ export interface Alert {
   rule_name: string;
   severity: string; // critical | high | medium | low
   risk_score: number;
-  confidence: number; // detection-time confidence, 0-1
+  confidence: number | null; // calibrated model probability when available; null for rules
   ip_address: string | null;
   description: string | null;
   status: string; // NEW | UNDER_INVESTIGATION | CONFIRMED_THREAT | FALSE_POSITIVE | RESOLVED

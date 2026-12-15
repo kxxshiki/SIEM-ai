@@ -14,6 +14,7 @@ import UploadTransferList from "./UploadTransferList";
 import DuplicateFilesDialog from "./DuplicateFilesDialog";
 import { resolveDuplicateUploads } from "@/lib/uploadQueue";
 import { portalSessionKey, TimelineFilter, usePortalTimeline } from "@/context/PortalTimeline";
+import { useOperationNotifications } from "@/context/OperationNotificationContext";
 
 const PAGE_SIZE = 50;
 const FIELD = "h-9 rounded-md border border-border bg-card px-3 text-sm text-foreground";
@@ -42,6 +43,7 @@ function escapeCsv(value: unknown) {
 }
 
 export default function AdminLogManagement() {
+  const operations = useOperationNotifications();
   const currentSession = portalSessionKey();
   const timeline = usePortalTimeline("logs");
   const fileRef = useRef<HTMLInputElement>(null);
@@ -50,7 +52,6 @@ export default function AdminLogManagement() {
   const transfers = useUploadQueue();
   const uploading = transfers.some((item) => item.state === "uploading" || item.state === "queued");
   const latestReceipt = transfers.filter((item) => item.result?.upload_id).at(-1)?.id;
-  const [activityMessage, setActivityMessage] = useState("");
   const [error, setError] = useState("");
   const [revision, setRevision] = useState(0);
   const [search, setSearch] = useState("");
@@ -64,8 +65,6 @@ export default function AdminLogManagement() {
   const [page, setPage] = useState(1);
   const [selectedLog, setSelectedLog] = useState<LogEntry | null>(null);
   const [deletingId, setDeletingId] = useState<number | "all" | null>(null);
-  const [graphBatches, setGraphBatches] = useState<string[]>([]);
-  const [graphCleanupObserved, setGraphCleanupObserved] = useState(false);
   const [bulkConfirm, setBulkConfirm] = useState(false);
   const [exporting, setExporting] = useState(false);
   const deleteInFlight = useRef(false);
@@ -130,33 +129,6 @@ export default function AdminLogManagement() {
     }
     hadActiveUploads.current = active;
   }, [uploadsQuery.data]);
-
-  useEffect(() => {
-    if (!graphBatches.length) return;
-    let cancelled = false;
-    let timer: number;
-    let retryDelay = 100;
-    async function check() {
-      const statuses = await Promise.allSettled(graphBatches.map((batch) =>
-        api.get<{ complete: boolean }>(`/logs/upload-deletions/${batch}`),
-      ));
-      if (cancelled) return;
-      const pending = graphBatches.filter((_, index) => {
-        const result = statuses[index];
-        return result.status !== "fulfilled" || !result.value.data.complete;
-      });
-      if (pending.length !== graphBatches.length) {
-        const finished = new Set(graphBatches.filter((batch) => !pending.includes(batch)));
-        setGraphBatches((current) => current.filter((batch) => !finished.has(batch)));
-        setGraphCleanupObserved(true);
-      } else {
-        timer = window.setTimeout(check, retryDelay);
-        retryDelay = Math.min(retryDelay * 2, 2000);
-      }
-    }
-    void check();
-    return () => { cancelled = true; window.clearTimeout(timer); };
-  }, [graphBatches]);
 
   const sources = optionQuery.data?.sources ?? [];
   const eventTypes = optionQuery.data?.event_types ?? [];
@@ -225,8 +197,12 @@ export default function AdminLogManagement() {
     deleteInFlight.current = true;
     setDeletingId(item?.id ?? "all");
     setError("");
-    setActivityMessage("Deleting uploads and related records...");
     setBulkConfirm(false);
+    const operationId = item ? `admin-delete-upload:${item.id}` : `admin-delete-all:${crypto.randomUUID()}`;
+    operations.notify({ id: operationId, title: item ? "Deleting uploaded log" : "Deleting uploaded logs",
+      message: "Deletion is being accepted; records will be hidden while cleanup runs.", status: "processing",
+      steps: [{ label: "PostgreSQL cleanup", status: "pending" }, { label: "Neo4j graph cleanup", status: "pending" },
+        { label: "Dashboard synchronization", status: "pending" }] });
     try {
       const { data } = item
         ? await api.delete<DeletionReceipt>(`/logs/uploads/${item.id}`, { params: { receipt: true } })
@@ -244,16 +220,15 @@ export default function AdminLogManagement() {
         setPage(1);
         refresh();
       }
-      if (data.graph_batch) {
-        setGraphCleanupObserved(false);
-        setGraphBatches((current) => [...current, data.graph_batch!]);
-        setActivityMessage(`Deletion accepted. Records are hidden while PostgreSQL and graph cleanup runs for ${ids.size} upload(s).`);
-      } else {
-        setActivityMessage(ids.size ? `Deletion completed for ${ids.size} upload(s).` : "No completed or failed uploads matched this time range.");
-      }
+      if (data.graph_batch) operations.update(operationId, { monitorPath: `/logs/upload-deletions/${data.graph_batch}`,
+        message: `Deletion accepted for ${ids.size} upload(s); cleanup continues in the background.` });
+      else operations.update(operationId, { status: "success", message: ids.size ? `Deletion completed for ${ids.size} upload(s).` : "No uploads matched the selected time range.",
+        steps: [{ label: "PostgreSQL cleanup", status: "complete" }, { label: "Neo4j graph cleanup", status: "complete" },
+          { label: "Dashboard synchronization", status: "complete" }] });
     } catch (err) {
-      setActivityMessage("");
-      setError(getErrorMessage(err, "Could not delete the uploads."));
+      const message = getErrorMessage(err, "Could not delete the uploads.");
+      setError(message);
+      operations.update(operationId, { status: "failure", message, monitorPath: undefined });
     } finally {
       deleteInFlight.current = false;
       setDeletingId(null);
@@ -269,7 +244,6 @@ export default function AdminLogManagement() {
   const copyLog = async (row: LogEntry) => {
     try {
       await navigator.clipboard.writeText(row.raw_log || JSON.stringify(row));
-      setActivityMessage(`Log ${row.id} copied.`);
     } catch {
       setError("Clipboard access is unavailable in this browser.");
     }
@@ -303,10 +277,6 @@ export default function AdminLogManagement() {
       </header>
 
       {Boolean(error || loadError) && <p role="alert" className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-sm text-rose-300">{error || getErrorMessage(loadError, "Could not load log management data.")}</p>}
-      {(activityMessage || graphBatches.length > 0) && <p role="status" className="rounded-lg border border-primary/30 bg-primary/10 px-3 py-2 text-sm text-foreground">
-        {activityMessage}{graphBatches.length > 0 ? " Neo4j cleanup is pending or retrying." :
-          graphCleanupObserved && deletingId === null ? " Database visibility and Neo4j projection cleanup completed." : ""}
-      </p>}
       <UploadTransferList transfers={transfers} history={uploads} />
 
       <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4" aria-label="Log ingestion summary">

@@ -73,21 +73,32 @@ def _normalize_confidence(value: Any) -> float:
 
 
 def _has_detection_context(row: Dict[str, Any]) -> bool:
-    event_type = row.get("event_type") or "general"
+    event_type = str(row.get("event_type") or "general").strip().lower().replace("_", " ").replace("-", " ")
     raw_log = row.get("raw_log", "")
-    # An unclassified record supplies the model with severity, time, and
-    # length. Require network context and a source signal before alerting.
-    if event_type == "general":
-        if not (row.get("src_ip") and row.get("dst_ip")):
-            return False
+    # Generic and descriptive network event types are not threat labels.
+    # A network record needs a concrete high-severity or denied signal before
+    # an anomaly score can create an alert.
+    generic_network_types = {
+        "general", "general network traffic", "connection", "network",
+        "tcp network traffic", "udp network traffic", "remote access traffic",
+        "file sharing traffic", "database traffic", "web authentication traffic",
+    }
+    if event_type in generic_network_types:
         action = str(row.get("action") or row.get("outcome") or "").lower()
-        return row.get("severity") in {"high", "critical"} or action in {"blocked", "denied", "rejected"}
-    if event_type in EXECUTION_AUDIT_TYPES:
+        network_context = bool(row.get("src_ip") and row.get("dst_ip"))
+        return network_context and (
+            str(row.get("severity") or "").lower() in {"high", "critical"}
+            or action in {"blocked", "denied", "rejected"}
+        )
+    if event_type.replace(" ", "_") in EXECUTION_AUDIT_TYPES:
         return has_suspicious_execution(raw_log)
     return not (
-        event_type == "login_success"
+        event_type.replace(" ", "_") == "login_success"
         and row.get("severity") in {"low", "info"}
         and classify_event_type(raw_log) == "login_success"
+    ) and (
+        event_type.replace(" ", "_") in {"brute_force", "sql_injection", "port_scan", "ddos", "malware", "unauthorized_access"}
+        or str(row.get("severity") or "").lower() in {"high", "critical"}
     )
 
 

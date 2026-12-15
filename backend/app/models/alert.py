@@ -60,7 +60,8 @@ class Alert(Base):
 
     # Detection Scores
     risk_score = Column(Float, nullable=False, default=0.0)
-    confidence = Column(Float, nullable=False, default=0.5)
+    # Nullable for detections without a calibrated classifier confidence.
+    confidence = Column(Float, nullable=True, default=None)
 
     # Source Information
     ip_address = Column(String(100), nullable=True, index=True)

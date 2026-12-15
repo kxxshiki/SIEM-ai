@@ -597,7 +597,7 @@ export default function Alerts() {
                     Confidence
                   </span>
                   <span className="font-mono text-sm text-foreground">
-                    {selectedAlert.confidence}
+                    {selectedAlert.confidence == null ? "Not calibrated" : `${(selectedAlert.confidence * 100).toFixed(1)}%`}
                   </span>
                 </div>
                 <div>

@@ -113,6 +113,12 @@ class Settings(BaseSettings):
     # Dashboard summary cache duration, in seconds
     SUMMARY_CACHE_SECONDS: int = 30
 
+    # Correlation thresholds operate on event timestamps and account/session scope.
+    BRUTE_FORCE_THRESHOLD: int = Field(default=5, ge=2)
+    BRUTE_FORCE_WINDOW_SECONDS: int = Field(default=300, ge=1)
+    PORT_SCAN_THRESHOLD: int = Field(default=10, ge=2)
+    PORT_SCAN_WINDOW_SECONDS: int = Field(default=120, ge=1)
+
     AI_PROVIDER: Literal["gemini", "ollama"] = "gemini"
     GEMINI_API_KEY: SecretStr = SecretStr("")
     GEMINI_MODEL: str = Field(default="gemini-3.5-flash-lite", pattern=r"^gemini-[a-z0-9][a-z0-9.-]*-flash(?:-lite)?(?:-[a-z0-9][a-z0-9.-]*)?$")

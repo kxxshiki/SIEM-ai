@@ -16,6 +16,7 @@ import { formatDateTime } from "@/lib/utils";
 import { invalidateCachedQueries, useCachedQuery } from "@/lib/queryCache";
 import { api, getErrorMessage } from "@/lib/api";
 import { TimelineFilter, usePortalTimeline } from "@/context/PortalTimeline";
+import { useOperationNotifications } from "@/context/OperationNotificationContext";
 import type { Alert } from "@/types/alert.types";
 
 type Workspace = { alerts: Alert[]; summary?: { reviewed: number; risky: number; open: number;
@@ -47,6 +48,8 @@ type AnalysisResult = {
   execution_time_seconds: number;
   cached: boolean;
   evidence_count?: number;
+  evidence_mode?: "postgres" | "postgres_graph";
+  graph_context_status?: string;
 };
 type HistoryItem = { id: string; label: string; alertId?: number; date: string; status: string; result: AnalysisResult };
 const EMPTY_ALERTS: Alert[] = [];
@@ -60,9 +63,11 @@ const severityTone = (severity?: string) => {
 export default function AIAnalysis({ userPortal = false }: { userPortal?: boolean }) {
 
   const timelineScope = usePortalTimeline("ai");
+  const operations = useOperationNotifications();
 
   const [selectedId, setSelectedId] = useState<number | "">("");
   const [focus, setFocus] = useState("overview");
+  const [evidenceMode, setEvidenceMode] = useState<"postgres" | "postgres_graph">("postgres");
   const [mode, setMode] = useState<"auto" | "manual">("auto");
   const [result, setResult] = useState<AnalysisResult | null>(null);
   const [history, setHistory] = useState<HistoryItem[]>([]);
@@ -125,16 +130,20 @@ export default function AIAnalysis({ userPortal = false }: { userPortal?: boolea
 
   async function analyze() {
     if (mode === "manual" && !selected) { setError("Select a security alert for manual analysis."); return; }
+    const operationId = `analysis:${crypto.randomUUID()}`;
     setAnalyzing(true);
     setError("");
     setResult(null);
+    operations.notify({ id: operationId, title: "AI analysis", message: "Analyzing the selected security evidence.", status: "processing" });
     try {
       const response = await api.post<AnalysisResult>(userPortal ? "/ai/assistant" : "/ai/analyze", {
         focus,
+        evidence_mode: evidenceMode,
         alert_id: mode === "manual" ? selected?.id : undefined,
         ...(!userPortal ? timelineScope.selection : {}),
       });
       setResult(response.data);
+      operations.update(operationId, { status: "success", message: "AI analysis completed successfully." });
       if (userPortal) {
         setHistory((items) => [{ id: String(Date.now()), label: "Evidence review", alertId: mode === "manual" ? selected?.id : undefined,
           date: new Date().toLocaleString(), status: "Completed", result: response.data }, ...items].slice(0, 8));
@@ -145,6 +154,7 @@ export default function AIAnalysis({ userPortal = false }: { userPortal?: boolea
       }
     } catch (err) {
       const message = getErrorMessage(err, "Unable to complete AI analysis.");
+      operations.update(operationId, { status: "failure", message });
       setError(message);
       if (userPortal) setHistory((items) => [{ id: String(Date.now()), label: "Evidence review", alertId: mode === "manual" ? selected?.id : undefined, date: new Date().toLocaleString(), status: "Failed" as const, result: { success: false, model: "—", analysis: message, execution_time_seconds: 0, cached: false } }, ...items].slice(0, 8));
     } finally {
@@ -185,6 +195,12 @@ export default function AIAnalysis({ userPortal = false }: { userPortal?: boolea
         <article className={`${panel} p-4`}>
           <div className="mb-3 flex items-center justify-between gap-2"><div><h2 className="font-semibold">Threat Analysis</h2><p className="text-xs text-muted-foreground">Choose evidence and run an AI investigation</p></div><Sparkles size={18} className="text-amber-300" /></div>
           <div className="grid gap-3 sm:grid-cols-2">
+            <label className="text-xs font-medium text-muted-foreground">Evidence source
+              <select value={evidenceMode} onChange={(event) => setEvidenceMode(event.target.value as "postgres" | "postgres_graph")} className="mt-1.5 w-full rounded-lg border border-border bg-card px-3 py-2.5 text-sm text-foreground outline-none focus:border-sky-500">
+                <option value="postgres">PostgreSQL evidence only</option>
+                <option value="postgres_graph">PostgreSQL plus verified graph context</option>
+              </select>
+            </label>
             <label className="text-xs font-medium text-muted-foreground">Analysis mode
               <select value={mode} onChange={(event) => setMode(event.target.value as "auto" | "manual")} className="mt-1.5 w-full rounded-lg border border-border bg-card px-3 py-2.5 text-sm text-foreground outline-none focus:border-sky-500">
                 <option value="auto">Automatic · review recent events</option><option value="manual">Manual · analyze selected alert</option>
@@ -214,7 +230,7 @@ export default function AIAnalysis({ userPortal = false }: { userPortal?: boolea
         <article className={`${panel} p-4`}>
           <div className="mb-3 flex items-center justify-between"><div><h2 className="font-semibold">AI-Generated Insights</h2><p className="text-xs text-muted-foreground">Analysis output from your configured model</p></div><Zap size={18} className="text-sky-300" /></div>
           {result ? <div aria-live="polite" className="space-y-3">
-            <div className="flex flex-wrap items-center gap-2 text-xs"><span className="rounded-full bg-emerald-500/10 px-2.5 py-1 font-medium text-emerald-300">{result.success ? result.evidence_count === 0 ? "No matching evidence" : "Analysis complete" : "Analysis returned an issue"}</span><span className="text-muted-foreground">{result.model} · {result.execution_time_seconds.toFixed(1)}s{result.cached ? " · cached" : ""}</span></div>
+            <div className="flex flex-wrap items-center gap-2 text-xs"><span className="rounded-full bg-emerald-500/10 px-2.5 py-1 font-medium text-emerald-300">{result.success ? result.evidence_count === 0 ? "No matching evidence" : "Analysis complete" : "Analysis returned an issue"}</span><span className="text-muted-foreground">{result.model} · {result.execution_time_seconds.toFixed(1)}s{result.cached ? " · cached" : ""}</span>{result.evidence_mode === "postgres_graph" && <span className="text-muted-foreground">Graph context: {result.graph_context_status || "unknown"}</span>}</div>
             <div className="max-h-56 overflow-y-auto whitespace-pre-wrap rounded-lg border border-border bg-card p-3 text-sm leading-6 text-foreground">{result.analysis}</div>
           </div> : <div className="flex min-h-36 flex-col items-center justify-center rounded-lg border border-dashed border-border bg-card px-5 text-center">
             <BrainCircuit size={24} className="mb-2 text-muted-foreground" /><p className="text-sm font-medium text-muted-foreground">Your investigation findings will appear here</p><p className="mt-1 max-w-sm text-xs leading-5 text-muted-foreground">Run an analysis to get a summary of the evidence, and suggested review steps.</p>
@@ -248,7 +264,7 @@ export default function AIAnalysis({ userPortal = false }: { userPortal?: boolea
             <div className="rounded-lg border border-border bg-card p-3">
               <div className="flex flex-wrap items-center justify-between gap-2"><p className="text-sm font-semibold">{selected.rule_name || selected.alert_type}</p><span className={`rounded px-2 py-1 text-[10px] font-bold ${severityTone(selected.severity)}`}>{selected.severity}</span></div>
               <p className="mt-2 text-sm leading-5 text-muted-foreground">{selected.description || "No description was supplied with this alert."}</p>
-              <div className="mt-3 grid grid-cols-2 gap-3 text-xs"><div><p className="text-muted-foreground">Risk score</p><p className="mt-1 font-medium text-foreground">{selected.risk_score ?? "—"}</p></div><div><p className="text-muted-foreground">Confidence</p><p className="mt-1 font-medium text-foreground">{selected.confidence_score ?? selected.confidence ?? "—"}{selected.confidence_score || selected.confidence ? "%" : ""}</p></div><div><p className="text-muted-foreground">Source IP</p><p className="mt-1 font-medium text-foreground">{selected.ip_address || "—"}</p></div><div><p className="text-muted-foreground">MITRE technique</p><p className="mt-1 font-medium text-foreground">{selected.mitre_technique_id ? `${selected.mitre_technique_id} · ${selected.mitre_technique_name || "Technique"}` : "Not mapped"}</p></div></div>
+              <div className="mt-3 grid grid-cols-2 gap-3 text-xs"><div><p className="text-muted-foreground">Risk score</p><p className="mt-1 font-medium text-foreground">{selected.risk_score ?? "—"}</p></div><div><p className="text-muted-foreground">Model confidence</p><p className="mt-1 font-medium text-foreground">{selected.confidence == null ? "Not calibrated" : `${(selected.confidence * 100).toFixed(1)}%`}</p></div><div><p className="text-muted-foreground">Assessment score (heuristic)</p><p className="mt-1 font-medium text-foreground">{selected.confidence_score == null ? "—" : `${selected.confidence_score}%`}</p></div><div><p className="text-muted-foreground">Source IP</p><p className="mt-1 font-medium text-foreground">{selected.ip_address || "—"}</p></div><div><p className="text-muted-foreground">MITRE technique</p><p className="mt-1 font-medium text-foreground">{selected.mitre_technique_id ? `${selected.mitre_technique_id} · ${selected.mitre_technique_name || "Technique"}` : "Not mapped"}</p></div></div>
             </div>
             <div><h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">Recommended next steps</h3><p className="rounded-lg border border-border bg-card p-3 text-sm leading-5 text-muted-foreground">{selected.recommended_action || "Review the source and affected assets, validate this activity with the system owner, and contain the event if it is confirmed malicious."}</p></div>
           </div> : <div className="rounded-lg border border-dashed border-border bg-card p-5 text-center text-sm text-muted-foreground">Select an alert to view its evidence summary.</div>}

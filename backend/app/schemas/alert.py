@@ -32,7 +32,7 @@ class AlertOut(BaseModel):
     rule_name: str
     severity: str
     risk_score: float
-    confidence: float
+    confidence: Optional[float] = None
 
     # Source Information
     ip_address: Optional[str] = None

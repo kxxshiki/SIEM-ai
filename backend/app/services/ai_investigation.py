@@ -24,6 +24,7 @@ from app.core.scope import DataScope
 from app.models.alert import Alert
 from app.models.log_entry import LogEntry
 from app.models.mitre_technique import MitreTechnique
+from app.graph import graph_client
 
 Focus = Literal["overview", "correlation", "mitre", "critical", "recurring", "suspicious_ips", "brute_force",
                 "risk", "spam", "historical", "false_positives", "remediation", "incident_summary"]
@@ -35,6 +36,7 @@ FOCUS_LABELS = {
     "remediation": "Recorded remediation", "incident_summary": "Incident evidence",
 }
 Step = Literal["review_source", "compare_related", "review_mapping"]
+EvidenceMode = Literal["postgres", "postgres_graph"]
 STEPS = {
     "review_source": "Review the source event and verify its context before drawing a conclusion.",
     "compare_related": "Compare events sharing a source indicator within the selected time window.",
@@ -63,6 +65,7 @@ class Signal(BaseModel):
     reference: int
     correlated: bool
     mapped: bool
+    graph_verified: bool = False
 
 
 class Outbound(BaseModel):
@@ -81,6 +84,7 @@ class Evidence:
     status: str | None = None
     risk: float | None = None
     remediation: str | None = None
+    graph_correlated: bool = False
 
 
 class InvestigationResult(BaseModel):
@@ -91,6 +95,8 @@ class InvestigationResult(BaseModel):
     execution_time_seconds: float
     cached: bool = False
     evidence_count: int
+    evidence_mode: EvidenceMode = "postgres"
+    graph_context_status: str = "not_requested"
 
 
 class Workflow(TypedDict, total=False):
@@ -98,6 +104,7 @@ class Workflow(TypedDict, total=False):
     scope: DataScope
     alert_id: int | None
     focus: Focus
+    evidence_mode: EvidenceMode
     account_id: int
     evidence: list[Evidence]
     outbound: Outbound
@@ -177,7 +184,7 @@ def _retrieve(state: Workflow) -> dict:
                                                                       anchor.created_at + timedelta(hours=24)))
                                        .order_by(LogEntry.id.desc()).limit(MAX_EVENTS - 1)).all())
     if not evidence:
-        return {"evidence": []}
+        return {"evidence": [], "graph_context_status": "no_postgres_evidence"}
     mappings = select(Alert.id, Alert.log_id, MitreTechnique.technique_id, Alert.severity, Alert.status,
                       Alert.risk_score, Alert.recommended_action).outerjoin(
         MitreTechnique, Alert.mitre_technique_fk == MitreTechnique.id,
@@ -208,14 +215,83 @@ def _retrieve(state: Workflow) -> dict:
                                item.status if item and scope.unrestricted else None,
                                item.risk_score if item and scope.unrestricted else None,
                                item.recommended_action if item and focus == "remediation" else None))
-    return {"evidence": result}
+    graph_status = "not_requested"
+    if state["evidence_mode"] == "postgres_graph":
+        result, graph_status = _verify_graph_context(db, result)
+    return {"evidence": result, "graph_context_status": graph_status}
+
+
+_GRAPH_CONTEXT_QUERY = """
+MATCH (seed:Event)-[seed_rel]-(entity)
+WHERE seed.log_id IN $log_ids
+  AND type(seed_rel) IN $relationships
+  AND any(label IN labels(entity) WHERE label IN $entity_labels)
+MATCH (entity)-[other_rel]-(other:Event)
+WHERE other.log_id IN $log_ids AND other.log_id <> seed.log_id
+  AND type(other_rel) IN $relationships
+RETURN seed.log_id AS seed_id, other.log_id AS other_id,
+       labels(entity) AS entity_labels,
+       type(seed_rel) AS seed_relationship,
+       type(other_rel) AS other_relationship
+LIMIT 64
+"""
+
+
+def _verify_graph_context(db: Session, evidence: list[Evidence]) -> tuple[list[Evidence], str]:
+    """Use only bounded graph edges whose endpoints and indicators match PostgreSQL."""
+    log_ids = [item.log_id for item in evidence]
+    if not log_ids:
+        return evidence, "no_postgres_evidence"
+    # Release the relational connection while Neo4j is queried.
+    db.rollback()
+    relationships = graph_client.run_read(_GRAPH_CONTEXT_QUERY, {
+        "log_ids": log_ids,
+        "relationships": ["GENERATED", "PERFORMED", "INVOLVED_IN"],
+        "entity_labels": ["IP", "User", "Device"],
+    })
+    if relationships is None:
+        return evidence, "unavailable"
+    if not relationships:
+        return evidence, "no_graph_relationships"
+
+    rows = db.execute(select(
+        LogEntry.id, LogEntry.ip_address, LogEntry.username, LogEntry.device,
+        func.coalesce(LogEntry.timestamp, LogEntry.created_at).label("event_time"),
+    ).where(LogEntry.id.in_(log_ids))).all()
+    postgres = {row.id: row for row in rows}
+    pairs = set()
+    saw_unverified = False
+    for rel in relationships:
+        left, right = postgres.get(rel.get("seed_id")), postgres.get(rel.get("other_id"))
+        if left is None or right is None:
+            saw_unverified = True
+            continue
+        if left.event_time and right.event_time and abs(left.event_time - right.event_time) > timedelta(hours=24):
+            saw_unverified = True
+            continue
+        labels = set(rel.get("entity_labels") or ())
+        rel_types = {rel.get("seed_relationship"), rel.get("other_relationship")}
+        valid = (
+            "IP" in labels and "GENERATED" in rel_types and left.ip_address and left.ip_address == right.ip_address
+            or "User" in labels and "PERFORMED" in rel_types and left.username and left.username == right.username
+            or "Device" in labels and "INVOLVED_IN" in rel_types and left.device and left.device == right.device
+        )
+        if valid:
+            pairs.add((left.id, right.id))
+        else:
+            saw_unverified = True
+    matched_ids = {item for pair in pairs for item in pair}
+    result = [Evidence(**{**item.__dict__, "graph_correlated": item.log_id in matched_ids}) for item in evidence]
+    status = "verified" if pairs else ("stale_or_unverified" if saw_unverified else "no_verified_relationships")
+    return result, status
 
 
 def _sanitize(state: Workflow) -> dict:
     # Release the read transaction before making any network request.
     state["db"].rollback()
     return {"outbound": Outbound(focus=state["focus"], signals=[
-        Signal(reference=index, correlated=row.correlated, mapped=bool(row.technique))
+        Signal(reference=index, correlated=row.correlated or row.graph_correlated,
+               mapped=bool(row.technique), graph_verified=row.graph_correlated)
         for index, row in enumerate(state["evidence"], 1)
     ])}
 
@@ -223,7 +299,8 @@ def _sanitize(state: Workflow) -> dict:
 PROMPT = PromptTemplate.from_template(
     "Select up to three review steps for these abstract SIEM signals. Return JSON only, "
     'with a recommendations array containing objects with step and references. '
-    "Steps: review_source, compare_related (correlated signals only), review_mapping (mapped signals only). "
+        "Steps: review_source, compare_related (correlated signals only), review_mapping (mapped signals only). "
+        "A graph_verified signal was checked against PostgreSQL and may be compared."
     "References must be numeric signal references. No prose, verdicts, severity changes or actions.\n{signals}"
 )
 _provider_lock = threading.Lock()
@@ -312,7 +389,7 @@ def _analyze(state: Workflow) -> dict:
         return {"answer": None, "cached": False}
     provider = settings.AI_PROVIDER
     model = settings.GEMINI_MODEL if provider == "gemini" else settings.OLLAMA_MODEL
-    digest = hashlib.sha256(repr((provider, model, state["account_id"], state["scope"].key,
+    digest = hashlib.sha256(repr((provider, model, state["evidence_mode"], state.get("graph_context_status"), state["account_id"], state["scope"].key,
                                   state["evidence"], outbound.model_dump_json())).encode()).hexdigest()
     from_cache = True
 
@@ -367,7 +444,8 @@ def _publish(state: Workflow) -> dict:
                  for index, row in enumerate(evidence, 1)]
         guidance = [f"{STEPS[item.step]} ({', '.join(f'E{number}' for number in item.references)})"
                     for item in answer.recommendations]
-        summary = f"{FOCUS_LABELS[state['focus']]}\nPostgreSQL evidence\n" + "\n".join(lines)
+        evidence_label = "PostgreSQL evidence plus verified graph context" if state["evidence_mode"] == "postgres_graph" else "PostgreSQL evidence"
+        summary = f"{FOCUS_LABELS[state['focus']]}\n{evidence_label}\n" + "\n".join(lines)
         mitigations = [f"E{index} · {row.remediation}" for index, row in enumerate(evidence, 1) if row.remediation]
         if mitigations:
             summary += "\n\nRecorded remediation\n" + "\n".join(mitigations)
@@ -377,6 +455,8 @@ def _publish(state: Workflow) -> dict:
         summary += f"\n\nCompared up to {RECENT_ALERT_LIMIT:,} of the latest authorized alerts."
     return {"result": InvestigationResult(provider=provider, model=model, analysis=summary,
                                            evidence_count=len(evidence), cached=state["cached"],
+                                           evidence_mode=state["evidence_mode"],
+                                           graph_context_status=state.get("graph_context_status", "not_requested"),
                                            execution_time_seconds=round(monotonic() - state["started"], 3))}
 
 
@@ -395,8 +475,9 @@ _graph = _workflow.compile()
 
 
 def investigate(db: Session, scope: DataScope, account_id: int, focus: Focus = "overview",
-                alert_id: int | None = None) -> InvestigationResult:
+                alert_id: int | None = None, evidence_mode: EvidenceMode = "postgres") -> InvestigationResult:
     # Disable traces even if a developer has enabled LangSmith in their shell.
     with tracing_context(enabled=False):
         return _graph.invoke({"db": db, "scope": scope, "account_id": account_id, "focus": focus,
-                              "alert_id": alert_id, "started": monotonic()})["result"]
+                              "alert_id": alert_id, "evidence_mode": evidence_mode,
+                              "started": monotonic()})["result"]

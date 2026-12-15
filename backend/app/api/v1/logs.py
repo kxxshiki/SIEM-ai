@@ -44,6 +44,7 @@ from app.services.log_parser_service import parse_file_content
 from app.services.log_processing_service import MAX_FILES_PER_BATCH
 from app.services.normalization_service import normalize
 from app.services import rule_engine_service, ml_service, upload_worker, graph_sync_worker, log_processing_service
+from app.services.correlation_incident_service import correlate_batch, INCIDENT_TYPES
 from app.services.notifications import register_batch
 from app.services.alert_investigation_service import investigate_alerts_batch
 
@@ -100,16 +101,23 @@ def _process_normalized_events(
                 for log_id in log_ids
             ])
 
-            rule_alerts = rule_engine_service.evaluate_batch(event_batch, log_ids, correlation_scope=owner)
+            rule_alerts = rule_engine_service.evaluate_batch(
+                event_batch, log_ids, correlation_scope=owner, include_incident_events=False,
+            )
             already_flagged = {
                 alert["log_id"]
                 for alert in rule_alerts
                 if "log_id" in alert
             }
+            correlated_ids = correlate_batch(db, upload_id, event_batch, log_ids)
+            incident_event_ids = {
+                log_id for event, log_id in zip(event_batch, log_ids)
+                if event.get("event_type") in INCIDENT_TYPES
+            }
             ml_alerts = ml_service.evaluate_batch(
                 event_batch,
                 log_ids,
-                skip_ids=already_flagged,
+                skip_ids=already_flagged | incident_event_ids,
             )
 
             custom_alerts = rule_engine_service.evaluate_custom_rules(db, event_batch, log_ids)
@@ -117,14 +125,14 @@ def _process_normalized_events(
                 {**alert, "upload_id": upload_id}
                 for alert in rule_alerts + ml_alerts + custom_alerts
             ]
-            new_alert_ids = []
+            new_alert_ids = list(correlated_ids)
             if all_alerts:
                 result = db.execute(
                     insert(Alert).returning(Alert.id, Alert.log_id),
                     all_alerts,
                 )
                 alert_rows = list(result)
-                new_alert_ids = [row[0] for row in alert_rows]
+                new_alert_ids.extend(row[0] for row in alert_rows)
                 db.add_all([
                     GraphSyncOutbox(sync_key=f"alert:{alert_id}", log_id=log_id, alert_id=alert_id)
                     for alert_id, log_id in alert_rows
@@ -728,6 +736,63 @@ def list_uploads(
     return query.order_by(Upload.created_at.desc(), Upload.id.desc()).limit(limit).all()
 
 
+@router.get("/uploads/{upload_id}/operation-status")
+def upload_operation_status(
+    upload_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Return authoritative ingestion, detection, graph, and dashboard stages."""
+    role = getattr(current_user.role, "value", current_user.role)
+    query = select(Upload).where(Upload.id == upload_id)
+    if role not in {"admin", "analyst"}:
+        query = query.where(upload_owner(current_user))
+    upload = db.scalar(query)
+    if upload is None:
+        raise HTTPException(404, "Upload not found.")
+
+    graph_jobs = db.query(GraphSyncOutbox.status, GraphSyncOutbox.last_error).join(
+        LogEntry, GraphSyncOutbox.log_id == LogEntry.id,
+    ).filter(LogEntry.upload_id == upload_id, GraphSyncOutbox.deletion_batch.is_(None)).all()
+    if not graph_jobs:
+        graph_state, graph_detail = "complete", None
+    elif any(job.status == "retry" for job in graph_jobs):
+        retry = next(job for job in graph_jobs if job.status == "retry")
+        graph_state, graph_detail = "retrying", retry.last_error
+    elif all(job.status == "synced" for job in graph_jobs):
+        graph_state, graph_detail = "complete", None
+    elif any(job.status == "processing" for job in graph_jobs):
+        graph_state, graph_detail = "processing", None
+    else:
+        graph_state, graph_detail = "pending", None
+
+    ingestion = "complete" if upload.status == "completed" else "failed" if upload.status == "failed" else "processing"
+    detection = "complete" if upload.status == "completed" else "failed" if upload.status == "failed" else "pending"
+    dashboard = "complete" if upload.status in {"completed", "failed"} else "pending"
+    steps = [
+        {"label": "Upload receipt", "status": "complete"},
+        {"label": "PostgreSQL ingestion", "status": ingestion, "detail": upload.error_message if ingestion == "failed" else None},
+        {"label": "Threat detection", "status": detection},
+        {"label": "Neo4j graph synchronization", "status": graph_state, "detail": graph_detail},
+        {"label": "Dashboard synchronization", "status": dashboard},
+    ]
+    if upload.status == "failed":
+        state = "failure"
+        message = upload.error_message or "Log ingestion failed."
+    elif graph_state == "retrying":
+        state = "warning"
+        message = "Ingestion and detection completed; Neo4j synchronization is retrying in the background."
+    elif upload.status == "completed" and graph_state == "complete":
+        state = "success"
+        message = f"Ingestion and threat detection completed: {upload.logs_parsed:,} logs and {upload.alerts_created:,} alerts."
+    else:
+        state = "processing"
+        message = "Log ingestion, threat detection, or graph synchronization is still processing."
+    return {"status": state, "message": message, "steps": steps,
+            "logs_parsed": upload.logs_parsed, "alerts_created": upload.alerts_created,
+            "logs_failed": upload.logs_failed}
+
+
 def _queue_upload_graph_deletions(db: Session, ids: list[int], batch: str, queued_at: datetime, *, include_postgres: bool = True) -> bool:
     if not ids:
         return False
@@ -996,13 +1061,43 @@ def upload_deletion_status(
 ):
     if len(batch) != 32 or any(character not in "0123456789abcdef" for character in batch):
         raise HTTPException(404, "Deletion operation not found.")
-    total, remaining, retrying = db.query(
-        func.count(), func.count().filter(GraphSyncOutbox.status != "synced"),
-        func.count().filter(GraphSyncOutbox.status == "retry"),
-    ).filter(GraphSyncOutbox.deletion_batch == batch).one()
-    if not total:
+    receipts = db.query(GraphSyncOutbox.status, GraphSyncOutbox.deletion,
+                        GraphSyncOutbox.postgres_deletion, GraphSyncOutbox.last_error).filter(
+        GraphSyncOutbox.deletion_batch == batch
+    ).all()
+    if not receipts:
         raise HTTPException(404, "Deletion operation not found.")
-    return {"complete": not remaining}
+
+    def stage_status(payload_name: str) -> tuple[str, str | None]:
+        pending = [row for row in receipts if getattr(row, payload_name) is not None]
+        if not pending:
+            return "complete", None
+        retrying = next((row for row in pending if row.status == "retry"), None)
+        if retrying:
+            return "retrying", retrying.last_error
+        if any(row.status == "processing" for row in pending):
+            return "processing", None
+        return "pending", None
+
+    postgres, postgres_detail = stage_status("postgres_deletion")
+    neo4j, neo4j_detail = stage_status("deletion")
+    complete = all(row.status == "synced" for row in receipts)
+    retrying = postgres == "retrying" or neo4j == "retrying"
+    return {
+        "complete": complete,
+        "status": "success" if complete else "warning" if retrying else "processing",
+        "message": "Deletion and cleanup completed." if complete else
+                   "Cleanup is retrying in the background; records remain hidden." if retrying else
+                   "Deletion was accepted; records are hidden while cleanup runs.",
+        "postgresql": postgres,
+        "postgresql_detail": postgres_detail,
+        "neo4j": neo4j,
+        "neo4j_detail": neo4j_detail,
+        # The acceptance transaction marks uploads as deleting and invalidates
+        # server dashboard caches before this receipt can be polled.
+        "dashboard": "complete",
+        "dashboard_detail": "Deleted records are excluded from dashboard and evidence queries.",
+    }
 
 
 @router.delete("/uploads/{upload_id}", status_code=204)

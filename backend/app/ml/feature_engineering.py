@@ -18,6 +18,7 @@ and prediction.
 import numpy as np
 from datetime import datetime
 from typing import List, Dict, Any
+from app.services.normalization_service import detection_text
 
 
 # ---------------------------------------------------------------------------
@@ -82,7 +83,7 @@ def build_feature_matrix(rows: List[Dict[str, Any]]) -> np.ndarray:
         event_type_codes.append(EVENT_TYPE_VOCAB.get(event_type, 0))
 
         raw_log = row.get("raw_log", "") or ""
-        log_lengths.append(len(raw_log))
+        log_lengths.append(len(detection_text(raw_log)))
 
         high_severity.append(1.0 if severity in ("high", "critical") else 0.0)
 
