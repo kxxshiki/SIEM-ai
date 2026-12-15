@@ -5,7 +5,8 @@ import pytest
 from dotenv import dotenv_values
 from sqlalchemy.engine import make_url
 
-_TEST_DB = os.environ.get("TEST_DATABASE_URL", "")
+_app_env = dotenv_values(".env")
+_TEST_DB = (os.environ.get("TEST_DATABASE_URL") or _app_env.get("TEST_DATABASE_URL") or "").strip()
 if not _TEST_DB:
     pytest.exit(
         "Set TEST_DATABASE_URL to a PostgreSQL database whose name contains 'test'.",
@@ -14,7 +15,6 @@ if not _TEST_DB:
 
 _test_url = make_url(_TEST_DB)
 _db_name = (_test_url.database or "").lower()
-_app_env = dotenv_values(".env")
 _app_db = os.environ.get("DATABASE_URL") or _app_env.get("DATABASE_URL")
 _app_db_name = (make_url(_app_db).database or "").lower() if _app_db else ""
 if _test_url.get_backend_name() != "postgresql" or "test" not in _db_name or _db_name == _app_db_name:

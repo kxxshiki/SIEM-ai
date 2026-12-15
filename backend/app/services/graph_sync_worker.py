@@ -16,6 +16,7 @@ from app.core import ttl_cache
 from app.config import settings
 from app.graph import graph_client, graph_schema, graph_sync_service
 from app.models.alert import Alert
+from app.models.correlation_incident import CorrelationIncident, CorrelationIncidentEvidence
 from app.models.graph_sync_outbox import GraphSyncOutbox
 from app.models.log_entry import LogEntry
 from app.models.upload import Upload
@@ -203,6 +204,21 @@ def _process(outbox_id: int, generation: int) -> None:
             if postgres_deletion:
                 log_ids = postgres_deletion.get("log_ids", [])
                 alert_ids = postgres_deletion.get("alert_ids", [])
+                incident_ids = None
+                if log_ids:
+                    incident_ids = select(CorrelationIncidentEvidence.incident_id).where(
+                        CorrelationIncidentEvidence.log_id.in_(log_ids)
+                    )
+                if alert_ids:
+                    alert_incidents = select(CorrelationIncident.id).where(CorrelationIncident.alert_id.in_(alert_ids))
+                    incident_ids = alert_incidents if incident_ids is None else incident_ids.union(alert_incidents)
+                if incident_ids is not None:
+                    incident_alerts = select(CorrelationIncident.alert_id).where(
+                        CorrelationIncident.id.in_(incident_ids), CorrelationIncident.alert_id.is_not(None),
+                    )
+                    db.execute(delete(Alert).where(Alert.id.in_(incident_alerts)).execution_options(synchronize_session=False))
+                    db.execute(delete(CorrelationIncident).where(CorrelationIncident.id.in_(incident_ids))
+                               .execution_options(synchronize_session=False))
                 if alert_ids or log_ids:
                     alert_filter = []
                     if alert_ids:

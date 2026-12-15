@@ -116,10 +116,12 @@ def correlate_batch(db: Session, upload_id: int, rows: list[dict], log_ids: list
             db.flush()
 
             if incident.alert_id is None and incident.event_count >= rule["count"]:
-                anchor = db.get(LogEntry, evidence_ids[0])
+                # Anchor the alert to the threshold-crossing event and upload;
+                # earlier events stay linked through the incident evidence table.
+                anchor = db.get(LogEntry, log_id)
                 score = float(rule["escalated_score"])
                 alert = Alert(
-                    log_id=anchor.id, upload_id=anchor.upload_id,
+                    log_id=anchor.id, upload_id=upload.id,
                     alert_type="Brute Force Incident" if event_type == "brute_force" else "Port Scan Incident",
                     rule_name=f"correlation_{event_type}", severity=score_to_severity(score),
                     risk_score=score, confidence=None, ip_address=source_ip,

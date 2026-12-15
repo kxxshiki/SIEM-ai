@@ -5,6 +5,7 @@ import json
 import re
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
+from app.config import settings
 
 SEVERITY_KEYWORDS = {
     "critical": ("critical", "emergency", "fatal", "root login", "privilege escalation", "ransomware"),
@@ -150,6 +151,8 @@ def _timestamp(value: Any) -> Optional[datetime]:
             for fmt in ("%Y/%m/%d %H:%M:%S", "%m/%d/%Y %H:%M:%S", "%b %d %H:%M:%S"):
                 try:
                     result = datetime.strptime(text, fmt)
+                    if fmt == "%b %d %H:%M:%S":
+                        result = result.replace(year=settings.SYSLOG_DEFAULT_YEAR or datetime.now(timezone.utc).year)
                     break
                 except ValueError:
                     result = None

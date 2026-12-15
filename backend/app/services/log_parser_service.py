@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from app.services.normalization_service import normalize_ip
+from app.config import settings
 
 logger = logging.getLogger(__name__)
 
@@ -109,7 +110,7 @@ def parse_timestamp(value: Any) -> Optional[str]:
                 try:
                     dt = datetime.strptime(text, fmt)
                     if fmt == "%b %d %H:%M:%S":
-                        dt = dt.replace(year=datetime.now().year)
+                        dt = dt.replace(year=settings.SYSLOG_DEFAULT_YEAR or datetime.now(timezone.utc).year)
                     break
                 except ValueError:
                     continue
@@ -244,9 +245,56 @@ def _parse_csv(content: str, filename: str) -> List[Dict[str, Any]]:
 
 def _csv_rows(source, filename):
     reader = csv.DictReader(source)
+    if not reader.fieldnames or len(set(reader.fieldnames)) != len(reader.fieldnames):
+        raise ValueError("CSV must have a unique, non-empty header row.")
     for row in reader:
+        line_number = reader.line_num
+        if row and row.get(None):
+            raise ValueError(f"CSV record ending at line {line_number} has more values than header columns.")
+        missing = [name for name, value in (row or {}).items() if name is not None and value is None]
+        if missing:
+            raise ValueError(f"CSV record ending at line {line_number} is missing column(s): {', '.join(missing)}.")
         if row and any(value not in (None, "") for value in row.values()):
             yield extract_common_fields(dict(row), filename)
+
+
+def _json_record(value: Any, filename: str) -> Dict[str, Any]:
+    if isinstance(value, dict):
+        return extract_common_fields(value, filename)
+    return extract_common_fields({"message": str(value)}, filename)
+
+
+def _json_document(content: str, filename: str) -> Optional[List[Dict[str, Any]]]:
+    try:
+        parsed = json.loads(content)
+    except json.JSONDecodeError:
+        return None
+    if isinstance(parsed, dict):
+        for key in ("events", "logs", "records", "results", "data"):
+            if isinstance(parsed.get(key), list):
+                parsed = parsed[key]
+                break
+        else:
+            parsed = [parsed]
+    if isinstance(parsed, list):
+        return [_json_record(item, filename) for item in parsed]
+    return [_json_record(parsed, filename)]
+
+
+def _looks_like_csv(content: str, filename: str = "") -> bool:
+    sample = "\n".join(line for line in content.splitlines() if line.strip())[:65536]
+    if not sample:
+        return False
+    try:
+        dialect = csv.Sniffer().sniff(sample, delimiters=",;\t")
+        rows = list(csv.reader(io.StringIO(sample), dialect))
+        if not rows or len(rows[0]) < 2:
+            return False
+        if len(rows) == 1:
+            return filename.lower().endswith(".csv") and all(cell.strip() for cell in rows[0])
+        return filename.lower().endswith(".csv") or csv.Sniffer().has_header(sample)
+    except csv.Error:
+        return filename.lower().endswith(".csv")
 
 
 def iter_file_records(path, filename):
@@ -259,44 +307,34 @@ def iter_file_records(path, filename):
     except UnicodeDecodeError:
         encoding = "latin-1"
 
-    extension = filename.rsplit(".", 1)[-1].lower()
     with path.open(encoding=encoding, newline="") as source:
-        if extension == "csv":
+        sample = source.read(65536)
+        source.seek(0)
+        first = next((line.lstrip() for line in sample.splitlines() if line.strip()), "")
+        if _looks_like_csv(sample, filename):
             yield from _csv_rows(source, filename)
             return
-
-        first = next((line.lstrip() for line in source if line.strip()), "")
-        source.seek(0)
-        # Whole JSON documents, including wrapped arrays, retain the existing parser.
-        if extension == "json" or (extension != "jsonl" and first.startswith(("{", "["))):
-            yield from parse_file_content(source.read(), filename)
+        text = source.read()
+        records = _json_document(text, filename)
+        if records is not None:
+            yield from records
             return
-
-        def lines():
-            for physical_line in source:
-                yield from physical_line.splitlines()
-
-        def parse_json_lines():
-            for line in lines():
-                if line.strip():
-                    yield json.loads(line)
-
-        # Match the original all-or-nothing JSONL fallback before yielding any rows.
-        try:
-            count = sum(1 for _ in parse_json_lines())
-        except json.JSONDecodeError:
-            source.seek(0)
-            if first.startswith(("{", "[")):
-                yield from parse_file_content(source.read(), filename)
-            else:
-                yield from (parse_line(line, filename) for line in lines() if line.strip())
-        else:
-            source.seek(0)
-            if count == 1:
-                yield from parse_file_content(first, filename)
-            else:
-                yield from (extract_common_fields(item if isinstance(item, dict) else {"message": str(item)}, filename)
-                            for item in parse_json_lines())
+        if first.startswith(("{", "[")):
+            records = []
+            for line_number, line in enumerate(text.splitlines(), start=1):
+                if not line.strip():
+                    continue
+                try:
+                    records.append(_json_record(json.loads(line), filename))
+                except json.JSONDecodeError as exc:
+                    if filename.lower().endswith((".json", ".jsonl")):
+                        raise ValueError(f"Malformed JSON/JSONL record at line {line_number}, column {exc.colno}: {exc.msg}.") from exc
+                    records = None
+                    break
+            if records is not None:
+                yield from records
+                return
+        yield from (parse_line(line, filename) for line in text.splitlines() if line.strip())
 
 
 def parse_file_content(content: str, filename: str = "") -> List[Dict[str, Any]]:
@@ -307,50 +345,24 @@ def parse_file_content(content: str, filename: str = "") -> List[Dict[str, Any]]
     if not content or not content.strip():
         return []
 
-    extension = (filename or "").lower().rsplit(".", 1)[-1] if "." in (filename or "") else ""
-
-    if extension == "csv":
+    records = _json_document(content, filename)
+    if records is not None:
+        return records
+    first = next((line.lstrip() for line in content.splitlines() if line.strip()), "")
+    if first.startswith(("{", "[")):
+        records = []
+        for line_number, line in enumerate(content.splitlines(), start=1):
+            if not line.strip():
+                continue
+            try:
+                records.append(_json_record(json.loads(line), filename))
+            except json.JSONDecodeError as exc:
+                if filename.lower().endswith((".json", ".jsonl")):
+                    raise ValueError(f"Malformed JSON/JSONL record at line {line_number}, column {exc.colno}: {exc.msg}.") from exc
+                records = None
+                break
+        if records is not None:
+            return records
+    if _looks_like_csv(content, filename):
         return _parse_csv(content, filename)
-
-    # JSON and JSONL may also arrive with a non-standard extension.
-    try:
-        parsed_json = json.loads(content)
-        if isinstance(parsed_json, dict):
-            # Common wrapper shapes: {"events": [...]} or {"logs": [...]}.
-            for key in ("events", "logs", "records", "results", "data"):
-                if isinstance(parsed_json.get(key), list):
-                    parsed_json = parsed_json[key]
-                    break
-            else:
-                parsed_json = [parsed_json]
-        if isinstance(parsed_json, list):
-            return [
-                extract_common_fields(item if isinstance(item, dict) else {"message": str(item)}, filename)
-                for item in parsed_json
-            ]
-    except json.JSONDecodeError:
-        pass
-
-    # JSON Lines: one JSON object per line.
-    jsonl_records = []
-    jsonl_possible = True
-    for line in content.splitlines():
-        if not line.strip():
-            continue
-        try:
-            item = json.loads(line)
-            if not isinstance(item, dict):
-                item = {"message": str(item)}
-            jsonl_records.append(extract_common_fields(item, filename))
-        except json.JSONDecodeError:
-            jsonl_possible = False
-            break
-    if jsonl_possible and jsonl_records:
-        return jsonl_records
-
-    # Plain text, .log, .txt, and syslog: one event per non-empty line.
-    records = []
-    for line in content.splitlines():
-        if line.strip():
-            records.append(parse_line(line, filename))
-    return records
+    return [parse_line(line, filename) for line in content.splitlines() if line.strip()]

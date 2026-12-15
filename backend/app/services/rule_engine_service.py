@@ -55,17 +55,9 @@ SIGNATURE_RULES: Dict[str, Dict[str, Any]] = {
         "alert_type": "Spam Detected",
         "base_score": 55,
     },
-    "brute_force": {
-        "alert_type": "Brute Force Attempt",
-        "base_score": 70,
-    },
     "sql_injection": {
         "alert_type": "SQL Injection Attempt",
         "base_score": 80,
-    },
-    "port_scan": {
-        "alert_type": "Port Scan Detected",
-        "base_score": 55,
     },
     "ddos": {
         "alert_type": "DDoS Activity",
@@ -105,6 +97,10 @@ THRESHOLD_RULES: Dict[str, Dict[str, Any]] = {
 
 def _match_signature(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     event_type = row.get("event_type")
+    # These event categories produce an incident only after the database-backed
+    # time-window correlator reaches its configured threshold.
+    if event_type in THRESHOLD_RULES:
+        return None
     if event_type in EXECUTION_AUDIT_TYPES and not has_suspicious_execution(row.get("raw_log", "")):
         return None
     return SIGNATURE_RULES.get(event_type)

@@ -103,7 +103,8 @@ def test_staff_history_reads_stored_notes_and_only_own_provider_runs(client, mon
     result = client.post("/api/v1/ai/analyze", json={"focus": "brute_force"}, headers=author)
     assert result.status_code == 200, result.text
     assert calls[0]["focus"] == "brute_force"
-    assert all(set(signal) == {"reference", "mapped", "correlated"} for signal in calls[0]["signals"])
+    assert all(set(signal) == {"reference", "mapped", "correlated", "graph_verified"} for signal in calls[0]["signals"])
+    assert all(signal["graph_verified"] is False for signal in calls[0]["signals"])
     first = client.get(base, params={"time_range": "7d", "limit": 1}, headers=author).json()
     assert first["records"][0]["kind"] == "ai" and first["has_more"]
     assert len(calls) == 1

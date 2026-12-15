@@ -181,10 +181,7 @@ def predict_batch(
 
     rf_proba = _rf.predict_proba(X)
 
-    predicted_class = np.argmax(
-        rf_proba,
-        axis=1,
-    )
+    predicted_class = np.asarray(_rf.classes_)[np.argmax(rf_proba, axis=1)]
 
     confidence = np.max(
         rf_proba,

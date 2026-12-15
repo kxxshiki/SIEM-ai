@@ -118,6 +118,7 @@ class Settings(BaseSettings):
     BRUTE_FORCE_WINDOW_SECONDS: int = Field(default=300, ge=1)
     PORT_SCAN_THRESHOLD: int = Field(default=10, ge=2)
     PORT_SCAN_WINDOW_SECONDS: int = Field(default=120, ge=1)
+    SYSLOG_DEFAULT_YEAR: int | None = Field(default=None, ge=1970, le=9999)
 
     AI_PROVIDER: Literal["gemini", "ollama"] = "gemini"
     GEMINI_API_KEY: SecretStr = SecretStr("")

@@ -56,7 +56,7 @@ def test_assistant_projects_only_abstract_signals_and_never_changes_the_alert(cl
     first = client.post(path, headers=owner)
     assert first.status_code == 200, first.text
     assert first.json()["evidence_count"] == 1
-    assert calls == [{"focus": "overview", "signals": [{"reference": 1, "correlated": False, "mapped": False}]}]
+    assert calls == [{"focus": "overview", "signals": [{"reference": 1, "correlated": False, "mapped": False, "graph_verified": False}]}]
     assert "SECRET-EXAMPLE" not in first.text
     second = client.post(path, headers=owner)
     assert second.json()["cached"] is True and len(calls) == 1
@@ -96,8 +96,28 @@ def test_gemini_structured_http_response_and_quota(monkeypatch):
     monkeypatch.setattr(ai.httpx, "Client", lambda **kwargs: real_client(transport=httpx.MockTransport(response), **kwargs))
     safe = ai.Outbound(focus="overview", signals=[ai.Signal(reference=1, correlated=False, mapped=False)])
     assert ai._provider_request(safe).recommendations[0].references == [1]
+    statuses = [503, 503, 200]
+    retried = []
+    delays = []
+
+    def transient(request):
+        assert request.headers["x-goog-api-key"] == "synthetic-test-key"
+        retried.append(request)
+        status = statuses.pop(0)
+        if status == 200:
+            return httpx.Response(200, json={"candidates": [{"finishReason": "STOP", "content": {"parts": [
+                {"text": '{"recommendations":[{"step":"review_source","references":[1]}]}'},
+            ]}}]})
+        return httpx.Response(status)
+
+    monkeypatch.setattr(ai, "sleep", delays.append)
+    monkeypatch.setattr(ai.httpx, "Client", lambda **kwargs: real_client(transport=httpx.MockTransport(transient), **kwargs))
+    assert ai._provider_request(safe).recommendations[0].references == [1]
+    assert len(retried) == 3 and delays == [0.25, 0.5]
+    quota_attempts = []
     monkeypatch.setattr(ai.httpx, "Client", lambda **kwargs: real_client(
-        transport=httpx.MockTransport(lambda _: httpx.Response(429)), **kwargs))
+        transport=httpx.MockTransport(lambda request: (quota_attempts.append(request), httpx.Response(429))[1]), **kwargs))
     with pytest.raises(HTTPException) as exc:
         ai._provider_request(safe)
     assert exc.value.status_code == 429
+    assert len(quota_attempts) == 1

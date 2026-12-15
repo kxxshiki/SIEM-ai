@@ -43,9 +43,15 @@ def upgrade():
 
 
 def downgrade():
+    bind = op.get_bind()
+    if bind.execute(sa.text("SELECT EXISTS (SELECT 1 FROM correlation_incidents)")).scalar():
+        raise RuntimeError(
+            "Correlation incidents contain data. Export and reconcile incident evidence before downgrade."
+        )
     op.drop_index("ix_incident_evidence_log", table_name="correlation_incident_evidence")
     op.drop_table("correlation_incident_evidence")
     op.drop_index("ix_correlation_incidents_active", table_name="correlation_incidents")
     op.drop_index("ix_correlation_incidents_owner_id", table_name="correlation_incidents")
     op.drop_table("correlation_incidents")
-    op.alter_column("alerts", "confidence", existing_type=sa.Float(), nullable=False, server_default=None)
+    # Keep this column nullable: rule alerts created after upgrade legitimately
+    # have no calibrated probability, and converting them would invent data.

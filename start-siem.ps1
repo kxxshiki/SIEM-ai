@@ -4,7 +4,9 @@ param(
     [string]$Neo4jDesktopExe = $env:NEO4J_DESKTOP_EXE,
     [string]$Neo4jDbmsId = $env:NEO4J_DBMS_ID,
     [string]$Neo4jCli = $env:SIEM_NEO4J_CLI,
-    [string]$Neo4jTaskName = $env:NEO4J_START_TASK
+    [string]$Neo4jTaskName = $env:NEO4J_START_TASK,
+    [string]$Neo4jHome = $env:SIEM_NEO4J_HOME,
+    [string]$Neo4jJavaHome = $env:SIEM_NEO4J_JAVA_HOME
 )
 
 $ErrorActionPreference = 'Stop'
@@ -34,6 +36,55 @@ function Wait-Http([string]$Uri, [int]$TimeoutSeconds = 30) {
         } catch { Start-Sleep -Milliseconds 500 }
     }
     throw "No HTTP response from $Uri within $TimeoutSeconds seconds."
+}
+
+function Start-ExistingNeo4jDbms {
+    if (-not $Neo4jHome) {
+        $dbmsRoot = Join-Path $env:USERPROFILE '.Neo4jDesktop2\Data\dbmss'
+        $candidates = @(Get-ChildItem -LiteralPath $dbmsRoot -Directory -Filter 'dbms-*' -ErrorAction SilentlyContinue |
+            Where-Object { (Test-Path -LiteralPath (Join-Path $_.FullName 'bin\neo4j.bat')) -and
+                           (Test-Path -LiteralPath (Join-Path $_.FullName 'data\databases\system\neostore')) })
+        if ($Neo4jDbmsId) {
+            $Neo4jHome = Join-Path $dbmsRoot "dbms-$Neo4jDbmsId"
+        } elseif ($candidates.Count -eq 1) {
+            $Neo4jHome = $candidates[0].FullName
+        } else {
+            throw 'Could not select one existing Neo4j Desktop DBMS. Set SIEM_NEO4J_HOME to its existing directory.'
+        }
+    }
+    $Neo4jHome = (Resolve-Path -LiteralPath $Neo4jHome).Path
+    if (-not (Test-Path -LiteralPath (Join-Path $Neo4jHome 'data\databases\system\neostore'))) {
+        throw 'Selected Neo4j home has no existing system database; refusing to initialize a new store.'
+    }
+    if (-not $Neo4jJavaHome) {
+        $runtimeRoot = Join-Path $env:ProgramFiles 'Neo4j Desktop 2\resources\offline\runtime'
+        $javaCandidates = @(Get-ChildItem -LiteralPath $runtimeRoot -Directory -Filter 'zulu21*' -ErrorAction SilentlyContinue |
+            Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'bin\java.exe') })
+        if ($javaCandidates.Count -eq 1) { $Neo4jJavaHome = $javaCandidates[0].FullName }
+    }
+    if (-not $Neo4jJavaHome -or -not (Test-Path -LiteralPath (Join-Path $Neo4jJavaHome 'bin\java.exe'))) {
+        throw 'Could not locate the existing Neo4j Java 21 runtime. Set SIEM_NEO4J_JAVA_HOME.'
+    }
+    $autoStart = Join-Path $root 'neo4j-autostart.ps1'
+    $arguments = '-NoProfile -NonInteractive -WindowStyle Hidden -File "{0}" -Run -Neo4jHome "{1}" -JavaHome "{2}"' -f $autoStart, $Neo4jHome, $Neo4jJavaHome
+    $process = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList $arguments `
+        -WorkingDirectory $Neo4jHome -WindowStyle Hidden `
+        -RedirectStandardOutput (Join-Path $backend 'neo4j-startup.stdout.log') `
+        -RedirectStandardError (Join-Path $backend 'neo4j-startup.stderr.log') -PassThru
+    Start-Sleep -Milliseconds 500
+    if ($process.HasExited) {
+        throw 'The existing Neo4j DBMS process exited during startup. Review backend/neo4j-startup.stderr.log.'
+    }
+    $script:neo4jStartupAttempted = $true
+}
+
+function Test-Neo4jAuthenticated {
+    $probe = 'from app.config import settings; from neo4j import GraphDatabase; d=GraphDatabase.driver(settings.NEO4J_URI, auth=(settings.NEO4J_USER, settings.NEO4J_PASSWORD), connection_timeout=3, connection_acquisition_timeout=3); d.verify_connectivity(); s=d.session(database=settings.NEO4J_DATABASE); s.run("RETURN 1").consume(); s.close(); d.close()'
+    Push-Location $backend
+    try {
+        & $python -c $probe *> $null
+        return $LASTEXITCODE -eq 0
+    } finally { Pop-Location }
 }
 
 if (-not (Test-Path $python)) { throw "Backend virtualenv Python is missing: $python" }
@@ -67,41 +118,65 @@ $desktopConfigured = $StartNeo4jDesktop -or $Neo4jDbmsId -or (
 )
 $neo4jTask = if ($Neo4jTaskName -and $endpoints.graph_host -in $loopback) { Get-ScheduledTask -TaskName $Neo4jTaskName -ErrorAction SilentlyContinue }
 
+$neo4jStartupAttempted = $false
 if ($endpoints.graph_host -in $loopback -and -not (Test-TcpPort $endpoints.graph_host $endpoints.graph_port)) {
     if ($Neo4jServiceName) {
         $neo4jService = Get-Service -Name $Neo4jServiceName
         if ($neo4jService.Status -ne 'Running') { Start-Service -Name $neo4jService.Name }
+        $neo4jStartupAttempted = $true
     } elseif ($neo4jTask) {
         if ($neo4jTask.State -ne 'Running') {
             Start-ScheduledTask -TaskName $neo4jTask.TaskName -ErrorAction Continue
         }
+        $neo4jStartupAttempted = $true
     } elseif ($desktopConfigured) {
-        if (-not $Neo4jDesktopExe -or -not (Test-Path -LiteralPath $Neo4jDesktopExe -PathType Leaf)) {
-            throw 'Set NEO4J_DESKTOP_EXE to the installed Neo4j Desktop executable.'
-        }
-        if (-not $Neo4jCli) { $Neo4jCli = (Get-Command neo4j-cli -ErrorAction Stop).Source }
-        if (-not (Get-Process -Name 'Neo4j Desktop 2','Neo4j Desktop' -ErrorAction SilentlyContinue)) {
-            Start-Process -FilePath $Neo4jDesktopExe -WindowStyle Hidden
-        }
-        $desktopDeadline = (Get-Date).AddSeconds(30)
-        $instances = @()
-        do {
-            $desktopJson = & $Neo4jCli desktop dbms list --format json 2>$null
-            if ($LASTEXITCODE -eq 0) {
-                $desktopInstances = ConvertFrom-Json ($desktopJson -join "`n")
-                $instances = @($desktopInstances | Where-Object { $_.id })
-                if ($instances.Count) { break }
+        try {
+            if (-not $Neo4jDesktopExe -or -not (Test-Path -LiteralPath $Neo4jDesktopExe -PathType Leaf)) {
+                throw 'Neo4j Desktop executable is unavailable.'
             }
-            Start-Sleep -Seconds 1
-        } while ((Get-Date) -lt $desktopDeadline)
-        if (-not $Neo4jDbmsId -and $instances.Count -eq 1) { $Neo4jDbmsId = $instances[0].id }
-        if (-not $Neo4jDbmsId -or $Neo4jDbmsId -notin $instances.id) {
-            throw 'Neo4j Desktop CLI could not find the configured existing DBMS.'
+            if (-not $Neo4jCli) { $Neo4jCli = (Get-Command neo4j-cli -ErrorAction Stop).Source }
+            if (-not (Get-Process -Name 'Neo4j Desktop 2','Neo4j Desktop' -ErrorAction SilentlyContinue)) {
+                Start-Process -FilePath $Neo4jDesktopExe -WindowStyle Hidden
+            }
+            $desktopDeadline = (Get-Date).AddSeconds(30)
+            $instances = @()
+            do {
+                $desktopJson = & $Neo4jCli desktop dbms list --format json 2>$null
+                if ($LASTEXITCODE -eq 0) {
+                    $desktopInstances = ConvertFrom-Json ($desktopJson -join "`n")
+                    $instances = @($desktopInstances | Where-Object { $_.id })
+                    if ($instances.Count) { break }
+                }
+                Start-Sleep -Seconds 1
+            } while ((Get-Date) -lt $desktopDeadline)
+            if (-not $Neo4jDbmsId -and $instances.Count -eq 1) { $Neo4jDbmsId = $instances[0].id }
+            if (-not $Neo4jDbmsId -or $Neo4jDbmsId -notin $instances.id) {
+                throw 'Neo4j Desktop CLI could not find the configured existing DBMS.'
+            }
+            & $Neo4jCli desktop dbms start $Neo4jDbmsId --rw
+            if ($LASTEXITCODE -ne 0) { throw "Neo4j Desktop could not start the configured DBMS (exit $LASTEXITCODE)." }
+            $neo4jStartupAttempted = $true
+        } catch {
+            Write-Warning "Neo4j Desktop startup failed; trying its existing local DBMS files: $($_.Exception.Message)"
+            try { Start-ExistingNeo4jDbms } catch { Write-Warning $_.Exception.Message }
         }
-        & $Neo4jCli desktop dbms start $Neo4jDbmsId --rw
-        if ($LASTEXITCODE -ne 0) { throw "Neo4j Desktop could not start the configured DBMS (exit $LASTEXITCODE)." }
+    } else {
+        try { Start-ExistingNeo4jDbms } catch { Write-Warning $_.Exception.Message }
     }
 
+}
+$neo4jStatus = 'unavailable'
+if (-not (Test-TcpPort $endpoints.graph_host $endpoints.graph_port) -and $neo4jStartupAttempted) {
+    $neo4jDeadline = (Get-Date).AddSeconds(60)
+    while (-not (Test-TcpPort $endpoints.graph_host $endpoints.graph_port) -and (Get-Date) -lt $neo4jDeadline) {
+        Start-Sleep -Milliseconds 500
+    }
+}
+if (Test-TcpPort $endpoints.graph_host $endpoints.graph_port) {
+    if (Test-Neo4jAuthenticated) { $neo4jStatus = 'authenticated' }
+    else { $neo4jStatus = 'Bolt reachable; authentication/database check failed' }
+} else {
+    $neo4jStatus = 'unavailable; core starts and graph outbox will retry'
 }
 if (-not (Test-TcpPort $endpoints.pg_host $endpoints.pg_port)) {
     if ($endpoints.pg_host -notin $loopback) { throw "Configured PostgreSQL endpoint is unreachable." }
@@ -142,4 +217,4 @@ $webStatus = Wait-Http 'http://127.0.0.1:5173/'
 Write-Host "SIEM backend:  http://localhost:8000 (HTTP $apiStatus)"
 Write-Host "SIEM frontend: http://localhost:5173 (HTTP $webStatus)"
 Write-Host "PostgreSQL:    $($endpoints.pg_host):$($endpoints.pg_port) reachable"
-Write-Host "Neo4j Bolt:    $(if (Test-TcpPort $endpoints.graph_host $endpoints.graph_port) { 'reachable' } else { 'unavailable; automatic retry active' })"
+Write-Host "Neo4j Bolt:    $neo4jStatus"

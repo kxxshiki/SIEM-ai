@@ -32,7 +32,7 @@ def test_upload_notifications_and_read_state_are_durable_and_private(client, mon
     other_headers = bearer(login(client, other.username, GOOD_PW).json()["access_token"])
 
     first = [_file("mail.json", "spam_detected"), _file("network.json", "ddos")]
-    second = [_file("access.json", "brute_force"), ("files", ("empty-records.json", "[]", "application/json"))]
+    second = [_file("access.json", "sql_injection"), ("files", ("empty-records.json", "[]", "application/json"))]
     for batch in (first, second):
         response = client.post(UPLOAD, headers=headers, files=batch)
         assert response.status_code == 202

@@ -24,5 +24,7 @@ it("sends only an alert ID and an allowlisted focus from the User Portal", async
   await user.click(screen.getByRole("button", { name: "Run AI analysis" }));
   expect(await screen.findByText("Review the source event.")).toBeVisible();
   expect(api.post).toHaveBeenCalledOnce();
-  expect(api.post).toHaveBeenCalledWith("/ai/assistant", { focus: "correlation", alert_id: 9 });
+  expect(api.post).toHaveBeenCalledWith("/ai/assistant", {
+    focus: "correlation", alert_id: 9, evidence_mode: "postgres",
+  });
 });

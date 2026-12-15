@@ -6,7 +6,7 @@ import logging
 import threading
 from dataclasses import dataclass
 from datetime import timedelta
-from time import monotonic
+from time import monotonic, sleep
 from typing import Literal, TypedDict
 
 import httpx
@@ -24,6 +24,7 @@ from app.core.scope import DataScope
 from app.models.alert import Alert
 from app.models.log_entry import LogEntry
 from app.models.mitre_technique import MitreTechnique
+from app.models.correlation_incident import CorrelationIncident, CorrelationIncidentEvidence
 from app.graph import graph_client
 
 Focus = Literal["overview", "correlation", "mitre", "critical", "recurring", "suspicious_ips", "brute_force",
@@ -176,13 +177,21 @@ def _retrieve(state: Workflow) -> dict:
         if anchor is None:
             raise HTTPException(404, "Alert not found")
         evidence = [anchor]
-        indicators = [col == val for col, val in ((LogEntry.ip_address, anchor.ip_address), (LogEntry.device, anchor.device))
-                      if val and val not in {"unknown", "0.0.0.0"}]
-        if indicators and anchor.created_at:
-            evidence.extend(db.execute(rows.where(LogEntry.id != anchor.id, or_(*indicators),
-                                                   event_time.between(anchor.created_at - timedelta(hours=24),
-                                                                      anchor.created_at + timedelta(hours=24)))
-                                       .order_by(LogEntry.id.desc()).limit(MAX_EVENTS - 1)).all())
+        incident_id = db.scalar(select(CorrelationIncident.id).where(CorrelationIncident.alert_id == alert_id))
+        if incident_id is not None:
+            incident_log_ids = select(CorrelationIncidentEvidence.log_id).where(
+                CorrelationIncidentEvidence.incident_id == incident_id,
+            )
+            evidence.extend(db.execute(rows.where(LogEntry.id != anchor.id, LogEntry.id.in_(incident_log_ids))
+                                       .order_by(event_time.asc(), LogEntry.id.asc()).limit(MAX_EVENTS - 1)).all())
+        else:
+            indicators = [col == val for col, val in ((LogEntry.ip_address, anchor.ip_address), (LogEntry.device, anchor.device))
+                          if val and val not in {"unknown", "0.0.0.0"}]
+            if indicators and anchor.created_at:
+                evidence.extend(db.execute(rows.where(LogEntry.id != anchor.id, or_(*indicators),
+                                                       event_time.between(anchor.created_at - timedelta(hours=24),
+                                                                          anchor.created_at + timedelta(hours=24)))
+                                           .order_by(LogEntry.id.desc()).limit(MAX_EVENTS - 1)).all())
     if not evidence:
         return {"evidence": [], "graph_context_status": "no_postgres_evidence"}
     mappings = select(Alert.id, Alert.log_id, MitreTechnique.technique_id, Alert.severity, Alert.status,
@@ -216,7 +225,7 @@ def _retrieve(state: Workflow) -> dict:
                                item.risk_score if item and scope.unrestricted else None,
                                item.recommended_action if item and focus == "remediation" else None))
     graph_status = "not_requested"
-    if state["evidence_mode"] == "postgres_graph":
+    if state.get("evidence_mode", "postgres") == "postgres_graph":
         result, graph_status = _verify_graph_context(db, result)
     return {"evidence": result, "graph_context_status": graph_status}
 
@@ -231,6 +240,7 @@ WHERE other.log_id IN $log_ids AND other.log_id <> seed.log_id
   AND type(other_rel) IN $relationships
 RETURN seed.log_id AS seed_id, other.log_id AS other_id,
        labels(entity) AS entity_labels,
+       coalesce(entity.address, entity.username, entity.name) AS entity_value,
        type(seed_rel) AS seed_relationship,
        type(other_rel) AS other_relationship
 LIMIT 64
@@ -271,10 +281,14 @@ def _verify_graph_context(db: Session, evidence: list[Evidence]) -> tuple[list[E
             continue
         labels = set(rel.get("entity_labels") or ())
         rel_types = {rel.get("seed_relationship"), rel.get("other_relationship")}
+        entity_value = rel.get("entity_value")
         valid = (
-            "IP" in labels and "GENERATED" in rel_types and left.ip_address and left.ip_address == right.ip_address
-            or "User" in labels and "PERFORMED" in rel_types and left.username and left.username == right.username
-            or "Device" in labels and "INVOLVED_IN" in rel_types and left.device and left.device == right.device
+            "IP" in labels and "GENERATED" in rel_types and left.ip_address
+            and left.ip_address == right.ip_address == entity_value
+            or "User" in labels and "PERFORMED" in rel_types and left.username
+            and left.username == right.username == entity_value
+            or "Device" in labels and "INVOLVED_IN" in rel_types and left.device
+            and left.device == right.device == entity_value
         )
         if valid:
             pairs.add((left.id, right.id))
@@ -306,6 +320,8 @@ PROMPT = PromptTemplate.from_template(
 _provider_lock = threading.Lock()
 _quota_until = 0.0
 logger = logging.getLogger("siem.ai")
+GEMINI_MAX_ATTEMPTS = 3
+GEMINI_RETRYABLE_STATUS = frozenset({500, 502, 503, 504})
 
 
 def _provider_request(outbound: Outbound) -> ProviderAnswer:
@@ -327,23 +343,46 @@ def _provider_request(outbound: Outbound) -> ProviderAnswer:
                 thinking = {"thinkingConfig": {"thinkingBudget": 0}}
             else:
                 thinking = {}
-            response = client.post(
-                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                headers={"x-goog-api-key": key}, json={
-                    "contents": [{"parts": [{"text": prompt}]}],
-                    "generationConfig": {"maxOutputTokens": 512, "temperature": 0, **thinking,
-                                         "responseMimeType": "application/json", "responseSchema": {
-                                             "type": "OBJECT", "required": ["recommendations"], "properties": {
-                                                 "recommendations": {"type": "ARRAY", "items": {
-                                                     "type": "OBJECT", "required": ["step", "references"], "properties": {
-                                                         "step": {"type": "STRING", "enum": list(STEPS)},
-                                                         "references": {"type": "ARRAY", "items": {"type": "INTEGER"}},
-                                                     },
-                                                 }},
-                                             },
-                                         }},
+            schema = {
+                "type": "OBJECT",
+                "required": ["recommendations"],
+                "properties": {
+                    "recommendations": {
+                        "type": "ARRAY",
+                        "items": {
+                            "type": "OBJECT",
+                            "required": ["step", "references"],
+                            "properties": {
+                                "step": {"type": "STRING", "enum": list(STEPS)},
+                                "references": {"type": "ARRAY", "items": {"type": "INTEGER"}},
+                            },
+                        },
+                    },
                 },
-            )
+            }
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+            body = {
+                "contents": [{"parts": [{"text": prompt}]}],
+                "generationConfig": {
+                    "maxOutputTokens": 512,
+                    "temperature": 0,
+                    **thinking,
+                    "responseMimeType": "application/json",
+                    "responseSchema": schema,
+                },
+            }
+            for attempt in range(GEMINI_MAX_ATTEMPTS):
+                try:
+                    response = client.post(url, headers={"x-goog-api-key": key}, json=body)
+                except httpx.TransportError:
+                    if attempt + 1 == GEMINI_MAX_ATTEMPTS:
+                        raise
+                    sleep(0.25 * (2 ** attempt))
+                    continue
+                if response.status_code in GEMINI_RETRYABLE_STATUS and attempt + 1 < GEMINI_MAX_ATTEMPTS:
+                    sleep(0.25 * (2 ** attempt))
+                    continue
+                break
     if response.status_code == 429:
         logger.warning("AI provider quota response: provider=%s model=%s status=429", settings.AI_PROVIDER, settings.GEMINI_MODEL)
         raise HTTPException(429, "AI provider quota exhausted. Try again later.", headers={"Retry-After": "60"})
@@ -444,7 +483,11 @@ def _publish(state: Workflow) -> dict:
                  for index, row in enumerate(evidence, 1)]
         guidance = [f"{STEPS[item.step]} ({', '.join(f'E{number}' for number in item.references)})"
                     for item in answer.recommendations]
-        evidence_label = "PostgreSQL evidence plus verified graph context" if state["evidence_mode"] == "postgres_graph" else "PostgreSQL evidence"
+        evidence_label = "PostgreSQL evidence"
+        if state["evidence_mode"] == "postgres_graph":
+            graph_status = state.get("graph_context_status", "unknown")
+            evidence_label += (" plus verified graph context" if graph_status == "verified"
+                              else f"; graph context {graph_status}")
         summary = f"{FOCUS_LABELS[state['focus']]}\n{evidence_label}\n" + "\n".join(lines)
         mitigations = [f"E{index} · {row.remediation}" for index, row in enumerate(evidence, 1) if row.remediation]
         if mitigations:

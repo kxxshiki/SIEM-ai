@@ -33,6 +33,7 @@ def test_graph_relationships_are_verified_against_scoped_postgres_evidence(monke
     ]
     monkeypatch.setattr(ai_investigation.graph_client, "run_read", lambda *_: [{
         "seed_id": 1, "other_id": 2, "entity_labels": ["IP"],
+        "entity_value": "192.0.2.8",
         "seed_relationship": "GENERATED", "other_relationship": "GENERATED",
     }])
     result, status = ai_investigation._verify_graph_context(FakeDB(rows), _evidence())
@@ -48,6 +49,7 @@ def test_stale_graph_edges_are_not_used(monkeypatch):
     ]
     monkeypatch.setattr(ai_investigation.graph_client, "run_read", lambda *_: [{
         "seed_id": 1, "other_id": 2, "entity_labels": ["IP"],
+        "entity_value": "203.0.113.99",
         "seed_relationship": "GENERATED", "other_relationship": "GENERATED",
     }])
     result, status = ai_investigation._verify_graph_context(FakeDB(rows), _evidence())

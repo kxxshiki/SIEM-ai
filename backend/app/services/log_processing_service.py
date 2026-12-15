@@ -26,6 +26,7 @@ from app.models.alert import Alert
 from app.models.log_entry import LogEntry
 from app.models.upload import Upload
 from app.models.graph_sync_outbox import GraphSyncOutbox
+from app.models.correlation_incident import CorrelationIncident, CorrelationIncidentEvidence
 from app.services import ml_service, rule_engine_service
 from app.services.correlation_incident_service import correlate_batch, INCIDENT_TYPES
 from app.services import graph_sync_worker, investigation_worker
@@ -536,6 +537,14 @@ def _process_single_upload(
 
         # Remove all committed logs and alerts associated with this upload.
         try:
+            incident_ids = select(CorrelationIncidentEvidence.incident_id).join(
+                LogEntry, LogEntry.id == CorrelationIncidentEvidence.log_id,
+            ).where(LogEntry.upload_id == upload_id)
+            correlated_alerts = select(CorrelationIncident.alert_id).where(
+                CorrelationIncident.id.in_(incident_ids), CorrelationIncident.alert_id.is_not(None),
+            )
+            db.execute(delete(Alert).where(Alert.id.in_(correlated_alerts)))
+            db.execute(delete(CorrelationIncident).where(CorrelationIncident.id.in_(incident_ids)))
             db.execute(
                 delete(Alert).where(
                     (Alert.upload_id == upload_id)

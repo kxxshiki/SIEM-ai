@@ -89,10 +89,10 @@ def test_async_user_upload_reports_saved_counts_and_duplicate_attempt_accurately
     monkeypatch.setattr(upload_worker, "enqueue", jobs.extend)
     user = make_user("async-counts")
     headers = bearer(login(client, user.username, GOOD_PW).json()["access_token"])
-    content = (
-        b"Dec  7 11:05:01 host sshd[42]: Failed password for invalid user backup from 203.0.113.77 port 22 ssh2\n"
-        b"Dec  7 11:05:02 host sshd[43]: Accepted publickey for backup from 203.0.113.77 port 53022 ssh2\n"
-    )
+    content = b"".join(
+        f"Dec  7 11:05:0{index} host sshd[{41 + index}]: Failed password for invalid user backup from 203.0.113.77 port 22 ssh2\n".encode()
+        for index in range(1, 6)
+    ) + b"Dec  7 11:05:06 host sshd[47]: Accepted publickey for backup from 203.0.113.77 port 53022 ssh2\n"
 
     accepted = client.post("/api/v1/logs/upload/batch", headers=headers,
                            files={"files": ("auth.log", content, "text/plain")})
@@ -107,14 +107,14 @@ def test_async_user_upload_reports_saved_counts_and_duplicate_attempt_accurately
     assert current.status_code == 200
     saved = current.json()[0]
     assert (saved["status"], saved["logs_parsed"], saved["logs_failed"], saved["alerts_created"]) == (
-        "completed", 2, 0, 1,
+        "completed", 6, 0, 1,
     )
     with SessionLocal() as db:
-        assert db.query(LogEntry).filter_by(upload_id=result["upload_id"]).count() == 2
+        assert db.query(LogEntry).filter_by(upload_id=result["upload_id"]).count() == 6
         assert db.query(Alert).filter_by(upload_id=result["upload_id"]).count() == 1
         assert db.query(GraphSyncOutbox).filter(GraphSyncOutbox.log_id.in_(
             db.query(LogEntry.id).filter_by(upload_id=result["upload_id"]),
-        )).count() == 3
+        )).count() == 7
 
     duplicate = client.post("/api/v1/logs/upload/batch", headers=headers,
                             files={"files": ("auth.log", content, "text/plain")})
@@ -137,7 +137,10 @@ def test_duplicate_overwrite_replaces_only_upload_records_and_keeps_graph_receip
     monkeypatch.setattr(upload_worker, "enqueue", jobs.extend)
     user = make_user("overwrite-owner")
     headers = bearer(login(client, user.username, GOOD_PW).json()["access_token"])
-    content = b"Dec  7 11:05:01 host sshd[42]: Failed password for invalid user backup from 203.0.113.77 port 22 ssh2\n"
+    content = b"".join(
+        f"Dec  7 11:05:0{index} host sshd[{41 + index}]: Failed password for invalid user backup from 203.0.113.77 port 22 ssh2\n".encode()
+        for index in range(1, 6)
+    )
     first = client.post("/api/v1/logs/upload/batch", headers=headers,
                         files={"files": ("auth.log", content, "text/plain")}).json()["file_results"][0]
     log_processing_service.process_uploaded_logs_batch(jobs[:])
@@ -166,7 +169,7 @@ def test_duplicate_overwrite_replaces_only_upload_records_and_keeps_graph_receip
 
     log_processing_service.process_uploaded_logs_batch(jobs)
     with SessionLocal() as db:
-        assert db.query(LogEntry).filter_by(upload_id=first["upload_id"]).count() == 1
+        assert db.query(LogEntry).filter_by(upload_id=first["upload_id"]).count() == 5
         assert db.query(Alert).filter_by(upload_id=first["upload_id"]).count() == 1
         assert db.query(AuditLog).filter_by(action="overwrite_log_upload").count() == 1
 
@@ -193,7 +196,7 @@ def test_reprocess_is_repeat_safe_and_does_not_duplicate_logs_alerts_or_graph_ro
     monkeypatch.setattr(log_processing_service.rule_engine_service, "evaluate_batch", observe_reprocess_mode)
     user = make_user("reprocess-owner")
     headers = bearer(login(client, user.username, GOOD_PW).json()["access_token"])
-    content = b"Dec  7 11:05:01 host sshd[42]: Failed password for invalid user backup from 203.0.113.77 port 22 ssh2\n"
+    content = b'[{"event_type":"spam_detected","raw_log":"Mail gateway blocked a message as spam"}]'
     accepted = client.post("/api/v1/logs/upload/batch", headers=headers,
                            files={"files": ("auth.log", content, "text/plain")}).json()["file_results"][0]
     log_processing_service.process_uploaded_logs_batch(jobs[:])
@@ -272,7 +275,7 @@ def test_real_log_upload_flows_through_detection_and_projection_outbox(client, m
         "username": "backup",
         "ip_address": "203.0.113.77",
         "platform": "Linux",
-        "raw_log": "Failed password for invalid user backup from 203.0.113.77 port 22 ssh2",
+        "raw_log": "GET /search?q=1 UNION SELECT username,password FROM accounts",
     }, {
         "timestamp": "2026-12-06T10:00:01Z",
         "username": "backup",

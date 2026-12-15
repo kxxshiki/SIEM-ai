@@ -1,0 +1,19 @@
+{
+  "status": "not_run_user_confirmed_inputs_unavailable",
+  "checked_at": "2026-12-15",
+  "requested_inputs": {
+    "cybersecurity.csv": "user confirmed unavailable",
+    "Linux_2k_log.txt": "user confirmed unavailable",
+    "Windows.csv": "user confirmed unavailable",
+    "Magnet_CTF_2019_Windows_Desktop_evt.csv": "user confirmed unavailable",
+    "CloudWatch_Traffic_Web_Attack.csv": "user confirmed unavailable",
+    "WEB_APPLICATION_PAYLOADS.jsonl": "user confirmed unavailable"
+  },
+  "measured_metrics": null,
+  "human_ratings": null,
+  "notes": [
+    "Do not interpret null metrics as zero performance.",
+    "The user confirmed all six requested datasets are unavailable; no substitute data was used.",
+    "Evaluation runner has not been executed; dataset metrics remain null rather than zero."
+  ]
+}

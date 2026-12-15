@@ -30,10 +30,8 @@ type Rule = {
 // These definitions mirror SIGNATURE_RULES and THRESHOLD_RULES in the backend rule engine.
 const RULES: Rule[] = [
   { id: "signature:spam", event: "spam", title: "Spam Detected", description: "Detects events classified as spam during normalization.", severity: "Medium", category: "Email Security", type: "Signature", score: 55 },
-  { id: "signature:brute_force", event: "brute_force", title: "Brute Force Attempt", description: "Repeated login attempts that may indicate credential guessing.", severity: "High", category: "Credential Access", type: "Signature", mitre: "T1110", tactic: "Credential Access", score: 70 },
   { id: "threshold:brute_force", event: "brute_force", title: "Brute Force Threshold Correlation", description: "Correlates five failed authentication events from one source IP in a 300 second window.", severity: "Critical", category: "Credential Access", type: "Threshold", mitre: "T1110", tactic: "Credential Access", score: 95, threshold: 5, window: 300 },
   { id: "signature:sql_injection", event: "sql_injection", title: "SQL Injection Attempt", description: "Detects SQL injection patterns in normalized application events.", severity: "High", category: "Initial Access", type: "Signature", mitre: "T1190", tactic: "Initial Access", score: 80 },
-  { id: "signature:port_scan", event: "port_scan", title: "Port Scan Detected", description: "Detects activity consistent with network service discovery.", severity: "Medium", category: "Discovery", type: "Signature", mitre: "T1046", tactic: "Discovery", score: 55 },
   { id: "threshold:port_scan", event: "port_scan", title: "Port Scan Threshold Correlation", description: "Correlates ten port scan events from one source IP in a 120 second window.", severity: "Critical", category: "Discovery", type: "Threshold", mitre: "T1046", tactic: "Discovery", score: 85, threshold: 10, window: 120 },
   { id: "signature:ddos", event: "ddos", title: "DDoS Activity", description: "Detects event patterns associated with denial of service activity.", severity: "Critical", category: "Impact", type: "Signature", mitre: "T1498", tactic: "Impact", score: 90 },
   { id: "signature:malware", event: "malware", title: "Malware Signature", description: "Detects normalized events identified as malware activity.", severity: "Critical", category: "Execution", type: "Signature", mitre: "T1204", tactic: "Execution", score: 95 },
@@ -74,7 +72,7 @@ export default function DetectionRules() {
     custom: rule,
   }))], [admin, custom.data]);
   const [alerts, setAlerts] = useState<Alert[]>([]);
-  const [selectedId, setSelectedId] = useState("signature:brute_force");
+  const [selectedId, setSelectedId] = useState("threshold:brute_force");
   const [tab, setTab] = useState<"all" | "active" | "disabled" | "deleted">("all");
   const [search, setSearch] = useState("");
   const [severity, setSeverity] = useState("all");

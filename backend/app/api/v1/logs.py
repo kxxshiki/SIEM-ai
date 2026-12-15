@@ -1,4 +1,4 @@
-import hashlib
+﻿import hashlib
 import logging
 import os
 import shutil
@@ -22,7 +22,7 @@ from fastapi import (
     UploadFile,
 )
 from fastapi.responses import JSONResponse
-from sqlalchemy import delete, func, insert, literal_column, or_, select, text, tuple_
+from sqlalchemy import delete, func, insert, literal_column, or_, select, text, tuple_, union
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
@@ -37,6 +37,7 @@ from app.models.log_entry import LogEntry
 from app.models.alert import Alert
 from app.models.upload import Upload, UploadFingerprint
 from app.models.graph_sync_outbox import GraphSyncOutbox
+from app.models.correlation_incident import CorrelationIncident, CorrelationIncidentEvidence
 from app.ml.models.audit_log import AuditLog
 from app.ml.models.user import User, UserRole
 from app.schemas.log import LogListResponse, UploadHistoryItem
@@ -811,6 +812,11 @@ def _queue_upload_graph_deletions(db: Session, ids: list[int], batch: str, queue
             UNION
             SELECT a.id FROM alerts AS a JOIN log_entries AS l ON l.id = a.log_id
             WHERE l.upload_id = ANY(CAST(:upload_ids AS integer[]))
+            UNION
+            SELECT ci.alert_id FROM correlation_incidents AS ci
+            JOIN correlation_incident_evidence AS ce ON ce.incident_id = ci.id
+            JOIN log_entries AS l ON l.id = ce.log_id
+            WHERE l.upload_id = ANY(CAST(:upload_ids AS integer[])) AND ci.alert_id IS NOT NULL
         ), alert_rows AS (
             SELECT id, ((row_number() OVER (ORDER BY id) - 1) / 1000)::integer AS batch_no
             FROM alert_source
@@ -971,9 +977,18 @@ def overwrite_upload(
             raise HTTPException(409, "The matching upload is still processing.")
         batch, queued_at = uuid4().hex, datetime.utcnow()
         graph_batch = batch if _queue_upload_graph_deletions(db, [upload_id], batch, queued_at, include_postgres=False) else None
-        alert_ids = select(Alert.id).where(Alert.upload_id == upload_id).union(
-            select(Alert.id).join(LogEntry, Alert.log_id == LogEntry.id).where(LogEntry.upload_id == upload_id)
+        incident_ids = select(CorrelationIncident.id).join(
+            CorrelationIncidentEvidence,
+            CorrelationIncidentEvidence.incident_id == CorrelationIncident.id,
+        ).join(LogEntry, LogEntry.id == CorrelationIncidentEvidence.log_id).where(LogEntry.upload_id == upload_id)
+        alert_ids = union(
+            select(Alert.id).where(Alert.upload_id == upload_id),
+            select(Alert.id).join(LogEntry, Alert.log_id == LogEntry.id).where(LogEntry.upload_id == upload_id),
+            select(CorrelationIncident.alert_id).where(
+                CorrelationIncident.id.in_(incident_ids), CorrelationIncident.alert_id.is_not(None),
+            )
         )
+        db.execute(delete(CorrelationIncident).where(CorrelationIncident.id.in_(incident_ids)).execution_options(synchronize_session=False))
         db.execute(delete(Alert).where(Alert.id.in_(alert_ids)).execution_options(synchronize_session=False))
         db.execute(delete(LogEntry).where(LogEntry.upload_id == upload_id).execution_options(synchronize_session=False))
         upload.filename = filename
