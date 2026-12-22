@@ -28,10 +28,11 @@ from app.models.upload import Upload
 from app.models.graph_sync_outbox import GraphSyncOutbox
 from app.models.correlation_incident import CorrelationIncident, CorrelationIncidentEvidence
 from app.services import ml_service, rule_engine_service
+from app.services.rule_engine_service import annotate_behavioral_network_events
 from app.services.correlation_incident_service import correlate_batch, INCIDENT_TYPES
 from app.services import graph_sync_worker, investigation_worker
 from app.services.log_parser_service import iter_file_records
-from app.services.normalization_service import normalize
+from app.services.normalization_service import normalize, recover_network_fields
 
 
 logger = logging.getLogger("siem.upload")
@@ -146,6 +147,13 @@ def reprocess_existing_upload(upload_id: int, actor: str) -> None:
                                   .order_by(LogEntry.id).limit(BATCH_SIZE)).all():
             last_id = batch[-1].id
             rows = [{column.name: getattr(log, column.name) for column in LogEntry.__table__.columns} for log in batch]
+            for row in rows:
+                for key, value in recover_network_fields(row.get("raw_log", "")).items():
+                    row.setdefault(key, value)
+            annotate_behavioral_network_events(rows)
+            for log, row in zip(batch, rows):
+                log.event_type = row.get("event_type")
+                log.severity = row.get("severity")
             ids = [log.id for log in batch]
             rule_alerts = rule_engine_service.evaluate_batch(rows, ids, correlation_scope=username,
                                                               count_thresholds=False, include_incident_events=False)
@@ -348,6 +356,7 @@ def _process_single_upload(
 
             normalize_seconds = time.perf_counter() - normalize_start
             if normalized_batch:
+                annotate_behavioral_network_events(normalized_batch)
                 persist_start = time.perf_counter()
                 log_ids = _persist_log_batch(db, upload_id, normalized_batch)
                 if len(log_ids) != len(normalized_batch):

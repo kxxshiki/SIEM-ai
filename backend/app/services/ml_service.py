@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Set
 from app.ml.feature_engineering import build_feature_matrix
 from app.ml import predict as ml_predict
 from app.services import mitre_mapping_service
-from app.services.normalization_service import EXECUTION_AUDIT_TYPES, classify_event_type, has_suspicious_execution
+from app.services.normalization_service import EXECUTION_AUDIT_TYPES, classify_event_type, has_suspicious_execution, recover_network_fields
 
 
 logger = logging.getLogger(__name__)
@@ -29,6 +29,12 @@ LABELS = [
     "ddos",
     "sql_injection",
     "port_scan",
+    "xss",
+    "command_injection",
+    "credential_stuffing",
+    "exploit_attempt",
+    "c2",
+    "other_attack",
 ]
 
 
@@ -73,6 +79,7 @@ def _normalize_confidence(value: Any) -> float:
 
 
 def _has_detection_context(row: Dict[str, Any]) -> bool:
+    row = {**recover_network_fields(row.get("raw_log", "")), **row}
     event_type = str(row.get("event_type") or "general").strip().lower().replace("_", " ").replace("-", " ")
     raw_log = row.get("raw_log", "")
     # Generic and descriptive network event types are not threat labels.
@@ -85,10 +92,20 @@ def _has_detection_context(row: Dict[str, Any]) -> bool:
     }
     if event_type in generic_network_types:
         action = str(row.get("action") or row.get("outcome") or "").lower()
-        network_context = bool(row.get("src_ip") and row.get("dst_ip"))
-        return network_context and (
-            str(row.get("severity") or "").lower() in {"high", "critical"}
-            or action in {"blocked", "denied", "rejected"}
+        # A complete flow is valid model input even when its source has no
+        # preassigned severity/action. Sparse generic records remain gated.
+        structured_flow = (
+            bool(row.get("src_ip")) and bool(row.get("dst_ip"))
+            and str(row.get("protocol") or "").upper() in {"TCP", "UDP", "ICMP", "ICMPV6"}
+            and isinstance(row.get("src_port"), int)
+            and isinstance(row.get("dst_port"), int)
+            and (isinstance(row.get("bytes_sent"), int) or isinstance(row.get("bytes_received"), int))
+        )
+        return structured_flow or (
+            bool(row.get("src_ip") and row.get("dst_ip")) and (
+                str(row.get("severity") or "").lower() in {"high", "critical"}
+                or action in {"blocked", "denied", "rejected"}
+            )
         )
     if event_type.replace(" ", "_") in EXECUTION_AUDIT_TYPES:
         return has_suspicious_execution(raw_log)
@@ -97,7 +114,7 @@ def _has_detection_context(row: Dict[str, Any]) -> bool:
         and row.get("severity") in {"low", "info"}
         and classify_event_type(raw_log) == "login_success"
     ) and (
-        event_type.replace(" ", "_") in {"brute_force", "sql_injection", "port_scan", "ddos", "malware", "unauthorized_access"}
+        event_type.replace(" ", "_") in {"brute_force", "sql_injection", "port_scan", "ddos", "malware", "unauthorized_access", "xss", "command_injection", "credential_stuffing", "exploit_attempt", "c2"}
         or str(row.get("severity") or "").lower() in {"high", "critical"}
     )
 

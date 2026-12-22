@@ -18,4 +18,10 @@ PostgreSQL is authoritative; Neo4j is rebuildable projection data. Retry state l
 
 `postgres_graph` queries at most the selected PostgreSQL evidence IDs, up to 64 local graph relationships, and only the allowed entity/relationship types. The query does not run arbitrary Cypher and does not return graph properties to Gemini. The backend compares graph endpoints and indicator values against authorized PostgreSQL rows and checks the 24-hour relationship window. Stale or unmatched graph edges are rejected. Gemini receives only numeric evidence references and booleans indicating correlation, mapping and verified graph support.
 
-The live Neo4j connection, reconciliation after real outage/restart, and graph-backed AI results were not tested against a running graph instance in this environment.
+## Live integration validation (2026-12-15)
+
+The configured Neo4j Desktop instance authenticated on database `neo4j` (Enterprise 2026.09.0). The application PostgreSQL database had 1,186 synced outbox rows: 1,185 completed deletion receipts and one current log projection. The bounded repair pass found the PostgreSQL log ID in Neo4j and no missing alert projections; no pending or retrying jobs remained.
+
+An isolated database `siem-test-218024441c3f` was used for API upload, duplicate prevention, deletion, re-upload, brute-force incident correlation and worker restart recovery. Five incident evidence logs and one correlated alert projected as five `Event` nodes, one `Alert` node and the triggering Event-to-Alert edge. PostgreSQL and Neo4j IDs matched, and delete/re-upload restored the expected projection. The empty temporary Neo4j database was dropped after validation.
+
+Graph-enhanced investigation retrieved five PostgreSQL-authorized evidence records and verified common-entity graph relationships for all five; the sanitized outbound signals included only abstract booleans and omitted a raw-log canary. The configured Gemini provider returned HTTP 503 after bounded retries, so a live graph-enhanced answer was not produced. See [DEPLOYMENT_READINESS.md](DEPLOYMENT_READINESS.md) for the remaining provider and cold-start limitations.

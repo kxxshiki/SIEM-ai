@@ -19,6 +19,7 @@ import pickle
 from typing import Tuple, Optional
 
 import numpy as np
+from app.ml.feature_engineering import FEATURE_COUNT, FEATURE_SCHEMA_VERSION
 
 
 # ---------------------------------------------------------------------------
@@ -111,6 +112,19 @@ def _ensure_loaded() -> None:
 
     else:
         _metrics = {}
+
+    # The original artifacts used a five-column synthetic feature vector.
+    # Regenerate only that incompatible artifact set using configured real
+    # training data when available (otherwise the documented local fallback).
+    expected_features = FEATURE_COUNT
+    if (getattr(_iso_forest, "n_features_in_", expected_features) != expected_features
+            or getattr(_rf, "n_features_in_", expected_features) != expected_features
+            or _metrics.get("feature_schema_version") != FEATURE_SCHEMA_VERSION):
+        from app.ml.train import train_models
+
+        train_models()
+        _iso_forest = _rf = _metrics = None
+        _ensure_loaded()
 
 
 # ---------------------------------------------------------------------------

@@ -20,6 +20,8 @@ No model training split from this dataset is claimed. Validation is not used for
 | Graph relationships | Compare detected pairs to independent gold links; measure precision/recall, reductions and misses | No gold relationship labels or live Neo4j test instance |
 | Gemini pairwise modes | Same evidence in PostgreSQL-only and verified graph modes; anonymized blinded review | No Gemini calls or human ratings performed |
 
+RQ2 correlation output for Linux and Windows is currently unavailable: both datasets were previously confirmed unavailable. Consequently A, post-correlation alert count, C, alert reduction, average alerts per cluster, execution time, Windows `IncidentId` pairwise precision/recall/F1, and per-experiment Neo4j node/relationship totals are NA (not zero). Do not use `IncidentId` as an input to correlation. See [Research Results](RESEARCH_RESULTS.md#c-correlation-results-rq2) for the paper-ready status paragraph and table.
+
 ## Latency and environment
 
 One parse timing and one held-out detection timing are exported by the dataset runner; p50/p95/p99 are marked unavailable because one sample cannot support percentiles. Upload throughput, database latency, timeline query latency, graph latency and provider latency require repeatable isolated service measurements and remain unmeasured. Hardware/library metadata is included where the runner can observe it.

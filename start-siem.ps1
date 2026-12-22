@@ -79,7 +79,7 @@ function Start-ExistingNeo4jDbms {
 }
 
 function Test-Neo4jAuthenticated {
-    $probe = 'from app.config import settings; from neo4j import GraphDatabase; d=GraphDatabase.driver(settings.NEO4J_URI, auth=(settings.NEO4J_USER, settings.NEO4J_PASSWORD), connection_timeout=3, connection_acquisition_timeout=3); d.verify_connectivity(); s=d.session(database=settings.NEO4J_DATABASE); s.run("RETURN 1").consume(); s.close(); d.close()'
+    $probe = 'from app.config import settings; from neo4j import GraphDatabase; d=GraphDatabase.driver(settings.NEO4J_URI, auth=(settings.NEO4J_USER, settings.NEO4J_PASSWORD), connection_timeout=3, connection_acquisition_timeout=3); d.verify_connectivity(); s=d.session(database=settings.NEO4J_DATABASE); s.run(''RETURN 1'').consume(); s.close(); d.close()'
     Push-Location $backend
     try {
         & $python -c $probe *> $null
@@ -209,8 +209,14 @@ if (-not (Test-TcpPort '127.0.0.1' 8000)) {
 $apiStatus = Wait-Http 'http://127.0.0.1:8000/health'
 
 if (-not (Test-TcpPort '127.0.0.1' 5173)) {
-    Start-Process -FilePath $node -ArgumentList @($vite,'--host','127.0.0.1','--port','5173') `
-        -WorkingDirectory $frontend -WindowStyle Hidden
+    $webProcess = Start-Process -FilePath $node -ArgumentList @($vite,'--host','127.0.0.1','--port','5173') `
+        -WorkingDirectory $frontend -WindowStyle Hidden `
+        -RedirectStandardError (Join-Path $backend 'siem-frontend-stderr.log') `
+        -RedirectStandardOutput (Join-Path $backend 'siem-frontend-stdout.log') -PassThru
+    Start-Sleep -Milliseconds 500
+    if ($webProcess.HasExited) {
+        throw 'The Vite development server exited during startup. Review backend/siem-frontend-stderr.log.'
+    }
 }
 $webStatus = Wait-Http 'http://127.0.0.1:5173/'
 

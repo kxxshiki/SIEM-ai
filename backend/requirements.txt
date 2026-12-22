@@ -28,3 +28,4 @@ python-jose[cryptography]>=3.4.0
 twilio>=8.13
 pytest>=8.0
 fakeredis>=2.23
+langgraph==1.2.25

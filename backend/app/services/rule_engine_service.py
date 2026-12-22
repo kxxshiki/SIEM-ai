@@ -8,6 +8,7 @@ rules and builds alert dictionaries compatible with the Alert model.
 
 import logging
 from collections import defaultdict
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 from sqlalchemy import select
 
@@ -59,6 +60,11 @@ SIGNATURE_RULES: Dict[str, Dict[str, Any]] = {
         "alert_type": "SQL Injection Attempt",
         "base_score": 80,
     },
+    "xss": {"alert_type": "Cross-Site Scripting Attempt", "base_score": 80},
+    "command_injection": {"alert_type": "Command Injection Attempt", "base_score": 90},
+    "exploit_attempt": {"alert_type": "Exploit Attempt", "base_score": 85},
+    "credential_stuffing": {"alert_type": "Credential Stuffing Activity", "base_score": 80},
+    "c2": {"alert_type": "Command and Control Activity", "base_score": 95},
     "ddos": {
         "alert_type": "DDoS Activity",
         "base_score": 90,
@@ -93,6 +99,43 @@ THRESHOLD_RULES: Dict[str, Dict[str, Any]] = {
         "escalated_score": 85,
     },
 }
+
+
+def annotate_behavioral_network_events(rows: List[Dict[str, Any]]) -> set[int]:
+    """Label only rows participating in a configured multi-port scan window.
+
+    The existing port-count and time-window settings are used unchanged. The
+    helper is applied before persistence so PostgreSQL correlation and graph
+    projection observe the same event classification as the detector.
+    """
+    threshold = THRESHOLD_RULES["port_scan"]["count"]
+    window = timedelta(seconds=THRESHOLD_RULES["port_scan"]["window_seconds"])
+    by_source = defaultdict(list)
+    for index, row in enumerate(rows):
+        source = row.get("src_ip") or row.get("ip_address")
+        port = row.get("dst_port")
+        timestamp = row.get("timestamp")
+        if source and isinstance(port, int) and isinstance(timestamp, datetime):
+            by_source[str(source)].append((timestamp, index, port))
+
+    marked = set()
+    for events in by_source.values():
+        events.sort(key=lambda item: (item[0], item[1]))
+        left = 0
+        for right, (timestamp, _, _) in enumerate(events):
+            while left < right and timestamp - events[left][0] > window:
+                left += 1
+            window_events = events[left:right + 1]
+            unique_ports = {}
+            for event_time, row_index, port in window_events:
+                unique_ports.setdefault(port, row_index)
+            if len(unique_ports) >= threshold:
+                marked.update(unique_ports.values())
+    for index in marked:
+        rows[index]["event_type"] = "port_scan"
+        if str(rows[index].get("severity") or "").lower() == "low":
+            rows[index]["severity"] = "medium"
+    return marked
 
 
 def _match_signature(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:

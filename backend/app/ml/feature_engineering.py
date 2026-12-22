@@ -3,22 +3,20 @@ ML Feature Engineering.
 
 Converts normalized log dictionaries into numeric feature matrices.
 
-Feature vector:
-
-    [hour,
-     severity_score,
-     event_type_code,
-     log_length,
-     is_high_severity]
+Feature vectors include time, normalized severity and event type, sanitized
+message size, structured endpoint/port/byte/protocol fields, URL and user-agent
+lengths, and the internal-traffic flag. They never include labels, attack
+categories, or endpoint identity.
 
 The feature vocabulary MUST remain identical between model training
 and prediction.
 """
 
 import numpy as np
+import math
 from datetime import datetime
 from typing import List, Dict, Any
-from app.services.normalization_service import detection_text
+from app.services.normalization_service import detection_text, recover_network_fields
 
 
 # ---------------------------------------------------------------------------
@@ -43,7 +41,14 @@ EVENT_TYPE_VOCAB = {
     "ddos": 6,
     "malware": 7,
     "unauthorized_access": 8,
+    "xss": 9,
+    "command_injection": 10,
+    "exploit_attempt": 11,
+    "credential_stuffing": 12,
+    "c2": 13,
 }
+FEATURE_COUNT = 17
+FEATURE_SCHEMA_VERSION = 2
 
 
 # ---------------------------------------------------------------------------
@@ -62,39 +67,47 @@ def build_feature_matrix(rows: List[Dict[str, Any]]) -> np.ndarray:
     count = len(rows)
 
     if count == 0:
-        return np.empty((0, 5), dtype=np.float64)
+        return np.empty((0, FEATURE_COUNT), dtype=np.float64)
 
-    # Precompute lists in one pass
-    hours = []
-    severity_scores = []
-    event_type_codes = []
-    log_lengths = []
-    high_severity = []
+    features = []
 
     for row in rows:
+        recovered = recover_network_fields(row.get("raw_log", ""))
+        row = {**recovered, **row}
         ts = row.get("timestamp") or datetime.utcnow()
         hour = ts.hour if hasattr(ts, "hour") else 12
-        hours.append(hour)
-
         severity = row.get("severity", "low")
-        severity_scores.append(SEVERITY_SCORE.get(severity, 20))
-
         event_type = row.get("event_type", "general")
-        event_type_codes.append(EVENT_TYPE_VOCAB.get(event_type, 0))
-
         raw_log = row.get("raw_log", "") or ""
-        log_lengths.append(len(detection_text(raw_log)))
+        protocol = str(row.get("protocol") or "").strip().upper()
+        protocol_flags = [float(protocol == name) for name in ("TCP", "UDP", "ICMP")]
+        internal = row.get("is_internal_traffic")
+        if not isinstance(internal, bool):
+            internal = str(internal or "").strip().lower() in {"1", "true", "yes", "internal"}
 
-        high_severity.append(1.0 if severity in ("high", "critical") else 0.0)
+        def numeric(field):
+            try:
+                value = float(row.get(field))
+                return max(value, 0.0) if math.isfinite(value) else 0.0
+            except (TypeError, ValueError):
+                return 0.0
 
-    # Convert lists to arrays once
-    hours = np.array(hours, dtype=np.float64)
-    severity_scores = np.array(severity_scores, dtype=np.float64)
-    event_type_codes = np.array(event_type_codes, dtype=np.float64)
-    log_lengths = np.array(log_lengths, dtype=np.float64)
-    high_severity = np.array(high_severity, dtype=np.float64)
+        features.append([
+            math.sin(2 * math.pi * hour / 24),
+            math.cos(2 * math.pi * hour / 24),
+            SEVERITY_SCORE.get(str(severity).lower(), 20) / 100.0,
+            EVENT_TYPE_VOCAB.get(str(event_type).lower(), 0) / max(len(EVENT_TYPE_VOCAB) - 1, 1),
+            math.log1p(len(detection_text(raw_log))),
+            numeric("src_port") / 65535.0,
+            numeric("dst_port") / 65535.0,
+            math.log1p(numeric("bytes_sent")),
+            math.log1p(numeric("bytes_received")),
+            *protocol_flags,
+            float(protocol not in {"", "TCP", "UDP", "ICMP"}),
+            math.log1p(len(str(row.get("url") or ""))),
+            math.log1p(len(str(row.get("user_agent") or ""))),
+            float(bool(internal)),
+            float(str(severity).lower() in {"high", "critical"}),
+        ])
 
-    # Final matrix
-    return np.column_stack(
-        (hours, severity_scores, event_type_codes, log_lengths, high_severity)
-    )
+    return np.asarray(features, dtype=np.float64)

@@ -3,6 +3,7 @@ import ipaddress
 import ast
 import json
 import re
+from urllib.parse import unquote_plus
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional
 from app.config import settings
@@ -26,6 +27,17 @@ EVENT_TYPE_KEYWORDS = {
     "login_success": ("accepted password", "accepted publickey", "login successful", "event_id=4624", "successful logon"),
 }
 
+# These patterns inspect event content only. Dataset labels are stripped by
+# detection_text before this function is called.
+CONTENT_PATTERNS = {
+    "sql_injection": re.compile(r"(?:union\s+(?:all\s+)?select|\b(?:or|and)\s+['\"]?\d+['\"]?\s*=\s*['\"]?\d+|(?:'|%27)\s*or\s+|\b(select|insert|update|delete)\b.{0,40}\b(from|into|where)\b|sleep\s*\()", re.I),
+    "xss": re.compile(r"(?:<\s*script\b|javascript\s*:|on(?:error|load|click)\s*=|<\s*(?:svg|img)\b.{0,100}on\w+\s*=)", re.I),
+    "command_injection": re.compile(r"(?:;\s*(?:cat|id|whoami|uname|curl|wget|nc)\b|\|\s*(?:sh|bash|cmd)\b|`[^`]*(?:id|whoami|cat)\b|\$\([^)]*(?:id|whoami|cat)\b|\b(?:/bin/(?:sh|bash)|cmd\.exe\s*/c|powershell\s+-enc)\b)", re.I),
+    "exploit_attempt": re.compile(r"(?:\.\./\.\./|%2e%2e%2f|\b(?:\x90{4,}|\x41{8,})\b|\b(?:cve-\d{4}-\d+|exploit(?:-attempt)?|shellcode|path traversal)\b)", re.I),
+    "credential_stuffing": re.compile(r"\b(?:credential\s+stuffing|password\s+spray|many\s+accounts|multiple\s+accounts)\b", re.I),
+    "c2": re.compile(r"\b(?:command\s+and\s+control|c2\s+(?:beacon|callback)|beaconing|cobalt\s+strike|metasploit\s+callback)\b", re.I),
+}
+
 EXECUTION_AUDIT_TYPES = {"powershell_activity", "process_creation"}
 _CLEAN_MALWARE_VERDICT = re.compile(r"\bno (?:malware|viruses|trojans|ransomware) (?:detected|found)\b")
 _MALWARE_WORDS = re.compile(r"\b(?:malware|virus|trojan|ransomware)\b")
@@ -35,7 +47,31 @@ _SUSPICIOUS_EXECUTION = re.compile(
     r"\b(?:suspicious|malicious|unauthorized) (?:powershell|process|script|execution)\b"
 )
 
-_GROUND_TRUTH_FIELDS = {"label", "attack_type"}
+_GROUND_TRUTH_FIELDS = {
+    "label", "attack_type", "ground_truth", "groundtruth", "target",
+    "target_label", "class_label", "is_malicious", "is_attack", "malicious",
+    "attack", "is_threat", "threat_label", "binary_label", "ground_truth_label",
+}
+_GROUND_TRUTH_KEYS_COMPACT = {"label", "attacktype", "groundtruth", "target", "targetlabel",
+                              "classlabel", "ismalicious", "isattack", "malicious", "attack",
+                              "isthreat", "threatlabel", "binarylabel", "groundtruthlabel",
+                              "class", "targetclass", "attacklabel", "anomalylabel", "isanomaly",
+                              "anomaly", "threat", "isbenign", "benign", "y", "incidentid",
+                              "incidentgrade", "alertid", "detectorid", "alerttitle", "category",
+                              "mitretechniques", "evidencerole", "lastverdict", "suspicionlevel"}
+
+
+def _field_number(value: Any, *, maximum: Optional[int] = None) -> Optional[int]:
+    """Parse a nonnegative integer field without trusting malformed input."""
+    if value in (None, ""):
+        return None
+    try:
+        number = float(str(value).strip().replace(",", ""))
+    except (TypeError, ValueError):
+        return None
+    if not number.is_integer() or number < 0 or (maximum is not None and number > maximum):
+        return None
+    return int(number)
 
 
 def detection_text(raw_log: Any) -> str:
@@ -62,6 +98,7 @@ def detection_text(raw_log: Any) -> str:
                 key: strip_ground_truth(item)
                 for key, item in value.items()
                 if str(key).strip().lower().replace("-", "_") not in _GROUND_TRUTH_FIELDS
+                and re.sub(r"[^a-z0-9]", "", str(key).lower()) not in _GROUND_TRUTH_KEYS_COMPACT
             }
         if isinstance(value, list):
             return [strip_ground_truth(item) for item in value]
@@ -70,6 +107,57 @@ def detection_text(raw_log: Any) -> str:
     if isinstance(record, (dict, list)):
         return json.dumps(strip_ground_truth(record), ensure_ascii=False, sort_keys=True, default=str)
     return text
+
+
+def recover_network_fields(raw_log: Any) -> Dict[str, Any]:
+    """Recover whitelisted flow fields from stored structured evidence.
+
+    LogEntry intentionally keeps the original payload in ``raw_log`` rather
+    than adding database columns. This also keeps reprocessing compatible
+    with network records whose optional fields were not persisted separately.
+    Ground-truth keys are removed before extraction.
+    """
+    cleaned = detection_text(raw_log)
+    try:
+        record = json.loads(cleaned)
+    except (json.JSONDecodeError, TypeError):
+        try:
+            record = ast.literal_eval(cleaned)
+        except (ValueError, SyntaxError):
+            return {}
+    if not isinstance(record, dict):
+        return {}
+    values = {re.sub(r"[^a-z0-9_]", "_", str(key).lower()): value for key, value in record.items()}
+    aliases = {
+        "src_ip": ("src_ip", "source_ip", "source_address", "srcip", "client_ip"),
+        "dst_ip": ("dst_ip", "destination_ip", "destination_address", "dstip", "server_ip"),
+        "src_port": ("src_port", "source_port", "srcport"),
+        "dst_port": ("dst_port", "destination_port", "dstport"),
+        "protocol": ("protocol", "network_protocol"),
+        "bytes_sent": ("bytes_sent", "sent_bytes", "orig_bytes"),
+        "bytes_received": ("bytes_received", "received_bytes", "resp_bytes"),
+        "url": ("url", "uri", "request_uri"),
+        "user_agent": ("user_agent", "useragent"),
+        "is_internal_traffic": ("is_internal_traffic", "internal_traffic"),
+    }
+    recovered = {}
+    for output, candidates in aliases.items():
+        value = next((values[key] for key in candidates if values.get(key) not in (None, "")), None)
+        if value is None:
+            continue
+        if output in {"src_ip", "dst_ip"}:
+            value = normalize_ip(value)
+        elif output in {"src_port", "dst_port"}:
+            value = _field_number(value, maximum=65535)
+        elif output in {"bytes_sent", "bytes_received"}:
+            value = _field_number(value)
+        elif output == "protocol":
+            value = str(value).strip().upper()
+        elif output == "is_internal_traffic":
+            value = value if isinstance(value, bool) else str(value).strip().lower() in {"1", "true", "yes", "internal"}
+        if value is not None:
+            recovered[output] = value
+    return recovered
 
 
 def has_suspicious_execution(raw_log: str) -> bool:
@@ -91,6 +179,10 @@ def classify_severity(raw_log: str) -> str:
 
 def classify_event_type(raw_log: str) -> str:
     text = _CLEAN_MALWARE_VERDICT.sub("", detection_text(raw_log).lower())
+    decoded = unquote_plus(text)
+    for event_type, pattern in CONTENT_PATTERNS.items():
+        if pattern.search(text) or pattern.search(decoded):
+            return event_type
     for event_type, keywords in EVENT_TYPE_KEYWORDS.items():
         if event_type == "malware":
             if _MALWARE_WORDS.search(text):
@@ -215,12 +307,36 @@ def normalize(parsed_line: Dict[str, Any]) -> Dict[str, Any]:
     optional_fields = (
         "src_ip", "dst_ip", "src_port", "dst_port", "protocol",
         "bytes_sent", "bytes_received", "user_agent", "url",
-        "is_internal_traffic", "label", "attack_type", "action",
+        "is_internal_traffic", "action",
         "outcome", "hostname", "extra_fields",
     )
+    numeric_fields = {"src_port": 65535, "dst_port": 65535,
+                      "bytes_sent": None, "bytes_received": None}
     for field in optional_fields:
         value = parsed_line.get(field)
         if value is not None:
+            if field in {"src_ip", "dst_ip"}:
+                value = normalize_ip(value)
+                if value is None:
+                    continue
+            elif field in numeric_fields:
+                value = _field_number(value, maximum=numeric_fields[field])
+                if value is None:
+                    continue
+            elif field == "protocol":
+                value = str(value).strip().upper()
+                if not value:
+                    continue
+            elif field == "is_internal_traffic":
+                if isinstance(value, bool):
+                    pass
+                else:
+                    normalized_bool = str(value).strip().lower()
+                    value = True if normalized_bool in {"1", "true", "yes", "internal"} else (
+                        False if normalized_bool in {"0", "false", "no", "external"} else None
+                    )
+                if value is None:
+                    continue
             result[field] = value
 
     return result

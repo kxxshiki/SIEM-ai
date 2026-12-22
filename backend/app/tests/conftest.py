@@ -72,14 +72,69 @@ sys.modules["tests.helpers"] = helpers
 
 @pytest.fixture(scope="session", autouse=True)
 def _schema():
-    with engine.connect() as conn:
-        if conn.execute(text("SELECT current_database()")).scalar_one().lower() != _db_name:
-            pytest.exit("Connected PostgreSQL database differs from the requested test database.", returncode=2)
-        if conn.execute(text("SELECT to_regclass('users')")).scalar_one() is not None:
-            pytest.exit("Use an empty test database. An existing users table was found.", returncode=2)
-    Base.metadata.create_all(bind=engine)
-    yield
-    Base.metadata.drop_all(bind=engine)
+    schema_managed = False
+    try:
+        with engine.connect() as conn:
+            if conn.execute(text("SELECT current_database()")).scalar_one().lower() != _db_name:
+                pytest.exit("Connected PostgreSQL database differs from the requested test database.", returncode=2)
+            tables = conn.scalar(text(
+                "SELECT count(*) FROM information_schema.tables "
+                "WHERE table_schema = 'public' AND table_type = 'BASE TABLE'"
+            ))
+            if tables:
+                pytest.exit("Use an empty isolated PostgreSQL test database.", returncode=2)
+        schema_managed = True
+        Base.metadata.create_all(bind=engine)
+        yield
+    finally:
+        try:
+            if schema_managed:
+                Base.metadata.drop_all(bind=engine)
+        finally:
+            engine.dispose()
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _live_graph_database():
+    """Create a unique opt-in Neo4j test DB and drop only the DB this run created."""
+    if not _live_graph:
+        yield
+        return
+
+    from neo4j import GraphDatabase
+    from app.graph import graph_client
+
+    driver = GraphDatabase.driver(
+        os.environ["SIEM_TEST_NEO4J_URI"],
+        auth=(os.environ["SIEM_TEST_NEO4J_USER"], os.environ["SIEM_TEST_NEO4J_PASSWORD"]),
+        connection_timeout=5,
+    )
+    created = False
+    try:
+        driver.verify_connectivity()
+        with driver.session(database="system") as admin:
+            existing = admin.run("SHOW DATABASES YIELD name RETURN name").value()
+            if _test_graph_name in existing:
+                pytest.exit(
+                    "Use a fresh siem-test-<12 hex digits> Neo4j database name; existing databases are never reused.",
+                    returncode=2,
+                )
+            admin.run(f"CREATE DATABASE `{_test_graph_name}` WAIT 60 SECONDS").consume()
+            created = True
+
+        with driver.session(database=_test_graph_name) as test_db:
+            if test_db.run("MATCH (n) RETURN count(n) AS n").single()["n"]:
+                pytest.exit("New Neo4j test database was not empty.", returncode=2)
+
+        yield
+    finally:
+        graph_client.close_driver()
+        try:
+            if created:
+                with driver.session(database="system") as admin:
+                    admin.run(f"DROP DATABASE `{_test_graph_name}` IF EXISTS WAIT 60 SECONDS").consume()
+        finally:
+            driver.close()
 
 
 @pytest.fixture(scope="session", autouse=True)

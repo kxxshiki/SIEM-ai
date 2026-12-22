@@ -8,6 +8,7 @@ from time import perf_counter
 from app.db.postgres import SessionLocal
 from app.graph import graph_client, graph_schema
 from app.models.alert import Alert
+from app.models.correlation_incident import CorrelationIncident, CorrelationIncidentEvidence
 from app.models.graph_sync_outbox import GraphSyncOutbox
 from app.models.log_entry import LogEntry
 from app.models.upload import Upload
@@ -345,10 +346,10 @@ def test_real_log_upload_flows_through_detection_and_projection_outbox(client, m
         assert db.query(GraphSyncOutbox).count() == 3
 
     if os.environ.get("SIEM_TEST_LIVE_GRAPH") == "1":
-        _verify_live_projection(client, monkeypatch, headers, other, admin)
+        _verify_live_projection(client, monkeypatch, headers, other, admin, payload)
 
 
-def _verify_live_projection(client, monkeypatch, owner, other, admin):
+def _verify_live_projection(client, monkeypatch, owner, other, admin, original_payload):
     uri = settings.NEO4J_URI
     monkeypatch.setattr(settings, "NEO4J_URI", "bolt://127.0.0.1:1")
     graph_client.close_driver()
@@ -403,12 +404,8 @@ def _verify_live_projection(client, monkeypatch, owner, other, admin):
     assert deletion_status["postgresql"] == deletion_status["neo4j"] == deletion_status["dashboard"] == "complete"
     assert graph_client.run_read("MATCH (n) RETURN count(n) AS n") == [{"n": 0}]
 
-    payload = [{"timestamp": "2026-12-06T10:00:00Z", "username": "backup", "ip_address": "203.0.113.77",
-                "platform": "Linux", "raw_log": "Failed password for invalid user backup from 203.0.113.77 port 22 ssh2"},
-               {"timestamp": "2026-12-06T10:00:01Z", "username": "backup", "ip_address": "192.0.2.80",
-                "platform": "Linux", "raw_log": "Accepted publickey for backup from 192.0.2.80 port 53022 ssh2"}]
     reupload = client.post("/api/v1/logs/upload", headers=owner,
-                           files={"file": ("auth.json", json.dumps(payload), "application/json")})
+                           files={"file": ("auth.json", json.dumps(original_payload), "application/json")})
     assert reupload.status_code == 200, reupload.text
     assert reupload.json()["file_results"][0]["logs_saved"] == 2
     session_summary = client.get(SUMMARY, headers=owner).json()
@@ -421,5 +418,10 @@ def _verify_live_projection(client, monkeypatch, owner, other, admin):
     with SessionLocal() as db:
         persisted_logs = db.query(LogEntry).count()
         persisted_alerts = db.query(Alert).count()
+        assert db.query(CorrelationIncident).count() == 0
+        assert db.query(CorrelationIncidentEvidence).count() == 0
     assert persisted_logs == 2 and persisted_alerts == 1
     assert counts == [{"n": persisted_logs}] and alert_counts == [{"n": persisted_alerts}]
+    assert graph_client.run_read(
+        "MATCH (e:Event)-[:TRIGGERED]->(a:Alert) RETURN count(*) AS n"
+    ) == [{"n": 1}]

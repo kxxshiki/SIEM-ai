@@ -1,0 +1,5 @@
+configuration,n,tp,tn,fp,fn,accuracy,precision,recall,f1,false_positive_rate
+all_benign_baseline,2000,0,1920,0,80,0.96,0.0,0.0,0.0,0.0
+rules_only,2000,0,1920,0,80,0.96,0.0,0.0,0.0,0.0
+isolation_forest_only,2000,0,1920,0,80,0.96,0.0,0.0,0.0,0.0
+combined_rules_and_ml,2000,0,1920,0,80,0.96,0.0,0.0,0.0,0.0

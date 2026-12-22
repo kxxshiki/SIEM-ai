@@ -60,3 +60,54 @@ def test_stale_graph_edges_are_not_used(monkeypatch):
 def test_graph_context_outbound_is_pseudonymous():
     signal = ai_investigation.Signal(reference=1, correlated=True, mapped=False, graph_verified=True)
     assert signal.model_dump() == {"reference": 1, "correlated": True, "mapped": False, "graph_verified": True}
+
+
+def test_graph_mode_status_survives_workflow_state_and_unavailable_graph(monkeypatch):
+    from pydantic import SecretStr
+    from app.config import settings
+    from app.core.scope import DataScope
+    from app.db.postgres import SessionLocal
+    from app.models.alert import Alert
+    from app.models.log_entry import LogEntry
+    from app.models.upload import Upload
+    from app.tests.helpers import make_user
+
+    user = make_user("graph-mode-status")
+    with SessionLocal() as db:
+        upload = Upload(username=user.username, owner_id=user.id, session_id="graph-status",
+                        filename="synthetic.log", status="completed", logs_parsed=1, alerts_created=1)
+        db.add(upload)
+        db.flush()
+        event = LogEntry(upload_id=upload.id, event_type="brute_force", ip_address="192.0.2.45",
+                         username="synthetic-user", raw_log="SYNTHETIC-PRIVATE-CANARY")
+        db.add(event)
+        db.flush()
+        alert = Alert(log_id=event.id, upload_id=upload.id, alert_type="test", rule_name="test",
+                      severity="high", risk_score=75, status="NEW")
+        db.add(alert)
+        db.commit()
+        alert_id, upload_id = alert.id, upload.id
+
+    monkeypatch.setattr(ai_investigation.graph_client, "run_read", lambda *_: None)
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", SecretStr("synthetic-test-key"))
+    outbound = []
+
+    def provider(request):
+        outbound.append(request.model_dump())
+        return ai_investigation.ProviderAnswer(recommendations=[
+            ai_investigation.Recommendation(step="review_source", references=[1]),
+        ])
+
+    monkeypatch.setattr(ai_investigation, "_provider_request", provider)
+    scope = DataScope(mode="user", upload_ids=[upload_id], logs=1, alerts=1, key="graph-status-test")
+    with SessionLocal() as db:
+        result = ai_investigation.investigate(
+            db, scope, user.id, alert_id=alert_id, evidence_mode="postgres_graph",
+        )
+
+    assert result.evidence_mode == "postgres_graph"
+    assert result.graph_context_status == "unavailable"
+    assert outbound[0]["signals"] == [{
+        "reference": 1, "correlated": False, "mapped": False, "graph_verified": False,
+    }]
+    assert "SYNTHETIC-PRIVATE-CANARY" not in str(outbound)

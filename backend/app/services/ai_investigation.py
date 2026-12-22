@@ -106,6 +106,7 @@ class Workflow(TypedDict, total=False):
     alert_id: int | None
     focus: Focus
     evidence_mode: EvidenceMode
+    graph_context_status: str
     account_id: int
     evidence: list[Evidence]
     outbound: Outbound
