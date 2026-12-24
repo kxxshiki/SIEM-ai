@@ -1,5 +1,6 @@
 import logging
 from datetime import datetime
+from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -42,11 +43,10 @@ for _quiet_logger in (
     logging.getLogger(_quiet_logger).setLevel(logging.ERROR)
 
 from app.db.postgres import engine, SessionLocal
-from app.db.base import Base
 from app.config import settings
 from app.core.password_policy import password_problems
 
-# Import all models so SQLAlchemy registers them before create_all()
+# Import models so SQLAlchemy metadata and Alembic see the complete schema.
 from app.ml.models.user import User, UserRole, UserStatus
 from app.ml.models.audit_log import AuditLog
 from app.models.log_entry import LogEntry
@@ -234,8 +234,18 @@ def on_startup():
         connection.exec_driver_sql("SELECT 1")
     logging.getLogger("siem.database").info("PostgreSQL connected.")
 
-    # Create database tables.
-    Base.metadata.create_all(bind=engine)
+    # Schema changes are applied explicitly by the deployment entrypoint with
+    # Alembic. Startup never creates or mutates tables implicitly.
+    if settings.is_production:
+        from alembic.config import Config
+        from alembic import command
+        from sqlalchemy import inspect
+
+        alembic_cfg = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
+        alembic_cfg.set_main_option("sqlalchemy.url", settings.DATABASE_URL.replace("%", "%%"))
+        if not inspect(engine).has_table("alembic_version"):
+            raise RuntimeError("Database is not initialized; run the documented Alembic bootstrap before starting production")
+        command.check(alembic_cfg)
 
     db = SessionLocal()
     try:

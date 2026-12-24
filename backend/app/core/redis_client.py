@@ -5,6 +5,7 @@ Redis client utilities for caching, rate limiting, and rule-engine counters.
 
 import json
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, urlsplit
 
 import redis
 
@@ -14,12 +15,17 @@ from app.config import settings
 redis_client = None
 
 if settings.REDIS_ENABLED:
+    redis_options = {}
+    ca_file = (parse_qs(urlsplit(settings.REDIS_URL).query).get("ssl_ca_certs") or [None])[0]
+    if ca_file:
+        redis_options["ssl_ca_certs"] = ca_file
     redis_client = redis.from_url(
         settings.REDIS_URL,
         decode_responses=True,
         socket_connect_timeout=2,
         socket_timeout=2,
         health_check_interval=30,
+        **redis_options,
     )
 
 

@@ -1,0 +1,113 @@
+name: SIEM CI
+
+on:
+  push:
+    branches: [main, "deployment/**"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: SIEM-ai/backend
+    services:
+      postgres:
+        image: postgres:16.6-alpine
+        env:
+          POSTGRES_DB: siem_test
+          POSTGRES_USER: siem_test
+          POSTGRES_PASSWORD: ci-only-password
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U siem_test -d siem_test"
+          --health-interval 10s --health-timeout 5s --health-retries 10
+    env:
+      DATABASE_URL: postgresql+psycopg2://siem_test:ci-only-password@127.0.0.1:5432/siem_test
+      ENV: development
+      REDIS_ENABLED: "false"
+      DEV_CONSOLE_DELIVERY: "true"
+      GEMINI_API_KEY: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: pip
+          cache-dependency-path: SIEM-ai/backend/requirements.txt
+      - run: pip install -r requirements.txt
+      - run: pip check
+      - run: pytest -q app/tests unit_tests
+
+  frontend:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: SIEM-ai/frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: SIEM-ai/frontend/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+
+  deployment-integration:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Validate Compose
+        working-directory: SIEM-ai
+        run: |
+          cp .env.production.example .env.production
+          printf '\nDATABASE_URL=postgresql+psycopg2://siem:ci-pg@postgres:5432/siem?sslmode=verify-full&sslrootcert=/run/siem-tls/postgres-ca.crt\nREDIS_URL=rediss://:ci-redis@redis:6379/0?ssl_cert_reqs=required&ssl_ca_certs=/run/siem-tls/ca.crt\nNEO4J_URI=bolt+s://neo4j:7687\n' >> .env.production
+          docker compose config --quiet
+      - uses: docker/build-push-action@v6
+        with:
+          context: ./SIEM-ai
+          file: ./SIEM-ai/Dockerfile
+          push: false
+          tags: siem-backend:ci
+      - name: Generate test TLS material and start disposable services
+        working-directory: SIEM-ai
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y openssl
+          deploy/generate-certs.sh deploy/tls
+          cat > .env.production <<'EOF'
+          DOMAIN=api.example.com
+          POSTGRES_DB=siem
+          POSTGRES_USER=siem
+          POSTGRES_PASSWORD=ci-pg
+          REDIS_PASSWORD=ci-redis
+          NEO4J_USER=neo4j
+          NEO4J_PASSWORD=ci-neo4j-password
+          TRUSTED_PROXY_CIDR=172.30.0.0/24
+          ENV=production
+          SECRET_KEY=ci-only-secret-key-012345678901234567890123456789
+          FRONTEND_URL=https://siem.example.com
+          BACKEND_URL=https://api.example.com
+          CORS_ORIGINS=https://siem.example.com
+          DEV_CONSOLE_DELIVERY=false
+          SEED_DEFAULT_USERS=false
+          AI_PROVIDER=gemini
+          GEMINI_API_KEY=ci-only
+          EOF
+          docker compose up -d postgres redis neo4j
+          deploy/bootstrap-migrations.sh
+          docker compose up -d backend
+          docker compose exec -T backend python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"
+          docker compose exec -T backend python -c "from app.db.postgres import engine; print(engine.connect().exec_driver_sql('SHOW ssl').scalar())"
+          docker compose exec -T backend python -c "from app.core.limiter import _redis; assert _redis().ping()"
+          docker compose exec -T backend python -c "from app.graph.graph_client import check_connectivity; assert check_connectivity(force=True)"
+          docker compose run --rm --no-deps backend alembic check
+          docker compose down -v
+          rm -rf deploy/tls .env.production

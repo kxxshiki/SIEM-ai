@@ -22,9 +22,12 @@ def _redis():
     if not settings.is_production and time.time() < _down_until:
         return None  # Redis failed a moment ago; do not wait for it again
     if _client is None:
+        from urllib.parse import parse_qs, urlsplit
+        ca_file = (parse_qs(urlsplit(settings.REDIS_URL).query).get("ssl_ca_certs") or [None])[0]
         _client = redis.Redis.from_url(
             settings.REDIS_URL, decode_responses=True,
             socket_timeout=0.3, socket_connect_timeout=0.3,
+            **({"ssl_ca_certs": ca_file} if ca_file else {}),
         )
     return _client
 

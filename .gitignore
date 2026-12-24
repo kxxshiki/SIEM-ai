@@ -32,3 +32,12 @@ Thumbs.db
 *.p12
 *.key
 .siem_uploads/
+.env.production
+.env.production.*
+frontend/.env.production
+backend/.env.production
+deploy/tls/**
+!deploy/tls/.gitkeep
+backups/
+*.rdb
+*.dump
