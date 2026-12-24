@@ -8,7 +8,7 @@ Vercel serves the React SPA. Set `VITE_API_URL` to the **API base URL including 
 
 Caddy on the VM terminates public HTTPS for `api.example.com` and proxies API requests to the backend. Backend Uvicorn trusts forwarded headers only from `TRUSTED_PROXY_CIDR`. PostgreSQL, Neo4j and Redis are on an internal Compose network and have no published host ports. Their certificates are issued by a private CA with SANs `DNS:postgres`, `DNS:neo4j`, and `DNS:redis`. PostgreSQL retains `sslmode=verify-full`; Redis uses authenticated `rediss` and a required CA; Neo4j uses `bolt+s`. Backend CA files are mounted read-only. No verification is disabled.
 
-Redis uses password authentication and server-authenticated TLS; it does not request client certificates. Its health check and both backend clients verify the CA and the `redis` hostname. The Redis image adds the OpenSSL command-line tool for the health check without upgrading existing packages.
+Redis uses password authentication and server-authenticated TLS; it does not request client certificates. Its health check and both backend clients verify the CA and the `redis` hostname. The Redis image adds the OpenSSL command-line tool for the health check, preserving installed package names and Redis versions while allowing compatible dependency updates.
 
 ## VM setup commands
 
