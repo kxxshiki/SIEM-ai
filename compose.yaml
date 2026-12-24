@@ -24,10 +24,12 @@ services:
   neo4j:
     image: neo4j:5.26.0-community
     restart: unless-stopped
+    entrypoint: ["tini", "-g", "--", "/bin/sh", "/run/siem-neo4j-init.sh"]
+    command: ["neo4j"]
     environment:
       NEO4J_AUTH: ${NEO4J_USER:?set NEO4J_USER}/${NEO4J_PASSWORD:?set NEO4J_PASSWORD}
       NEO4J_dbms_ssl_policy_bolt_enabled: "true"
-      NEO4J_dbms_ssl_policy_bolt_base__directory: /var/lib/neo4j/certificates/bolt
+      NEO4J_dbms_ssl_policy_bolt_base__directory: /run/siem-neo4j-tls/bolt
       NEO4J_dbms_ssl_policy_bolt_private__key: private.key
       NEO4J_dbms_ssl_policy_bolt_public__certificate: public.crt
       NEO4J_dbms_ssl_policy_bolt_trusted__dir: trusted
@@ -37,12 +39,15 @@ services:
       - neo4j_data:/data
       - neo4j_logs:/logs
       - ./backups:/backups
-      - ./deploy/tls/neo4j:/var/lib/neo4j/certificates/bolt:ro
+      - ./deploy/tls/neo4j:/run/siem-neo4j-source:ro
+      - ./deploy/neo4j-init-tls.sh:/run/siem-neo4j-init.sh:ro
+    tmpfs:
+      - /run/siem-neo4j-tls:mode=0700
     networks: [data]
     healthcheck:
-      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/127.0.0.1/7687' 2>/dev/null"]
+      test: ["CMD-SHELL", "NEO4J_USERNAME=\"$${NEO4J_AUTH%%/*}\" NEO4J_PASSWORD=\"$${NEO4J_AUTH#*/}\" JAVA_TOOL_OPTIONS='-Djavax.net.ssl.trustStore=/run/siem-neo4j-tls/health-truststore.p12 -Djavax.net.ssl.trustStorePassword=siem-health' cypher-shell -a bolt+s://neo4j:7687 'RETURN 1' >/dev/null 2>&1"]
       interval: 20s
-      timeout: 10s
+      timeout: 20s
       retries: 10
       start_period: 60s
 

@@ -122,6 +122,38 @@ jobs:
           docker compose exec -T backend python -c "from app.db.postgres import engine; from sqlalchemy import text; c=engine.connect(); assert c.scalar(text('SELECT ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid()')); c.close()"
           docker compose exec -T backend python -c "from app.core.limiter import _redis; assert _redis().ping()"
           docker compose exec -T backend python -c "from app.graph.graph_client import check_connectivity; assert check_connectivity(force=True)"
+          docker compose exec -T neo4j sh -ec 'test "$(stat -c "%u:%g:%a" /run/siem-neo4j-tls/bolt/private.key)" = 7474:7474:600'
+          docker compose exec -T backend python - <<'PY'
+          import ssl
+          from neo4j import GraphDatabase
+          from neo4j.exceptions import AuthError, ServiceUnavailable
+          from app.config import settings
+
+          def driver(context, password):
+              return GraphDatabase.driver(
+                  'bolt://neo4j:7687', auth=(settings.NEO4J_USER, password),
+                  ssl_context=context, connection_timeout=5, max_transaction_retry_time=0,
+              )
+
+          trusted = ssl.create_default_context(cafile=settings.NEO4J_CA_CERT)
+          with driver(trusted, settings.NEO4J_PASSWORD) as db:
+              with db.session() as session:
+                  assert session.run('RETURN 1 AS value').single()['value'] == 1
+          with driver(trusted, 'incorrect-ci-password') as db:
+              try:
+                  db.verify_connectivity()
+              except AuthError:
+                  pass
+              else:
+                  raise AssertionError('Neo4j accepted an incorrect password')
+          with driver(ssl.create_default_context(), settings.NEO4J_PASSWORD) as db:
+              try:
+                  db.verify_connectivity()
+              except (ServiceUnavailable, ssl.SSLError):
+                  pass
+              else:
+                  raise AssertionError('Neo4j accepted an untrusted certificate')
+          PY
           docker compose run --rm --no-deps backend alembic check
       - name: Collect logs on failure
         if: failure()

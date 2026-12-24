@@ -22,6 +22,8 @@ sudo ./deploy/generate-certs.sh deploy/tls
 
 The certificate script refuses to overwrite an existing CA key. Protect `deploy/tls/ca.key` offline after issuance; it is gitignored. Generated server keys are assigned to service UIDs and are never committed.
 
+Neo4j copies its read-only certificate sources to a private container tmpfs on startup. After rotating its certificates, restart the Neo4j container so it reloads the key, certificate, and health-check truststore.
+
 Create the Compose environment file without placing values in shell history:
 
 ```sh
