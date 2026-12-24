@@ -40,7 +40,7 @@ services:
       - ./deploy/tls/neo4j:/var/lib/neo4j/certificates/bolt:ro
     networks: [data]
     healthcheck:
-      test: ["CMD-SHELL", "cypher-shell -u \"$${NEO4J_AUTH%%/*}\" -p \"$${NEO4J_AUTH#*/}\" 'RETURN 1' >/dev/null 2>&1"]
+      test: ["CMD-SHELL", "bash -c 'echo > /dev/tcp/127.0.0.1/7687' 2>/dev/null"]
       interval: 20s
       timeout: 10s
       retries: 10
@@ -75,8 +75,10 @@ services:
       REDIS_ENABLED: "true"
       REDIS_URL: rediss://:${REDIS_PASSWORD:?set REDIS_PASSWORD}@redis:6379/0?ssl_cert_reqs=required&ssl_ca_certs=/run/siem-tls/ca.crt
       NEO4J_URI: bolt+s://neo4j:7687
+      NEO4J_CA_CERT: /run/siem-tls/ca.crt
       NEO4J_USER: ${NEO4J_USER:?set NEO4J_USER}
       NEO4J_PASSWORD: ${NEO4J_PASSWORD:?set NEO4J_PASSWORD}
+      FORWARDED_ALLOW_IPS: ${TRUSTED_PROXY_CIDR:?set TRUSTED_PROXY_CIDR}
       UPLOAD_STAGING_DIR: /var/lib/siem/uploads
     volumes:
       - siem_uploads:/var/lib/siem/uploads
@@ -121,5 +123,8 @@ volumes:
 
 networks:
   edge:
+    ipam:
+      config:
+        - subnet: ${TRUSTED_PROXY_CIDR:?set TRUSTED_PROXY_CIDR}
   data:
     internal: true

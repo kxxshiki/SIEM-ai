@@ -1,13 +1,16 @@
 from datetime import datetime
 
-from sqlalchemy import Column, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint
+from sqlalchemy import Column, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint, text
 
 from app.db.base import Base
 
 
 class Feedback(Base):
     __tablename__ = "feedback"
-    __table_args__ = (UniqueConstraint("user_id", "submission_key", name="uq_feedback_user_submission"),)
+    __table_args__ = (
+        UniqueConstraint("user_id", "submission_key", name="uq_feedback_user_submission"),
+        Index("ix_feedback_created_id", text("created_at DESC"), text("id DESC")),
+    )
     submission_key = Column(String(36), nullable=True)
 
     id = Column(Integer, primary_key=True, index=True)

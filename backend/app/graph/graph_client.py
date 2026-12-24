@@ -3,6 +3,7 @@
 import logging
 import os
 import socket
+import ssl
 import subprocess
 import threading
 import time
@@ -74,9 +75,17 @@ def get_driver():
             _last_error = "Neo4j configuration is incomplete (URI, user, or password missing)."
             return None
         try:
+            uri = settings.NEO4J_URI
+            tls_options = {}
+            if settings.NEO4J_CA_CERT:
+                if not uri.startswith(("bolt+s://", "neo4j+s://")):
+                    raise ValueError("A Neo4j CA requires a verified TLS URI")
+                uri = uri.replace("+s://", "://", 1)
+                tls_options["ssl_context"] = ssl.create_default_context(cafile=settings.NEO4J_CA_CERT)
             _driver = GraphDatabase.driver(
-                settings.NEO4J_URI,
+                uri,
                 auth=basic_auth(settings.NEO4J_USER, settings.NEO4J_PASSWORD),
+                **tls_options,
                 max_connection_pool_size=20,
                 connection_timeout=settings.NEO4J_CONNECT_TIMEOUT_SECONDS,
                 connection_acquisition_timeout=2 * settings.NEO4J_CONNECT_TIMEOUT_SECONDS,

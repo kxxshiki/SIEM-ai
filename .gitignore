@@ -7,6 +7,7 @@ __pycache__/
 .env
 .env.*
 !.env.example
+!.env.production.example
 
 # Node
 node_modules/
@@ -34,8 +35,12 @@ Thumbs.db
 .siem_uploads/
 .env.production
 .env.production.*
+!.env.production.example
 frontend/.env.production
 backend/.env.production
+datasets/
+**/datasets/
+*.csv
 deploy/tls/**
 !deploy/tls/.gitkeep
 backups/

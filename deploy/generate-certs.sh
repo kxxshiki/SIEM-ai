@@ -14,6 +14,7 @@ openssl genrsa -out "$out/ca.key" 4096
 openssl req -x509 -new -nodes -key "$out/ca.key" -sha256 -days 3650 \
   -subj "/CN=SIEM internal deployment CA" -out "$out/ca.crt"
 chmod 600 "$out/ca.key"
+chmod 644 "$out/ca.crt"
 
 issue() {
   name=$1
@@ -25,6 +26,7 @@ issue() {
   openssl x509 -req -in "$dir/server.csr" -CA "$out/ca.crt" -CAkey "$out/ca.key" \
     -CAcreateserial -out "$dir/server.crt" -days 825 -sha256 -extfile "$dir/server.ext"
   cp "$out/ca.crt" "$dir/ca.crt"
+  chmod 644 "$dir/server.crt" "$dir/ca.crt"
   chmod 600 "$dir/server.key"
   rm -f "$dir/server.csr" "$dir/server.ext"
 }
@@ -36,6 +38,7 @@ cp "$out/neo4j/ca.crt" "$out/neo4j/trusted/ca.crt"
 cp "$out/neo4j/server.key" "$out/neo4j/private.key"
 cp "$out/neo4j/server.crt" "$out/neo4j/public.crt"
 chmod 600 "$out/neo4j/private.key"
+chmod 644 "$out/neo4j/public.crt" "$out/neo4j/trusted/ca.crt"
 
 # Official images run services under fixed unprivileged UIDs. Restrict server
 # keys to their owning service accounts while leaving only CA certificates

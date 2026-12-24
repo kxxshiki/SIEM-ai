@@ -1,4 +1,4 @@
-name: SIEM CI
+﻿name: SIEM CI
 
 on:
   push:
@@ -14,23 +14,24 @@ jobs:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: SIEM-ai/backend
+        working-directory: backend
     services:
       postgres:
         image: postgres:16.6-alpine
         env:
-          POSTGRES_DB: siem_test
-          POSTGRES_USER: siem_test
+          POSTGRES_DB: siem_ci
+          POSTGRES_USER: siem_ci
           POSTGRES_PASSWORD: ci-only-password
         ports: ["5432:5432"]
         options: >-
-          --health-cmd "pg_isready -U siem_test -d siem_test"
+          --health-cmd "pg_isready -U siem_ci -d siem_ci"
           --health-interval 10s --health-timeout 5s --health-retries 10
     env:
-      DATABASE_URL: postgresql+psycopg2://siem_test:ci-only-password@127.0.0.1:5432/siem_test
+      DATABASE_URL: postgresql+psycopg2://siem_ci:ci-only-password@127.0.0.1:5432/siem_ci
+      TEST_DATABASE_URL: postgresql+psycopg2://siem_ci:ci-only-password@127.0.0.1:5432/siem_ci_test
       ENV: development
       REDIS_ENABLED: "false"
-      DEV_CONSOLE_DELIVERY: "true"
+      DEV_CONSOLE_DELIVERY: "false"
       GEMINI_API_KEY: ""
     steps:
       - uses: actions/checkout@v4
@@ -38,50 +39,59 @@ jobs:
         with:
           python-version: "3.10"
           cache: pip
-          cache-dependency-path: SIEM-ai/backend/requirements.txt
+          cache-dependency-path: backend/requirements.txt
       - run: pip install -r requirements.txt
       - run: pip check
+      - name: Verify fresh installation and migration
+        run: |
+          python -m app.scripts.fresh_install
+          alembic upgrade head
+          alembic check
+          if python -m app.scripts.fresh_install; then
+            echo 'Fresh installation unexpectedly accepted an existing schema' >&2
+            exit 1
+          fi
+      - name: Verify corrective upgrade on a legacy-shaped schema
+        run: |
+          python -c "from app.db.postgres import engine; from sqlalchemy import text; c=engine.connect(); t=c.begin(); c.execute(text('ALTER TABLE alerts DROP CONSTRAINT alerts_upload_id_fkey')); c.execute(text('DROP INDEX ix_alerts_alert_type')); c.execute(text(\"UPDATE alembic_version SET version_num='20261215_01'\")); t.commit(); c.close()"
+          alembic upgrade head
+          alembic check
+      - name: Create separate empty regression database
+        run: python -c "from sqlalchemy import create_engine, text; e=create_engine('${{ env.DATABASE_URL }}', isolation_level='AUTOCOMMIT'); c=e.connect(); c.execute(text('CREATE DATABASE siem_ci_test')); c.close(); e.dispose()"
       - run: pytest -q app/tests unit_tests
 
   frontend:
     runs-on: ubuntu-latest
     defaults:
       run:
-        working-directory: SIEM-ai/frontend
+        working-directory: frontend
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 20
           cache: npm
-          cache-dependency-path: SIEM-ai/frontend/package-lock.json
+          cache-dependency-path: frontend/package-lock.json
       - run: npm ci
       - run: npm test
       - run: npm run build
 
   deployment-integration:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      COMPOSE_ENV_FILES: .env.production
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
-      - name: Validate Compose
-        working-directory: SIEM-ai
-        run: |
-          cp .env.production.example .env.production
-          printf '\nDATABASE_URL=postgresql+psycopg2://siem:ci-pg@postgres:5432/siem?sslmode=verify-full&sslrootcert=/run/siem-tls/postgres-ca.crt\nREDIS_URL=rediss://:ci-redis@redis:6379/0?ssl_cert_reqs=required&ssl_ca_certs=/run/siem-tls/ca.crt\nNEO4J_URI=bolt+s://neo4j:7687\n' >> .env.production
-          docker compose config --quiet
       - uses: docker/build-push-action@v6
         with:
-          context: ./SIEM-ai
-          file: ./SIEM-ai/Dockerfile
-          push: false
-          tags: siem-backend:ci
-      - name: Generate test TLS material and start disposable services
-        working-directory: SIEM-ai
+          context: .
+          file: ./Dockerfile
+          load: true
+          tags: siem-backend:local
+      - name: Configure disposable services
         run: |
-          sudo apt-get update
-          sudo apt-get install -y openssl
-          deploy/generate-certs.sh deploy/tls
           cat > .env.production <<'EOF'
           DOMAIN=api.example.com
           POSTGRES_DB=siem
@@ -101,13 +111,21 @@ jobs:
           AI_PROVIDER=gemini
           GEMINI_API_KEY=ci-only
           EOF
-          docker compose up -d postgres redis neo4j
+          sudo deploy/generate-certs.sh deploy/tls
+          docker compose config --quiet
+      - name: Exercise migrations, services and verified TLS
+        run: |
+          docker compose up -d --wait postgres redis neo4j
           deploy/bootstrap-migrations.sh
-          docker compose up -d backend
+          docker compose up -d --wait backend
           docker compose exec -T backend python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"
-          docker compose exec -T backend python -c "from app.db.postgres import engine; print(engine.connect().exec_driver_sql('SHOW ssl').scalar())"
+          docker compose exec -T backend python -c "from app.db.postgres import engine; from sqlalchemy import text; c=engine.connect(); assert c.scalar(text('SELECT ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid()')); c.close()"
           docker compose exec -T backend python -c "from app.core.limiter import _redis; assert _redis().ping()"
           docker compose exec -T backend python -c "from app.graph.graph_client import check_connectivity; assert check_connectivity(force=True)"
           docker compose run --rm --no-deps backend alembic check
-          docker compose down -v
-          rm -rf deploy/tls .env.production
+      - name: Collect logs on failure
+        if: failure()
+        run: docker compose logs --no-color --tail=100
+      - name: Remove disposable services and volumes
+        if: always()
+        run: docker compose down -v --remove-orphans

@@ -13,6 +13,7 @@ from sqlalchemy import (
 )
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
+from sqlalchemy import text
 
 from app.db.base import Base
 
@@ -31,6 +32,12 @@ class Alert(Base):
     __tablename__ = "alerts"
     __table_args__ = (
         Index("ix_alerts_ip_status", "ip_address", "status"),
+        Index("ix_alerts_created_id", text("created_at DESC"), text("id DESC")),
+        Index("ix_alerts_analysis_history", text("COALESCE(investigated_at, created_at) DESC"), text("id DESC"), postgresql_where=text("investigation_reason IS NOT NULL")).ddl_if(dialect="postgresql"),
+        Index("ix_alerts_mitre_time", "mitre_technique_fk", text("created_at DESC"), text("id DESC"), postgresql_where=text("mitre_technique_fk IS NOT NULL")).ddl_if(dialect="postgresql"),
+        Index("ix_alerts_risk_recent", text("risk_score DESC"), text("id DESC")),
+        Index("ix_alerts_rule_created", "rule_name", text("created_at DESC"), text("id DESC")),
+        Index("ix_alerts_severity_lower", text("lower(severity::text)")).ddl_if(dialect="postgresql"),
     )
 
     # Primary Key
@@ -72,12 +79,12 @@ class Alert(Base):
 
     # Investigation Information
     confidence_score = Column(Float, nullable=True)
-    investigation_result = Column(String(100), nullable=True)
+    investigation_result = Column(Text, nullable=True)
     investigation_reason = Column(Text, nullable=True)
     detected_by = Column(String(100), nullable=True)
     related_event_count = Column(Integer, nullable=True, default=0)
-    recommended_action = Column(String(255), nullable=True)
-    investigated_by = Column(String(100), nullable=True)
+    recommended_action = Column(Text, nullable=True)
+    investigated_by = Column(String(255), nullable=True)
     investigated_at = Column(DateTime(timezone=True), nullable=True)
     resolved_at = Column(DateTime(timezone=True), nullable=True)
 

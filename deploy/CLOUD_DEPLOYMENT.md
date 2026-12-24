@@ -14,7 +14,7 @@ These commands assume Ubuntu/Debian Linux, an already provisioned free VM, DNS A
 
 ```sh
 git clone <your-authorized-repository-url> siem
-cd siem/SIEM-ai
+cd siem
 git switch deployment/cloud-setup
 sudo install -d -m 0700 deploy/tls
 sudo ./deploy/generate-certs.sh deploy/tls
@@ -28,13 +28,14 @@ Create the Compose environment file without placing values in shell history:
 cp .env.production.example .env.production
 chmod 600 .env.production
 ${EDITOR:-vi} .env.production
+export COMPOSE_ENV_FILES=.env.production
 ```
 
-Set `DOMAIN=api.example.com`, long unique `POSTGRES_PASSWORD`, `REDIS_PASSWORD`, `NEO4J_PASSWORD`, `NEO4J_USER=neo4j`, and `TRUSTED_PROXY_CIDR` to the exact Compose `edge` network subnet (inspect with `docker network inspect siem_edge`; do not use `*`). Copy `backend/.env.example` settings into `.env.production` as well. Set `ENV=production`, random 32+ character `SECRET_KEY`, public HTTPS `FRONTEND_URL`, `BACKEND_URL`, exact `CORS_ORIGINS`, `AI_PROVIDER=gemini`, the Gemini API key, SMTP settings for email OTP, and `SEED_DEFAULT_USERS=false`. Compose supplies internal TLS URLs and credentials. Do not put secrets into Git or command arguments.
+Set `DOMAIN=api.example.com`, long unique URL-safe `POSTGRES_PASSWORD`, `REDIS_PASSWORD`, `NEO4J_PASSWORD`, `NEO4J_USER=neo4j`, and `TRUSTED_PROXY_CIDR` to the dedicated Compose `edge` network subnet (do not use `*` or an overlapping subnet); Compose configures this subnet and Uvicorn trusts only that range. Copy `backend/.env.example` settings into `.env.production` as well. Set `ENV=production`, random 32+ character `SECRET_KEY`, public HTTPS `FRONTEND_URL`, `BACKEND_URL`, exact `CORS_ORIGINS`, `AI_PROVIDER=gemini`, the Gemini API key, SMTP settings for email OTP, and `SEED_DEFAULT_USERS=false`. Compose supplies internal TLS URLs and credentials. Do not put secrets into Git or command arguments.
 
 ### Database migration safety
 
-The legacy app used `Base.metadata.create_all()` at startup. Current first Alembic revision (`20261017_01`) is an **incremental legacy-schema migration**, not a baseline for an empty database. Do not run `alembic upgrade head` on an empty database or stamp a database you have not inspected. The bootstrap handles two cases: on a truly empty database it imports current model metadata, runs `create_all`, then stamps head; on a recognized legacy schema it stamps only revision `20261017_01` and runs the subsequent migrations. Versioned databases only upgrade. Unknown/partial schemas are refused. The fresh path preserves historical create_all semantics and produces a current schema, but it is not represented by a standalone Alembic baseline revision; changing migration ancestry would break existing databases, so the current chain remains untouched.
+The first historical revision (`20261017_01`) is an incremental legacy-schema migration. For an empty PostgreSQL schema, the bootstrap applies the frozen `20261215` baseline and records its matching revision in the same transaction, then runs later revisions. Existing versioned databases use the historical chain. Recognized unversioned legacy databases run the entire chain from its first revision; unknown schemas are refused. Never stamp an unverified database. The corrective revision refuses orphaned or incompatible alert upload references rather than changing data. Its concurrent index builds can commit independently. An interrupted build can leave an invalid index; inspect and remove any invalid index reported by the migration before retrying.
 
 For an existing database created by the legacy app, take and verify a backup first, then run the guarded compatibility bootstrap:
 
@@ -45,7 +46,7 @@ For an existing database created by the legacy app, take and verify a backup fir
 ./deploy/migrate.sh check
 ```
 
-The bootstrap checks expected legacy tables and baseline `users` columns before stamping the known initial revision and applying remaining revisions. Review the migration source and backup before production use; these guards do not prove arbitrary schema equivalence. The script’s fresh-schema path is based on current SQLAlchemy metadata and must still be tested by CI against disposable PostgreSQL before use.
+The unversioned legacy check recognizes only a minimum set of tables and user columns; it cannot prove arbitrary schemas are compatible. Review the migration and verify a backup before upgrading. The baseline refuses a nonempty schema, including existing relations and enum types.
 
 After migrations:
 
@@ -74,16 +75,10 @@ Redis restore is not automated; stop Redis, safely replace its RDB in the persis
 
 ## CI and local validation
 
-GitHub Actions runs backend/frontend tests, builds the image, validates Compose, and has a disposable TLS integration job. Review that workflow in GitHub after pushing through your normal process; no push was performed. Local Docker validation was not run because Docker installation is prohibited. Existing local frontend Vitest currently fails at esbuild startup due sandbox path access; CI on Ubuntu is the supported test path and must pass before merge.
-
-## Repository audit
-
-`frontend/.env.production` remains Git-tracked and appears in history; its value was not inspected or printed. It is now ignored for future adds, but ignore rules do not untrack it. Three tracked research result CSVs exist under `research/evaluation/results/`; content checks found no common API-key/private-key patterns. These aggregate metrics are research outputs, not input dataset corpora. No removal or history rewrite was done. Review the tracked env file and CSVs yourself before deciding whether to remove them from future commits; rotate any credential that may have been exposed historically.
+GitHub Actions runs the backend regression suite with its own empty PostgreSQL database, verifies the frozen baseline and Alembic head on PostgreSQL 16, builds the frontend and container, and exercises the Compose services over TLS. GitHub-hosted execution is required to validate the Docker integration job. Raw datasets, environment files, keys, backups, and logs are excluded from new commits and the container build context. The tracked research CSV files contain aggregate evaluation results.
 
 ## Remaining manual decisions
 
 - Confirm a genuinely free VM is available to you without a paid plan/trial and provide DNS.
 - Provision Docker/Compose on that VM and create the `.env.production` values securely.
 - Rehearse TLS, pinned image compatibility, migrations, and restore on disposable services; CI has not yet run.
-- Decide how to handle the already-tracked `frontend/.env.production` after reviewing it privately.
-- Establish a reviewed baseline migration before supporting empty-database initialization.

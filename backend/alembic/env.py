@@ -1,43 +1,21 @@
 
 from logging.config import fileConfig
+import importlib
+import pkgutil
 
 from alembic import context
 from sqlalchemy import engine_from_config, pool
 
 from app.config import settings
 from app.db.base import Base
+import app.models as application_models
+import app.ml.models as ml_models
 
-# Register SQLAlchemy models so Alembic can discover their metadata.
-from app.ml.models.user import User
-from app.ml.models.audit_log import AuditLog
-
-from app.models.alert import Alert
-from app.models.analysis_run import AnalysisRun
-from app.models.auth_challenge import AuthChallenge
-from app.models.log_entry import LogEntry
-from app.models.mitre_technique import MitreTechnique
-from app.models.upload import Upload
-from app.models.graph_sync_outbox import GraphSyncOutbox
-from app.models.login_limit import LoginLimit
-from app.models.feedback import Feedback, FeedbackHistory
-from app.models.detection_rule import DetectionRule
-
-# Import these models if these files/classes exist in your project.
-# They were previously reported as existing tables by Alembic.
-try:
-    from app.models.auth_challenge import OTPLoginChallenge
-except ImportError:
-    OTPLoginChallenge = None
-
-try:
-    from app.models.auth_challenge import SignupEmailCode
-except ImportError:
-    SignupEmailCode = None
-
-try:
-    from app.models.oauth_identity import OAuthIdentity
-except ImportError:
-    OAuthIdentity = None
+# Import every model module. Partial registration makes `alembic check` report
+# valid application tables as removed and can produce an incomplete baseline.
+for package in (application_models, ml_models):
+    for module in pkgutil.iter_modules(package.__path__):
+        importlib.import_module(f"{package.__name__}.{module.name}")
 
 
 config = context.config

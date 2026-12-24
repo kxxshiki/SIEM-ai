@@ -26,14 +26,9 @@ PY
 
 case "$mode" in
   versioned) exec "$(dirname "$0")/migrate.sh" upgrade ;;
-  legacy)
-    docker compose run --rm --no-deps backend alembic stamp 20261017_01
+  legacy) exec "$(dirname "$0")/migrate.sh" upgrade ;;
+  empty)
+    docker compose run --rm --no-deps backend python -m app.scripts.fresh_install
     exec "$(dirname "$0")/migrate.sh" upgrade
     ;;
-  empty)
-    echo "Fresh database initialization is blocked: Alembic has no reviewed baseline migration. Refusing create_all followed by stamp." >&2
-    exit 1
-    ;;
 esac
-
-exec "$(dirname "$0")/migrate.sh" check

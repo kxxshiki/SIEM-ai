@@ -17,6 +17,9 @@
 **/*.dump
 **/*.log
 datasets
+**/datasets
+*.csv
+**/*.csv
 research
 frontend
 *.pem
