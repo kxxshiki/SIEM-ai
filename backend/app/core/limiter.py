@@ -23,11 +23,14 @@ def _redis():
         return None  # Redis failed a moment ago; do not wait for it again
     if _client is None:
         from urllib.parse import parse_qs, urlsplit
-        ca_file = (parse_qs(urlsplit(settings.REDIS_URL).query).get("ssl_ca_certs") or [None])[0]
+        parsed = urlsplit(settings.REDIS_URL)
+        ca_file = (parse_qs(parsed.query).get("ssl_ca_certs") or [None])[0]
+        tls_options = {"ssl_cert_reqs": "required", "ssl_check_hostname": True} if parsed.scheme == "rediss" else {}
         _client = redis.Redis.from_url(
             settings.REDIS_URL, decode_responses=True,
             socket_timeout=0.3, socket_connect_timeout=0.3,
             **({"ssl_ca_certs": ca_file} if ca_file else {}),
+            **tls_options,
         )
     return _client
 

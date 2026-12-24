@@ -83,6 +83,8 @@ def test_valid_production_config_loads():
     {"DATABASE_URL": "postgresql://db.example.net/siem?sslmode=verify-full"},
     {"REDIS_URL": "redis://cache.example.net:6379/0"},
     {"REDIS_URL": "rediss://cache.example.net:6380/0"},
+    {"REDIS_URL": "rediss://:test-only@cache.example.net:6380/0?ssl_cert_reqs=none"},
+    {"REDIS_URL": "rediss://:test-only@cache.example.net:6380/0?ssl_check_hostname=false"},
     {"NEO4J_URI": "bolt://127.0.0.1:7687"},
     {"FRONTEND_URL": "http://localhost:5173"},
     {"CORS_ORIGINS": "*"},

@@ -16,7 +16,10 @@ redis_client = None
 
 if settings.REDIS_ENABLED:
     redis_options = {}
-    ca_file = (parse_qs(urlsplit(settings.REDIS_URL).query).get("ssl_ca_certs") or [None])[0]
+    parsed = urlsplit(settings.REDIS_URL)
+    ca_file = (parse_qs(parsed.query).get("ssl_ca_certs") or [None])[0]
+    if parsed.scheme == "rediss":
+        redis_options.update(ssl_cert_reqs="required", ssl_check_hostname=True)
     if ca_file:
         redis_options["ssl_ca_certs"] = ca_file
     redis_client = redis.from_url(

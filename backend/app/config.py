@@ -205,8 +205,14 @@ class Settings(BaseSettings):
                 problems.append("DATABASE_URL must set sslmode=verify-full")
 
         redis = endpoint("REDIS_URL", self.REDIS_URL, {"rediss"})
-        if redis is not None and not redis.password:
-            problems.append("REDIS_URL must include an authentication credential")
+        if redis is not None:
+            if not redis.password:
+                problems.append("REDIS_URL must include an authentication credential")
+            redis_query = parse_qs(redis.query, keep_blank_values=True)
+            if any(value.lower() != "required" for value in redis_query.get("ssl_cert_reqs", [])):
+                problems.append("REDIS_URL must require a valid Redis server certificate")
+            if any(value.lower() not in {"true", "1", "yes", "on"} for value in redis_query.get("ssl_check_hostname", [])):
+                problems.append("REDIS_URL must verify the Redis server hostname")
         endpoint("NEO4J_URI", self.NEO4J_URI, {"bolt+s", "neo4j+s"})
         if not self.NEO4J_USER or not self.NEO4J_PASSWORD:
             problems.append("NEO4J_USER and NEO4J_PASSWORD must be configured")
