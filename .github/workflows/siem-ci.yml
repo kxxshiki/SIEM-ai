@@ -92,6 +92,9 @@ jobs:
           tags: siem-backend:local
       - name: Configure disposable services
         run: |
+          umask 077
+          bootstrap_password="Bootstrap!7$(openssl rand -hex 24)"
+          echo "::add-mask::$bootstrap_password"
           cat > .env.production <<'EOF'
           DOMAIN=api.example.com
           POSTGRES_DB=siem
@@ -110,7 +113,11 @@ jobs:
           SEED_DEFAULT_USERS=false
           AI_PROVIDER=gemini
           GEMINI_API_KEY=ci-only
+          ADMIN_USERNAME=ci-bootstrap
+          ADMIN_EMAIL=ci-bootstrap@example.com
           EOF
+          printf 'ADMIN_PASSWORD=%s\n' "$bootstrap_password" >> .env.production
+          unset bootstrap_password
           sudo deploy/generate-certs.sh deploy/tls
           docker compose config --quiet
       - name: Exercise migrations, services and verified TLS
@@ -119,6 +126,7 @@ jobs:
           deploy/bootstrap-migrations.sh
           docker compose up -d --wait backend
           docker compose exec -T backend python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"
+          docker compose exec -T backend python -c "import tempfile; from app.config import settings; f=tempfile.TemporaryFile(dir=settings.UPLOAD_STAGING_DIR); f.close()"
           docker compose exec -T backend python -c "from app.db.postgres import engine; from sqlalchemy import text; c=engine.connect(); assert c.scalar(text('SELECT ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid()')); c.close()"
           if docker compose exec -T -e REDIS_PASSWORD=incorrect-ci-password redis sh /usr/local/bin/siem-redis-healthcheck; then
             echo 'Redis health check accepted an invalid password' >&2
@@ -205,7 +213,7 @@ jobs:
           docker compose run --rm --no-deps backend alembic check
       - name: Collect logs on failure
         if: failure()
-        run: docker compose logs --no-color --tail=100
+        run: python .github/scripts/backend_diagnostics.py
       - name: Remove disposable services and volumes
         if: always()
         run: docker compose down -v --remove-orphans

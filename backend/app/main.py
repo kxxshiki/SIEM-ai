@@ -245,7 +245,18 @@ def on_startup():
         alembic_cfg.set_main_option("sqlalchemy.url", settings.DATABASE_URL.replace("%", "%%"))
         if not inspect(engine).has_table("alembic_version"):
             raise RuntimeError("Database is not initialized; run the documented Alembic bootstrap before starting production")
-        command.check(alembic_cfg)
+        # Alembic's fileConfig disables existing loggers by default. Restore
+        # their prior state even if the check fails, so Uvicorn can report a
+        # complete startup exception and existing application logs survive.
+        root_log_level = logging.root.level
+        logger_states = [(logger, logger.disabled) for logger in list(logging.root.manager.loggerDict.values())
+                         if isinstance(logger, logging.Logger)]
+        try:
+            command.check(alembic_cfg)
+        finally:
+            logging.root.setLevel(root_log_level)
+            for logger, disabled in logger_states:
+                logger.disabled = disabled
 
     db = SessionLocal()
     try:
