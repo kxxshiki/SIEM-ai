@@ -1,0 +1,78 @@
+# Render Free + Vercel + Neon + Upstash
+
+This is a prototype deployment profile. Render Free currently provides 512 MB RAM and 0.1 CPU, sleeps after 15 idle minutes, and has ephemeral filesystem storage. It is not suitable for production use per Render's own Free-plan guidance. The SIEM loads FastAPI, SQLAlchemy, pandas, NumPy, scikit-learn and investigation workers in one process; memory use under 512 MB has not been verified here. Large uploads are staged on local disk, so staging is temporary and lost on restart. Do not treat local uploads as durable storage.
+
+## Render service settings
+
+- New **Web Service**, repository branch `deployment/cloud-setup`, root directory `SIEM-ai`, runtime **Docker**, Dockerfile path `./Dockerfile`.
+- Instance type: **Free** only if the measured memory use fits; otherwise there is no safe free Render plan for this process as currently composed.
+- Health check path: `/health`.
+- Dockerfile binds `0.0.0.0:$PORT` (default 10000) and its health check follows `PORT`. Leave Render's provided `PORT` in place.
+- Docker start command: keep the image command; do not override it.
+- Pre-deploy command: `python -m alembic upgrade head` only after the fresh Neon baseline is implemented and verified. The current migration chain does not initialize a genuinely empty database, so first deploy is blocked until then. Existing DBs at a recognized revision can use the command after backup and review.
+- No persistent disk is available on the Free web service; upload staging is ephemeral. Persisted records must be in Neon. Do not store logs, keys, uploads, or SQLite files on the service filesystem.
+
+## Environment variables
+
+Set these in Render Dashboard → Environment. Never put secret values in Git. Use the Neon connection host exactly as issued (including `-pooler` only if using the pooled endpoint); preserve hostname verification.
+
+| Name | Value |
+|---|---|
+| `ENV` | `production` |
+| `DATABASE_URL` | `postgresql+psycopg2://<role>:<url-encoded-password>@<neon-host>/<database>?sslmode=verify-full&sslrootcert=/etc/ssl/certs/ca-certificates.crt` |
+| `SECRET_KEY` | unique random secret, 48+ random bytes; generate locally and paste privately |
+| `REDIS_ENABLED` | `true` |
+| `REDIS_URL` | exact Upstash `rediss://default:<url-encoded-token>@<host>:<port>` URI, adding `?ssl_cert_reqs=required&ssl_check_hostname=true` |
+| `AI_PROVIDER` | `gemini` |
+| `GEMINI_API_KEY` | secret from your Gemini project |
+| `GEMINI_MODEL` | retain configured supported default or set a model supported by the account |
+| `NEO4J_URI` | `bolt+s://<approved-cyphra-host>:7687` after Cyphra approval |
+| `NEO4J_USER` | Cyphra-issued Neo4j username |
+| `NEO4J_PASSWORD` | Cyphra-issued secret |
+| `NEO4J_CA_CERT` | optional Render Secret File path if Cyphra uses a private CA, e.g. `/etc/secrets/neo4j-ca.crt`; leave blank only for publicly trusted CA |
+| `FRONTEND_URL` | `https://<your-vercel-domain>` |
+| `BACKEND_URL` | `https://<your-render-service>.onrender.com` |
+| `CORS_ORIGINS` | exact Vercel origin, e.g. `https://<your-vercel-domain>`; no path or trailing slash |
+| `DEV_CONSOLE_DELIVERY` | `false` |
+| `SEED_DEFAULT_USERS` | `false` |
+| `ADMIN_USERNAME` | one-time initial admin username, not `admin` in production |
+| `ADMIN_EMAIL` | initial admin's verified/public email address |
+| `ADMIN_PASSWORD` | strong one-time bootstrap password meeting app policy; remove after first successful admin creation |
+| `SMTP_HOST` | authenticated TLS SMTP host for email verification/login OTP |
+| `SMTP_PORT` | provider port, usually `587` with STARTTLS |
+| `SMTP_USERNAME` | SMTP account |
+| `SMTP_PASSWORD` | SMTP secret |
+| `SMTP_FROM_EMAIL` | verified sender address |
+| `SMTP_STARTTLS` | `true` |
+| `PORT` | leave unset; Render injects it (normally `10000`) |
+| `FORWARDED_ALLOW_IPS` | `*` only when the service is reachable exclusively through Render's managed ingress; do not expose the container directly |
+| `DATABASE_POOL_SIZE` | `3` (reduce idle Neon connections) |
+| `DATABASE_MAX_OVERFLOW` | `2` |
+| `UPLOAD_STAGING_MAX_BYTES` | start at `268435456` (256 MiB) or lower for memory/disk headroom |
+| `UPLOAD_MIN_FREE_BYTES` | `0` (platform ephemeral-space check cannot promise a durable free-space budget) |
+| `POSTGRES_UPLOAD_BUDGET_BYTES` | set a conservative limit appropriate to Neon storage |
+
+Neon `verify-full` requires a trusted root CA bundle and matches the supplied hostname. The Docker image's Debian CA bundle path is used above; validate the actual Neon chain with the deployed psycopg2/libpq build before relying on it. Do not replace this with `require`.
+
+Upstash requires a `rediss://` connection and authentication token. The `redis-py` configuration retains certificate validation and hostname checking. The token must be URL-encoded if it has URI-special characters.
+
+Neo4j settings are production-required by application configuration. Cyphra approval and a secure Bolt endpoint are therefore a hard blocker to production startup. Do not substitute plaintext Bolt or omit credentials. The existing graph correlation service can retry Neo4j outages after startup, but production validation still requires correctly shaped secure Neo4j configuration.
+
+## Vercel frontend
+
+Create a Vercel project for `SIEM-ai/frontend`, framework Vite, build command `npm run build`, output directory `dist`. Set `VITE_API_URL=https://<your-render-service>.onrender.com/api/v1` for Production and Preview. The API client uses this value as its Axios base URL and appends route paths; do not include a route beyond `/api/v1` and do not add a trailing slash. Vite exposes `VITE_*` values in browser bundles, so this variable must contain only the public API URL.
+
+## First deploy and database initialization
+
+1. Create Neon and Upstash resources yourself, copy credentials directly into Render's environment UI, and configure the email SMTP provider.
+2. Resolve the fresh-install Alembic baseline blocker before running a new empty Neon database. Do not use `create_all` plus an unconditional head stamp.
+3. After baseline verification, deploy with pre-deploy `python -m alembic upgrade head`; verify `alembic current`, `/health`, login email OTP, RBAC, Redis rate limiting/counters, Gemini evidence controls, and graph sync after Cyphra approval.
+4. Confirm first-admin creation, then remove `ADMIN_PASSWORD` and redeploy. Existing admin accounts are not overwritten by bootstrap.
+5. Free Render sleeps after inactivity, so expect cold starts; client requests may need longer timeouts. Verify uploads stay below staging limits and retry behavior survives ephemeral filesystem loss.
+
+## References
+
+- [Render Docker deploys](https://render.com/docs/docker), [Render web services and PORT](https://render.com/docs/web-services), [Render Free limits](https://render.com/docs/free).
+- [Neon secure connections](https://neon.com/docs/connect/connect-securely).
+- [Upstash Redis client connection](https://upstash.com/docs/redis/howto/connect-client).
+- [Vercel Vite](https://vercel.com/docs/frameworks/frontend/vite).
