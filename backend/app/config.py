@@ -21,6 +21,10 @@ class Settings(BaseSettings):
     DATABASE_POOL_SIZE: int = 5
     DATABASE_MAX_OVERFLOW: int = 5
 
+    # Neo4j remains the local/research default. PostgreSQL mode derives the
+    # bounded graph view from authoritative SIEM records in this database.
+    GRAPH_BACKEND: Literal["neo4j", "postgres"] = "neo4j"
+
     # A local Neo4j Desktop single-instance server is a direct Bolt endpoint.
     NEO4J_URI: str = "bolt://127.0.0.1:7687"
     NEO4J_USER: str = "neo4j"
@@ -213,9 +217,10 @@ class Settings(BaseSettings):
                 problems.append("REDIS_URL must require a valid Redis server certificate")
             if any(value.lower() not in {"true", "1", "yes", "on"} for value in redis_query.get("ssl_check_hostname", [])):
                 problems.append("REDIS_URL must verify the Redis server hostname")
-        endpoint("NEO4J_URI", self.NEO4J_URI, {"bolt+s", "neo4j+s"})
-        if not self.NEO4J_USER or not self.NEO4J_PASSWORD:
-            problems.append("NEO4J_USER and NEO4J_PASSWORD must be configured")
+        if self.GRAPH_BACKEND == "neo4j":
+            endpoint("NEO4J_URI", self.NEO4J_URI, {"bolt+s", "neo4j+s"})
+            if not self.NEO4J_USER or not self.NEO4J_PASSWORD:
+                problems.append("NEO4J_USER and NEO4J_PASSWORD must be configured")
 
         endpoint("FRONTEND_URL", self.FRONTEND_URL, {"https"}, https_only=True)
         endpoint("BACKEND_URL", self.BACKEND_URL, {"https"}, https_only=True)

@@ -201,7 +201,7 @@ export default function AdminLogManagement() {
     const operationId = item ? `admin-delete-upload:${item.id}` : `admin-delete-all:${crypto.randomUUID()}`;
     operations.notify({ id: operationId, title: item ? "Deleting uploaded log" : "Deleting uploaded logs",
       message: "Deletion is being accepted; records will be hidden while cleanup runs.", status: "processing",
-      steps: [{ label: "PostgreSQL cleanup", status: "pending" }, { label: "Neo4j graph cleanup", status: "pending" },
+      steps: [{ label: "PostgreSQL cleanup", status: "pending" }, { label: "Graph cleanup", status: "pending" },
         { label: "Dashboard synchronization", status: "pending" }] });
     try {
       const { data } = item
@@ -223,7 +223,7 @@ export default function AdminLogManagement() {
       if (data.graph_batch) operations.update(operationId, { monitorPath: `/logs/upload-deletions/${data.graph_batch}`,
         message: `Deletion accepted for ${ids.size} upload(s); cleanup continues in the background.` });
       else operations.update(operationId, { status: "success", message: ids.size ? `Deletion completed for ${ids.size} upload(s).` : "No uploads matched the selected time range.",
-        steps: [{ label: "PostgreSQL cleanup", status: "complete" }, { label: "Neo4j graph cleanup", status: "complete" },
+        steps: [{ label: "PostgreSQL cleanup", status: "complete" }, { label: "Graph cleanup", status: "complete" },
           { label: "Dashboard synchronization", status: "complete" }] });
     } catch (err) {
       const message = getErrorMessage(err, "Could not delete the uploads.");

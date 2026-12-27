@@ -8,7 +8,7 @@ function Controls() {
     <button onClick={() => operations.notify({ id: "delete:abc", title: "Delete uploads", message: "Cleanup is running.", status: "processing",
       monitorPath: "/logs/upload-deletions/abc", steps: [
         { label: "PostgreSQL cleanup", status: "complete" },
-        { label: "Neo4j graph cleanup", status: "retrying" },
+        { label: "Graph cleanup", status: "retrying" },
         { label: "Dashboard synchronization", status: "complete" },
       ] })}>start deletion</button>
     <button onClick={() => operations.update("delete:abc", { status: "success", message: "Cleanup completed.", monitorPath: undefined })}>finish deletion</button>
@@ -21,7 +21,7 @@ it("shows one deduplicated center modal with separate cleanup stages", () => {
   fireEvent.click(screen.getByRole("button", { name: "start deletion" }));
   expect(screen.getAllByRole("dialog")).toHaveLength(1);
   expect(screen.getByText("PostgreSQL cleanup")).toBeVisible();
-  expect(screen.getByText("Neo4j graph cleanup")).toBeVisible();
+  expect(screen.getByText("Graph cleanup")).toBeVisible();
   expect(screen.getByText("Retrying")).toBeVisible();
   expect(screen.getByText("Dashboard synchronization")).toBeVisible();
   expect(screen.getByRole("button", { name: "Continue in Background" })).toBeVisible();

@@ -5,6 +5,7 @@ from sqlalchemy import String, cast, func, literal, or_, select
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_db, get_current_user, require_admin
+from app.config import settings
 from app.core import ttl_cache
 from app.core.scope import DataScope, get_data_scope, get_timeline_scope
 from app.core.security import require_staff
@@ -21,6 +22,7 @@ from app.schemas.graph import (
     GraphCorrelationResponse,
 )
 from app.graph import graph_client, graph_sync_service
+from app.graph import postgres_graph_service
 from app.services import graph_sync_worker
 
 router = APIRouter(prefix="/graph", tags=["Graph"])
@@ -69,12 +71,17 @@ def _admin_graph_projection_query() -> str:
 @router.get("/connection")
 def graph_connection(_: User = Depends(get_current_user)):
     """Return the worker's authenticated connection observation without a network probe."""
+    if settings.GRAPH_BACKEND == "postgres":
+        return {"available": True, "checked": True, "relationship_types": RELATIONSHIP_TYPES,
+                "backend": "postgres", "message": "Graph views are derived from PostgreSQL.",
+                "last_success_at": None}
     status = graph_client.status(probe=False)
     last_success = status["last_success_at"]
     return {
         "available": status["available"],
         "checked": status["checked"],
         "relationship_types": RELATIONSHIP_TYPES,
+        "backend": "neo4j",
         "message": status["message"] if status["checked"] else "Checking Neo4j connectivity.",
         "last_success_at": datetime.fromtimestamp(last_success, timezone.utc).isoformat() if last_success else None,
     }
@@ -86,7 +93,31 @@ def graph_health(
     current_user: User = Depends(get_current_user),
     scope: DataScope = Depends(get_timeline_scope),
 ):
-    """Report Neo4j reachability and PostgreSQL-to-graph projection backlog."""
+    """Report graph backend reachability and any asynchronous projection backlog."""
+    if settings.GRAPH_BACKEND == "postgres":
+        log_query = db.query(func.count(LogEntry.id)).outerjoin(Upload, Upload.id == LogEntry.upload_id).filter(
+            or_(LogEntry.upload_id.is_(None), Upload.status == "completed")
+        )
+        alert_query = db.query(func.count(Alert.id)).join(LogEntry, LogEntry.id == Alert.log_id).outerjoin(
+            Upload, Upload.id == LogEntry.upload_id,
+        ).filter(or_(LogEntry.upload_id.is_(None), Upload.status == "completed"))
+        if not scope.unrestricted:
+            if scope.is_empty:
+                log_query = log_query.filter(False)
+                alert_query = alert_query.filter(False)
+            else:
+                log_query = log_query.filter(LogEntry.upload_id.in_(scope.upload_ids))
+                alert_query = alert_query.filter(Alert.upload_id.in_(scope.upload_ids))
+        has_records = bool((log_query.scalar() or 0) + (alert_query.scalar() or 0))
+        return GraphHealthResponse(
+            available=True,
+            message=("Graph views are served from PostgreSQL." if has_records else
+                     "PostgreSQL has no operational records; graph data is hidden until real logs are processed."),
+            backend="postgres",
+            uri="postgresql", database="postgres", synchronized=has_records,
+            pending_syncs=0, retrying=0, last_success_at=None, sync_error=None,
+        )
+
     def build_health():
         status = graph_client.status(probe=scope.unrestricted)
         jobs = db.query(GraphSyncOutbox).filter(GraphSyncOutbox.deletion_batch.is_(None))
@@ -156,7 +187,7 @@ def graph_health(
             message = "Neo4j connected and the graph outbox is synchronized."
         last_success = status["last_success_at"]
         return GraphHealthResponse(
-            available=available, message=message, uri=status["uri"], database=status["database"],
+            available=available, message=message, backend="neo4j", uri=status["uri"], database=status["database"],
             synchronized=synchronized, pending_syncs=pending, retrying=retrying,
             last_success_at=datetime.fromtimestamp(last_success, timezone.utc).isoformat() if last_success else None,
             sync_error=last_error_row[0] if last_error_row else None,
@@ -178,6 +209,17 @@ def graph_visualization(
     severity: str = Query("", max_length=30),
     relationship: str = Query("", max_length=32),
 ):
+    if settings.GRAPH_BACKEND == "postgres":
+        if relationship and relationship not in RELATIONSHIP_TYPES:
+            raise HTTPException(422, "Unsupported relationship type.")
+        return ttl_cache.cached(
+            f"pg-graph-view:{scope.key}:{limit}:{edge_limit}:{before}:{severity}:{relationship}:{search}", 3,
+            lambda: postgres_graph_service.visualization(
+                db, scope, limit=limit, edge_limit=edge_limit, before=before,
+                search=search, severity=severity, relationship=relationship,
+            ),
+            force=refresh,
+        )
     if scope.is_empty:
         return {"nodes": [], "edges": [], "links": []}
     owner_id = None if scope.unrestricted else current_user.id
@@ -378,7 +420,22 @@ def sync_alert(
     current_user: User = Depends(get_current_user),
     scope: DataScope = Depends(get_data_scope),
 ):
-    """Manually synchronize one alert into Neo4j."""
+    """Confirm an alert is represented in the configured graph backend."""
+    if settings.GRAPH_BACKEND == "postgres":
+        query = db.query(Alert).filter(Alert.id == alert_id)
+        if not scope.unrestricted:
+            query = query.filter(Alert.upload_id.in_(scope.upload_ids))
+        alert = query.first()
+        if not alert:
+            raise HTTPException(status_code=404, detail="Alert not found")
+        log = db.get(LogEntry, alert.log_id)
+        if log is None:
+            raise HTTPException(status_code=404, detail="Related log entry not found")
+        upload = db.get(Upload, log.upload_id) if log.upload_id else None
+        if upload and upload.status != "completed":
+            raise HTTPException(status_code=409, detail="Upload graph view is available after ingestion completes")
+        return GraphSyncResponse(alert_id=alert_id, synced=True,
+                                 message="Graph view is derived from PostgreSQL records.")
     graph_sync_worker.lock_graph_projection(db)
     query = db.query(Alert).filter(Alert.id == alert_id)
     if not scope.unrestricted:
@@ -416,9 +473,21 @@ def backfill(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_admin),
 ):
-    """Queue missing PostgreSQL projections; graph writes remain retryable."""
+    """Queue missing graph projections when the selected backend needs them."""
     queued = 0
     total = (db.query(func.count(LogEntry.id)).scalar() or 0) + (db.query(func.count(Alert.id)).scalar() or 0)
+    if settings.GRAPH_BACKEND == "postgres":
+        complete_logs = db.query(func.count(LogEntry.id)).outerjoin(
+            Upload, Upload.id == LogEntry.upload_id,
+        ).filter(or_(LogEntry.upload_id.is_(None), Upload.status == "completed")).scalar() or 0
+        complete_alerts = db.query(func.count(Alert.id)).join(
+            LogEntry, LogEntry.id == Alert.log_id,
+        ).outerjoin(Upload, Upload.id == LogEntry.upload_id).filter(
+            or_(LogEntry.upload_id.is_(None), Upload.status == "completed")
+        ).scalar() or 0
+        total = complete_logs + complete_alerts
+        return GraphBackfillResponse(total_candidates=total, queued=0, synced=total,
+                                     failed=0, skipped_graph_unavailable=False)
     last_log_id = 0
     while True:
         log_ids = [row[0] for row in db.query(LogEntry.id).filter(
@@ -467,9 +536,11 @@ def backfill(
 )
 def correlation_by_ip(
     ip: str,
+    db: Session = Depends(get_db),
     current_user: User = Depends(require_staff),
 ):
-    results = graph_sync_service.get_correlation_by_ip(ip)
+    results = (postgres_graph_service.correlation(db, "ip", ip) if settings.GRAPH_BACKEND == "postgres"
+               else graph_sync_service.get_correlation_by_ip(ip))
 
     if results is None:
         raise HTTPException(
@@ -491,9 +562,11 @@ def correlation_by_ip(
 )
 def correlation_by_user(
     username: str,
+    db: Session = Depends(get_db),
     current_user: User = Depends(require_staff),
 ):
-    results = graph_sync_service.get_correlation_by_user(username)
+    results = (postgres_graph_service.correlation(db, "user", username) if settings.GRAPH_BACKEND == "postgres"
+               else graph_sync_service.get_correlation_by_user(username))
 
     if results is None:
         raise HTTPException(
@@ -515,9 +588,11 @@ def correlation_by_user(
 )
 def correlation_by_device(
     device: str,
+    db: Session = Depends(get_db),
     current_user: User = Depends(require_staff),
 ):
-    results = graph_sync_service.get_correlation_by_device(device)
+    results = (postgres_graph_service.correlation(db, "device", device) if settings.GRAPH_BACKEND == "postgres"
+               else graph_sync_service.get_correlation_by_device(device))
 
     if results is None:
         raise HTTPException(
@@ -539,11 +614,12 @@ def correlation_by_device(
 )
 def correlation_by_technique(
     technique_id: str,
+    db: Session = Depends(get_db),
     current_user: User = Depends(require_staff),
 ):
-    results = graph_sync_service.get_correlation_by_technique(
-        technique_id
-    )
+    results = (postgres_graph_service.correlation(db, "technique", technique_id)
+               if settings.GRAPH_BACKEND == "postgres"
+               else graph_sync_service.get_correlation_by_technique(technique_id))
 
     if results is None:
         raise HTTPException(

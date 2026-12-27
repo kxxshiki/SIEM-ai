@@ -5,7 +5,7 @@
 The API and AI Analysis UI expose two deterministic evidence modes:
 
 1. `postgres`: authorized PostgreSQL evidence only.
-2. `postgres_graph`: the same PostgreSQL retrieval plus a bounded Neo4j neighborhood, verified against PostgreSQL before use.
+2. `postgres_graph`: the same PostgreSQL retrieval plus bounded shared-entity context. With `GRAPH_BACKEND=neo4j`, the neighborhood comes from Neo4j and is verified against PostgreSQL; with `GRAPH_BACKEND=postgres`, it is derived from the same authorized PostgreSQL records directly.
 
 Both modes retain the existing user scope. In graph mode, unavailable Neo4j, no matching relationships, and stale/unverified context are represented in `graph_context_status` and the result text. Graph context does not replace PostgreSQL evidence.
 

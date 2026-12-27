@@ -8,6 +8,7 @@ class LogEntry(Base):
     __tablename__ = "log_entries"
     __table_args__ = (
         Index("ix_log_entries_ip_created", "ip_address", "created_at"),
+        Index("ix_log_entries_device", "device"),
         Index("ix_log_entries_time_id", text("created_at DESC NULLS LAST"), text("id DESC")).ddl_if(dialect="postgresql"),
         Index("ix_log_entries_event_time", text("COALESCE(timestamp, created_at)")).ddl_if(dialect="postgresql"),
         Index("ix_log_entries_source_time", "source", text("created_at DESC NULLS LAST"), text("id DESC")).ddl_if(dialect="postgresql"),

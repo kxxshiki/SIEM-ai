@@ -1,6 +1,6 @@
 # Render Free + Vercel + Neon + Upstash
 
-This is a prototype deployment profile. Render Free currently provides 512 MB RAM and 0.1 CPU, sleeps after 15 idle minutes, and has ephemeral filesystem storage. It is not suitable for production use per Render's own Free-plan guidance. The SIEM loads FastAPI, SQLAlchemy, pandas, NumPy, scikit-learn and investigation workers in one process; memory use under 512 MB has not been verified here. Large uploads are staged on local disk, so staging is temporary and lost on restart. Do not treat local uploads as durable storage.
+This profile uses Render Free's 512 MB RAM and 0.1 CPU constraint and ephemeral filesystem. Uploaded source data and graph data are not persisted on the service filesystem. PostgreSQL is the authoritative database; graph views are derived from authorized PostgreSQL records when `GRAPH_BACKEND=postgres`. Memory use must pass the deployment integration workload before treating this profile as verified for a particular workload.
 
 ## Render service settings
 
@@ -26,10 +26,7 @@ Set these in Render Dashboard → Environment. Never put secret values in Git. U
 | `AI_PROVIDER` | `gemini` |
 | `GEMINI_API_KEY` | secret from your Gemini project |
 | `GEMINI_MODEL` | retain configured supported default or set a model supported by the account |
-| `NEO4J_URI` | `bolt+s://<approved-cyphra-host>:7687` after Cyphra approval |
-| `NEO4J_USER` | Cyphra-issued Neo4j username |
-| `NEO4J_PASSWORD` | Cyphra-issued secret |
-| `NEO4J_CA_CERT` | optional Render Secret File path if Cyphra uses a private CA, e.g. `/etc/secrets/neo4j-ca.crt`; leave blank only for publicly trusted CA |
+| `GRAPH_BACKEND` | `postgres` |
 | `FRONTEND_URL` | `https://<your-vercel-domain>` |
 | `BACKEND_URL` | `https://<your-render-service>.onrender.com` |
 | `CORS_ORIGINS` | exact Vercel origin, e.g. `https://<your-vercel-domain>`; no path or trailing slash |
@@ -56,7 +53,7 @@ Neon `verify-full` requires a trusted root CA bundle and matches the supplied ho
 
 Upstash requires a `rediss://` connection and authentication token. The `redis-py` configuration retains certificate validation and hostname checking. The token must be URL-encoded if it has URI-special characters.
 
-Neo4j settings are production-required by application configuration. Cyphra approval and a secure Bolt endpoint are therefore a hard blocker to production startup. Do not substitute plaintext Bolt or omit credentials. The existing graph correlation service can retry Neo4j outages after startup, but production validation still requires correctly shaped secure Neo4j configuration.
+With `GRAPH_BACKEND=postgres`, the application does not require Neo4j credentials, a Bolt endpoint, or Cyphra approval. It derives the existing bounded graph visualization, correlation reads, and optional graph-verified Gemini evidence from PostgreSQL records. Authenticated routes and current PostgreSQL scope filtering remain in force. The default remains `GRAPH_BACKEND=neo4j` for local and research use; its secure Bolt settings and original implementation are preserved. PostgreSQL mode does not implement arbitrary Cypher or general unbounded graph traversal.
 
 ## Vercel frontend
 
@@ -66,9 +63,9 @@ Create a Vercel project for `SIEM-ai/frontend`, framework Vite, build command `n
 
 1. Create Neon and Upstash resources yourself, copy credentials directly into Render's environment UI, and configure the email SMTP provider.
 2. The fresh-install baseline is frozen in `backend/alembic/baseline/20261215_baseline.py`; `python -m app.scripts.render_migrate` safely applies it only to an empty schema and then runs the preserved migration chain. It refuses unknown non-empty schemas. CI exercises this path on a disposable database.
-3. Deploy with pre-deploy `python -m app.scripts.render_migrate`; verify `alembic current`, `/health`, login email OTP, RBAC, Redis rate limiting/counters, Gemini evidence controls, and graph sync after Cyphra approval.
+3. Deploy with pre-deploy `python -m app.scripts.render_migrate`; verify `alembic current`, `/health`, login email OTP, RBAC, Redis rate limiting/counters, Gemini evidence controls, and authenticated `/api/v1/graph/health` plus `/api/v1/graph/visualization`.
 4. Confirm first-admin creation, then remove `ADMIN_PASSWORD` and redeploy. Existing admin accounts are not overwritten by bootstrap.
-5. Free Render sleeps after inactivity, so expect cold starts; client requests may need longer timeouts. Verify uploads stay below staging limits and retry behavior survives ephemeral filesystem loss.
+5. Free Render sleeps after inactivity, so expect cold starts; client requests may need longer timeouts. Verify uploads stay below staging limits and retry behavior survives ephemeral filesystem loss. Run the repository's GitHub Actions deployment-integration job for the 512 MiB container cap and PostgreSQL graph mode before relying on those results for your data volume.
 
 ## References
 

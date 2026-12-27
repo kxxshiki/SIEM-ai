@@ -271,9 +271,108 @@ jobs:
                   raise AssertionError('Neo4j accepted an untrusted certificate')
           PY
           docker compose run --rm --no-deps backend alembic check
+      - name: Verify PostgreSQL graph mode under the 512 MiB limit
+        run: |
+          docker compose run -d --name siem-postgres-graph-integration --no-deps -e GRAPH_BACKEND=postgres backend
+          docker update --memory 512m --memory-swap 512m --cpus 0.1 siem-postgres-graph-integration
+          docker exec -i siem-postgres-graph-integration python - <<'PY'
+          import json
+          import os
+          import time
+          import urllib.error
+          import urllib.request
+          from urllib.parse import urlencode, urlsplit
+          from app.db.postgres import SessionLocal
+          from app.ml.models.user import User, UserRole
+          from app.models.alert import Alert
+          from app.models.log_entry import LogEntry
+          from app.models.mitre_technique import MitreTechnique
+          from app.models.upload import Upload
+
+          base = 'http://127.0.0.1:8000'
+          def request(path, data=None, token=None, content_type=None):
+              headers = {}
+              if token:
+                  headers['Authorization'] = f'Bearer {token}'
+              if content_type:
+                  headers['Content-Type'] = content_type
+              try:
+                  with urllib.request.urlopen(urllib.request.Request(base + path, data=data, headers=headers), timeout=12) as response:
+                      return response.status, response.read()
+              except urllib.error.HTTPError as error:
+                  print(f'PostgreSQL graph probe failed path={urlsplit(base + path).path} status={error.code}')
+                  raise
+
+          for _ in range(60):
+              try:
+                  request('/health')
+                  break
+              except (urllib.error.URLError, TimeoutError):
+                  time.sleep(1)
+          else:
+              raise AssertionError('PostgreSQL graph backend did not start')
+
+          with SessionLocal() as db:
+              admin = db.query(User).filter(User.username == os.environ['ADMIN_USERNAME'],
+                                            User.role == UserRole.admin).one()
+              technique = MitreTechnique(technique_id='T9999.ci-postgres-graph',
+                                         name='CI PostgreSQL graph fixture', tactic='execution',
+                                         description='Disposable CI fixture')
+              db.add(technique)
+              db.flush()
+              upload = Upload(username=admin.username, owner_id=admin.id, session_id='ci-pg-graph',
+                              filename='ci-synthetic.log', status='completed', logs_parsed=1, alerts_created=1)
+              db.add(upload)
+              db.flush()
+              event = LogEntry(upload_id=upload.id, event_type='brute_force', severity='high',
+                               username='ci-graph-user', ip_address='192.0.2.245', device='ci-graph-host',
+                               platform='Linux', raw_log='{"dst_ip":"203.0.113.245"}')
+              db.add(event)
+              db.flush()
+              alert = Alert(log_id=event.id, upload_id=upload.id, alert_type='CI synthetic alert',
+                            rule_name='ci_graph_probe', severity='high', risk_score=80, status='NEW',
+                            mitre_technique_fk=technique.id)
+              db.add(alert)
+              db.commit()
+              alert_id = alert.id
+
+          _, body = request('/api/v1/auth/admin/login',
+                            data=urlencode({'username': os.environ['ADMIN_USERNAME'],
+                                            'password': os.environ['ADMIN_PASSWORD']}).encode(),
+                            content_type='application/x-www-form-urlencoded')
+          token = json.loads(body)['access_token']
+          status, body = request('/api/v1/graph/health', token=token)
+          health = json.loads(body)
+          assert status == 200 and health['available'] and health['backend'] == 'postgres'
+          status, body = request('/api/v1/graph/visualization?limit=100&edge_limit=500', token=token)
+          graph = json.loads(body)
+          assert status == 200
+          assert {'GENERATED', 'SENT_TO', 'PERFORMED', 'INVOLVED_IN', 'TRIGGERED', 'MAPPED_TO', 'BELONGS_TO'} <= {edge['type'] for edge in graph['edges']}
+          status, body = request('/api/v1/graph/correlation/ip/192.0.2.245', token=token)
+          assert status == 200 and json.loads(body)['count'] == 1
+          status, _ = request(f'/api/v1/graph/sync/{alert_id}', data=b'', token=token,
+                              content_type='application/json')
+          assert status == 200
+          status, body = request('/api/v1/graph/backfill', data=b'', token=token,
+                                 content_type='application/json')
+          assert status == 200 and json.loads(body)['failed'] == 0
+
+          for _ in range(30):
+              try:
+                  used = int(open('/sys/fs/cgroup/memory.peak', encoding='ascii').read().strip())
+                  limit = int(open('/sys/fs/cgroup/memory.max', encoding='ascii').read().strip())
+                  break
+              except OSError:
+                  time.sleep(0.2)
+          assert limit <= 512 * 1024 * 1024, f'PostgreSQL graph container limit is {limit} bytes'
+          assert used <= limit, f'PostgreSQL graph workload used {used} bytes above {limit}'
+          print(f'PostgreSQL graph integration passed; memory peak {used} / {limit} bytes')
+          PY
       - name: Collect logs on failure
         if: failure()
         run: python .github/scripts/backend_diagnostics.py
       - name: Remove disposable services and volumes
         if: always()
-        run: docker compose down -v --remove-orphans
+        run: |
+          if docker inspect siem-postgres-graph-integration >/dev/null 2>&1; then docker rm -f siem-postgres-graph-integration; fi
+          docker compose down -v --remove-orphans

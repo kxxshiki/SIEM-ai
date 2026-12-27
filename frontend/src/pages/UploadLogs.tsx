@@ -149,7 +149,7 @@ function UserUploadLogs() {
     operations.notify({ id: operationId, title: "Deleting uploaded logs", message: "Deletion is being accepted; records will be hidden while cleanup runs.",
       status: "processing", steps: [
         { label: "PostgreSQL cleanup", status: "pending" },
-        { label: "Neo4j graph cleanup", status: "pending" },
+        { label: "Graph cleanup", status: "pending" },
         { label: "Dashboard synchronization", status: "pending" },
       ] });
     setUploadHistory((current) => current.filter((upload) => upload.id !== item.id));
@@ -160,7 +160,7 @@ function UserUploadLogs() {
       invalidateCachedQueries("admin-", true);
       if (data.graph_batch) operations.update(operationId, { monitorPath: `/logs/upload-deletions/${data.graph_batch}` });
       else operations.update(operationId, { status: "success", message: "There were no persisted records requiring cleanup.", steps: [
-        { label: "PostgreSQL cleanup", status: "complete" }, { label: "Neo4j graph cleanup", status: "complete" },
+        { label: "PostgreSQL cleanup", status: "complete" }, { label: "Graph cleanup", status: "complete" },
         { label: "Dashboard synchronization", status: "complete" },
       ] });
       await loadUploadHistory(false);
@@ -183,7 +183,7 @@ function UserUploadLogs() {
     operations.notify({ id: operationId, title: "Deleting uploaded logs", message: `Deletion requests for ${deletableUploads.length} uploads are being accepted.`,
       status: "processing", steps: [
         { label: "PostgreSQL cleanup", status: "pending" },
-        { label: "Neo4j graph cleanup", status: "pending" },
+        { label: "Graph cleanup", status: "pending" },
         { label: "Dashboard synchronization", status: "pending" },
       ] });
     const deletingIds = new Set(deletableUploads.map((item) => item.id));
@@ -224,7 +224,7 @@ function UserUploadLogs() {
         monitorPaths: batches.map((batch) => `/logs/upload-deletions/${batch}`), monitorPath: undefined });
     } else {
       operations.update(operationId, { status: "success", message: "No completed or failed uploads matched the selected scope.",
-        steps: [{ label: "PostgreSQL cleanup", status: "not_required" }, { label: "Neo4j graph cleanup", status: "not_required" },
+        steps: [{ label: "PostgreSQL cleanup", status: "not_required" }, { label: "Graph cleanup", status: "not_required" },
           { label: "Dashboard synchronization", status: "complete" }] });
     }
     setDeletingAll(false);

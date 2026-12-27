@@ -306,7 +306,10 @@ def on_startup():
     finally:
         db.close()
 
-    graph_sync_worker.start()
+    if settings.GRAPH_BACKEND == "postgres":
+        graph_sync_worker.start_postgres()
+    else:
+        graph_sync_worker.start()
     upload_worker.recover_queued()
     logging.getLogger("siem.startup").info("Backend ready.")
 

@@ -5,6 +5,7 @@ from typing import List, Dict, Any
 class GraphHealthResponse(BaseModel):
     available: bool
     message: str
+    backend: str = "neo4j"
     uri: str = ""
     database: str = "neo4j"
     synchronized: bool = False

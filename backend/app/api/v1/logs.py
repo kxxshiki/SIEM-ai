@@ -774,7 +774,8 @@ def upload_operation_status(
         {"label": "Upload receipt", "status": "complete"},
         {"label": "PostgreSQL ingestion", "status": ingestion, "detail": upload.error_message if ingestion == "failed" else None},
         {"label": "Threat detection", "status": detection},
-        {"label": "Neo4j graph synchronization", "status": graph_state, "detail": graph_detail},
+        {"label": ("PostgreSQL graph view" if settings.GRAPH_BACKEND == "postgres"
+                    else "Neo4j graph synchronization"), "status": graph_state, "detail": graph_detail},
         {"label": "Dashboard synchronization", "status": dashboard},
     ]
     if upload.status == "failed":
@@ -782,7 +783,7 @@ def upload_operation_status(
         message = upload.error_message or "Log ingestion failed."
     elif graph_state == "retrying":
         state = "warning"
-        message = "Ingestion and detection completed; Neo4j synchronization is retrying in the background."
+        message = "Ingestion and detection completed; graph synchronization is retrying in the background."
     elif upload.status == "completed" and graph_state == "complete":
         state = "success"
         message = f"Ingestion and threat detection completed: {upload.logs_parsed:,} logs and {upload.alerts_created:,} alerts."
@@ -791,7 +792,7 @@ def upload_operation_status(
         message = "Log ingestion, threat detection, or graph synchronization is still processing."
     return {"status": state, "message": message, "steps": steps,
             "logs_parsed": upload.logs_parsed, "alerts_created": upload.alerts_created,
-            "logs_failed": upload.logs_failed}
+            "logs_failed": upload.logs_failed, "graph_backend": settings.GRAPH_BACKEND}
 
 
 def _queue_upload_graph_deletions(db: Session, ids: list[int], batch: str, queued_at: datetime, *, include_postgres: bool = True) -> bool:
@@ -1099,6 +1100,7 @@ def upload_deletion_status(
     complete = all(row.status == "synced" for row in receipts)
     retrying = postgres == "retrying" or neo4j == "retrying"
     return {
+        "graph_backend": settings.GRAPH_BACKEND,
         "complete": complete,
         "status": "success" if complete else "warning" if retrying else "processing",
         "message": "Deletion and cleanup completed." if complete else

@@ -43,7 +43,7 @@ flowchart TD
     NEO --> API
 ```
 
-PostgreSQL serves as the primary relational data store. Neo4j maintains a derived graph representation of security data for relationship-based exploration. Graph projection is asynchronous, so a connected Neo4j instance does not necessarily mean all newly ingested records have already been projected.
+PostgreSQL serves as the primary relational data store. The default `GRAPH_BACKEND=neo4j` keeps the original asynchronous graph projection for local and research use. `GRAPH_BACKEND=postgres` derives the same bounded graph views from authorized PostgreSQL records for cloud deployments that reuse their managed PostgreSQL database.
 
 AI investigations use authorized PostgreSQL evidence rather than directly querying Neo4j. Recommendations are read-only and do not automatically modify alerts, detection scores or remediation settings.
 

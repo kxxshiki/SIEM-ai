@@ -72,6 +72,16 @@ def test_valid_production_config_loads():
     assert _prod().is_production
 
 
+def test_postgres_graph_mode_does_not_require_neo4j_settings():
+    config = _prod(GRAPH_BACKEND="postgres", NEO4J_URI="bolt://127.0.0.1:7687",
+                   NEO4J_USER="", NEO4J_PASSWORD="")
+    assert config.GRAPH_BACKEND == "postgres"
+
+
+def test_neo4j_remains_the_default_graph_backend():
+    assert _prod().GRAPH_BACKEND == "neo4j"
+
+
 @pytest.mark.parametrize("bad", [
     {"SECRET_KEY": "change-this-secret-key"},
     {"SECRET_KEY": "too-short"},

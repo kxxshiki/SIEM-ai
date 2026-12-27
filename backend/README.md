@@ -132,19 +132,24 @@ has no dependency on the Ollama application, daemon, or model files.
 
 ## Production release
 
-Production must use managed, reachable PostgreSQL, Redis, and Neo4j endpoints.
-Startup rejects loopback/local endpoints, non-TLS Redis or Neo4j, PostgreSQL
-connections without `sslmode=verify-full`, non-HTTPS portal/API URLs, and the
-local Ollama provider. Store all credentials in the hosting provider's secret
-store. Never copy the development `.env` file into a deployment artifact.
+Production must use managed, reachable PostgreSQL and authenticated TLS Redis.
+`GRAPH_BACKEND=neo4j` retains the original secure Neo4j projection; this remains
+the default for local and research workflows. `GRAPH_BACKEND=postgres` derives
+the application's bounded graph views from the same PostgreSQL records and does
+not require a hosted Neo4j endpoint. Startup validates Neo4j TLS and credentials
+only when that backend is selected. PostgreSQL still requires
+`sslmode=verify-full`, portal/API URLs remain HTTPS, and the local Ollama
+provider remains blocked in production. Store credentials in the host secret
+store and never copy the development `.env` into a deployment artifact.
 
 Configure at least these backend variables in the host secret store:
 
 ```dotenv
 ENV=production
+GRAPH_BACKEND=neo4j
 DATABASE_URL=postgresql+psycopg2://<user>:<password>@<postgres-host>:5432/<database>?sslmode=verify-full
 REDIS_ENABLED=true
-REDIS_URL=rediss://default:<password>@<redis-host>:6380/0
+REDIS_URL=rediss://default:<password>@<redis-host>:6380/0?ssl_cert_reqs=required&ssl_check_hostname=true
 NEO4J_URI=bolt+s://<neo4j-host>:7687
 NEO4J_USER=<neo4j-user>
 NEO4J_PASSWORD=<neo4j-password>
@@ -158,6 +163,10 @@ GEMINI_API_KEY=<provider-secret>
 SEED_DEFAULT_USERS=false
 DEV_CONSOLE_DELIVERY=false
 ```
+
+For the Render + Neon profile, set `GRAPH_BACKEND=postgres` and omit
+`NEO4J_URI`, `NEO4J_USER`, and `NEO4J_PASSWORD`. The selected mode keeps graph
+authorization and bounded API responses while reading PostgreSQL directly.
 
 Set SMTP values (`SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`,
 `SMTP_FROM_EMAIL`, `SMTP_STARTTLS`) to preserve email verification and OTP.

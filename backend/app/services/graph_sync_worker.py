@@ -236,7 +236,11 @@ def _process(outbox_id: int, generation: int) -> None:
                 db.commit()
                 ttl_cache.invalidate_prefix("summary:")
                 ttl_cache.invalidate_prefix("graph-health:")
-            if row.deletion is not None:
+            if settings.GRAPH_BACKEND == "postgres":
+                # Graph data is derived directly from the PostgreSQL records.
+                # The PostgreSQL deletion stage above is the complete operation.
+                synced = True
+            elif row.deletion is not None:
                 synced = graph_sync_service.delete_projection(row.deletion)
             else:
                 log = db.get(LogEntry, row.log_id)
@@ -290,6 +294,10 @@ def _process_batch(items: list[tuple[int, int]]) -> None:
     for job_id in deletions:
         _process(job_id, claimed.pop(job_id))
     if not claimed:
+        return
+    if settings.GRAPH_BACKEND == "postgres":
+        for job_id, generation in claimed.items():
+            _process(job_id, generation)
         return
     with SessionLocal() as db:
         lock_graph_projection(db)
@@ -382,9 +390,26 @@ def _run() -> None:
     new_batches = 0
     next_storage_check = next_receipt_cleanup = next_compaction = 0.0
     storage_available = True
-    graph_client.request_local_startup()
     while not _stop.is_set():
         try:
+            if settings.GRAPH_BACKEND == "postgres":
+                now = time.monotonic()
+                if now >= next_receipt_cleanup:
+                    _expire_deletion_receipts()
+                    next_receipt_cleanup = now + 3600
+                if now >= next_compaction:
+                    _compact_projection_receipts()
+                    next_compaction = now + 3600
+                items = _claim_jobs(FRESH_PROJECTION_BATCH_SIZE, deletion_only=True)
+                if not items:
+                    items = _claim_jobs(FRESH_PROJECTION_BATCH_SIZE)
+                if items:
+                    _process_batch(items)
+                    continue
+                _wake.wait(POLL_SECONDS)
+                _wake.clear()
+                continue
+            graph_client.request_local_startup()
             graph_available = graph_client.is_available()
             if not graph_available:
                 graph_client.request_local_startup()
@@ -448,6 +473,13 @@ def start() -> None:
         _thread.start()
 
 
+def start_postgres() -> None:
+    """Start only the PostgreSQL outbox/deletion coordinator for PostgreSQL graph mode."""
+    if settings.GRAPH_BACKEND != "postgres":
+        raise RuntimeError("PostgreSQL graph coordinator requires GRAPH_BACKEND=postgres")
+    start()
+
+
 def notify() -> None:
     _wake.set()
 
@@ -472,5 +504,6 @@ def stop() -> None:
         thread, _thread = _thread, None
     if thread is not None:
         thread.join(timeout=5)
-    graph_client.close_driver()
+    if settings.GRAPH_BACKEND == "neo4j":
+        graph_client.close_driver()
     _constraints_ready = False

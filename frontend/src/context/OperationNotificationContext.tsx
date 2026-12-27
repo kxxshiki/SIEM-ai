@@ -110,7 +110,7 @@ export function OperationNotificationProvider({ children }: { children: ReactNod
         steps: uploadId && !duplicate ? [
           { label: "PostgreSQL ingestion", status: normalizeStageStatus(transfer.serverStatus === "completed" ? "complete" : transfer.serverStatus === "failed" ? "failed" : "processing") },
           { label: "Threat detection", status: normalizeStageStatus(transfer.serverStatus === "completed" ? "complete" : transfer.serverStatus === "failed" ? "failed" : "pending") },
-          { label: "Neo4j synchronization", status: "pending" },
+          { label: "Graph synchronization", status: "pending" },
           { label: "Dashboard synchronization", status: "pending" },
         ] : undefined,
       });
@@ -155,8 +155,9 @@ export function OperationNotificationProvider({ children }: { children: ReactNod
           const complete = data.every((item) => item.complete === true);
           const failed = data.some((item) => item.status === "failure");
           const stageNames = ["postgresql", "neo4j", "dashboard"] as const;
+          const graphLabel = data.some((item) => item.graph_backend === "postgres") ? "Graph cleanup" : "Neo4j graph cleanup";
           const labels: Record<(typeof stageNames)[number], string> = {
-            postgresql: "PostgreSQL cleanup", neo4j: "Neo4j graph cleanup", dashboard: "Dashboard synchronization",
+            postgresql: "PostgreSQL cleanup", neo4j: graphLabel, dashboard: "Dashboard synchronization",
           };
           const steps = stageNames.flatMap((key) => {
             const states = data.map((item) => normalizeStageStatus(item[key]));

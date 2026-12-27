@@ -253,6 +253,16 @@ def _verify_graph_context(db: Session, evidence: list[Evidence]) -> tuple[list[E
     log_ids = [item.log_id for item in evidence]
     if not log_ids:
         return evidence, "no_postgres_evidence"
+    if settings.GRAPH_BACKEND == "postgres":
+        from app.graph.postgres_graph_service import shared_entity_pairs
+
+        pairs, saw_unverified = shared_entity_pairs(db, log_ids)
+        matched_ids = {item for pair in pairs for item in pair}
+        result = [Evidence(**{**item.__dict__, "graph_correlated": item.log_id in matched_ids})
+                  for item in evidence]
+        status = "verified" if pairs else ("stale_or_unverified" if saw_unverified
+                                             else "no_verified_relationships")
+        return result, status
     # Release the relational connection while Neo4j is queried.
     db.rollback()
     relationships = graph_client.run_read(_GRAPH_CONTEXT_QUERY, {

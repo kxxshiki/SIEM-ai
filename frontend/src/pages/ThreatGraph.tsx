@@ -16,7 +16,7 @@ import { useCachedQuery } from "@/lib/queryCache";
 import { usePageRefresh } from "@/lib/pageRefresh";
 import { GraphCanvas, type GraphNode, type GraphEdge, type LayoutMode } from "./GraphCanvas";
 
-interface GraphHealth { available: boolean; message: string; uri?: string; database?: string; synchronized?: boolean; pending_syncs?: number; retrying?: number; sync_error?: string | null }
+interface GraphHealth { available: boolean; message: string; backend?: "neo4j" | "postgres"; uri?: string; database?: string; synchronized?: boolean; pending_syncs?: number; retrying?: number; sync_error?: string | null }
 interface GraphPayload { nodes: GraphNode[]; edges: GraphEdge[]; next_before?: number | null }
 const NODE_COLORS: Record<string, string> = {
   Alert: "#d9857d", Event: "#7898b6", IP: "#76a9a8", User: "#9b8db5",
@@ -102,7 +102,7 @@ export default function ThreatGraph() {
   const [layout, setLayout] = useState<LayoutMode>("network"); const [zoom, setZoom] = useState(1);
   const filterKey = JSON.stringify([graphKey, term, severityFilter, relationshipFilter, entityFilter]);
   const before = page?.filter === filterKey ? page.before : undefined; const viewKey = portal ? `${filterKey}:${before ?? ""}` : graphKey;
-  const connectionQuery = useCachedQuery("graph-connection", (_fresh, signal) => api.get<{ available: boolean; checked: boolean; message: string; relationship_types?: string[] }>("/graph/connection", { timeout: 5000, signal }).then(({ data }) => data), { pollMs: 2500, registerRefresh: false });
+  const connectionQuery = useCachedQuery("graph-connection", (_fresh, signal) => api.get<{ available: boolean; checked: boolean; message: string; backend?: "neo4j" | "postgres"; relationship_types?: string[] }>("/graph/connection", { timeout: 5000, signal }).then(({ data }) => data), { pollMs: 2500, registerRefresh: false });
   const connection = connectionQuery.data; const connectionError = Boolean(connectionQuery.error); const connected = connection?.available === true && !connectionError;
   useEffect(() => { setSelected(null); setSelectedEdge(null); }, [viewKey]);
   const options = { enabled: connected && (!portal || ready), pollMs: portal ? 5000 : 12000, registerRefresh: false };
@@ -113,6 +113,7 @@ export default function ThreatGraph() {
     signal,
   }).then(({ data }) => data), options);
   const health = connected ? healthQuery.data : undefined; const pending = health?.pending_syncs;
+  const graphBackendName = health?.backend === "postgres" || connection?.backend === "postgres" ? "PostgreSQL" : "Neo4j";
   useEffect(() => { if (portal && connected && pending !== undefined && ready) void graphQuery.refresh(); }, [connected, pending, portal, ready, graphQuery.refresh]);
   const graph = connected && graphQuery.data ? graphQuery.data : EMPTY_GRAPH;
   const loading = (!portal || ready) && connected && !graphQuery.data && !graphQuery.error;
@@ -163,7 +164,7 @@ export default function ThreatGraph() {
     </div>
 
     <div className="grid gap-4 xl:grid-cols-[minmax(0,1fr)_270px]">
-      <Panel title="Main Neo4j interactive graph" subtitle={`${filteredNodes.length} nodes · ${filteredEdges.length} relationships`}>
+      <Panel title={`Main ${graphBackendName} interactive graph`} subtitle={`${filteredNodes.length} nodes · ${filteredEdges.length} relationships`}>
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-1 rounded-lg border border-white/10 bg-[#222832] p-1" role="group" aria-label="Graph visualization mode">
             {([ ["network", "Force-Directed Network"], ["semantic", "Semantic Attack Graph"] ] as const).map(([key, name]) => <button key={key} type="button" aria-pressed={layout === key} onClick={() => { setLayout(key); setZoom(1); setSelected(null); setSelectedEdge(null); }} className={cn("rounded-md px-3 py-2 text-[11px] font-medium transition-colors", layout === key ? "bg-[#3c4857] text-slate-100 shadow-sm" : "text-slate-400 hover:bg-white/5 hover:text-slate-200")}>{name}</button>)}
@@ -197,7 +198,7 @@ export default function ThreatGraph() {
       <Panel title="Threat correlation" subtitle="Entities linked to multiple graph records" action={<GitBranch size={14} className="text-violet-500" />}>
         {clusterCounts.length ? <div className="grid gap-2 sm:grid-cols-2">{clusterCounts.map(([id, related]) => { const node = graph.nodes.find((item) => item.id === id)!; return <div key={id} className="flex items-center justify-between gap-3 rounded-md border bg-card px-3 py-2"><div className="min-w-0"><button type="button" title="Search for this correlated entity" className="max-w-full truncate text-left text-xs font-medium hover:underline" onClick={() => { setSearch(nodeName(node)); setRelationshipFilter("all"); setEntityFilter("all"); }}>{nodeName(node)}</button><p className="text-[10px] text-muted-foreground">{primaryLabel(node)}</p></div><span className="shrink-0 rounded-full bg-primary/10 px-2 py-1 text-[10px] text-primary">{related.size} links</span></div>; })}</div> : <p className="py-5 text-center text-xs text-muted-foreground">No shared entity clusters found.</p>}
       </Panel>
-      <Panel title="Recent graph activity" subtitle="Latest event nodes returned from Neo4j" action={<Clock3 size={14} className="text-sky-500" />}>
+      <Panel title="Recent graph activity" subtitle={`Latest event nodes returned from ${graphBackendName}`} action={<Clock3 size={14} className="text-sky-500" />}>
         {recentNodes.length ? <div className="overflow-x-auto"><table className="w-full min-w-[320px] text-left text-[10px]"><thead><tr className="border-b text-muted-foreground"><th className="py-2 pr-2">Entity</th><th className="py-2 pr-2">Date</th><th className="py-2">Type</th></tr></thead><tbody>{recentNodes.map((node) => <tr key={node.id} className="border-b last:border-0"><td className="max-w-28 truncate py-2 pr-2">{nodeName(node)}</td><td className="py-2 pr-2 text-muted-foreground">{dateOf(node)}</td><td className="py-2">{primaryLabel(node)}</td></tr>)}</tbody></table></div> : <p className="py-5 text-center text-xs text-muted-foreground">No graph activity is available.</p>}
       </Panel>
     </div>
