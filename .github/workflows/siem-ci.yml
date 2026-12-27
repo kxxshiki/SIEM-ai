@@ -129,18 +129,48 @@ jobs:
           docker update --memory 512m --memory-swap 512m --cpus 0.1 "$(docker compose ps -q backend)"
           docker compose exec -T backend python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"
           docker compose exec -T backend python - <<'PY'
+          import json
+          import os
           import time
+          import urllib.error
           import urllib.request
+          from urllib.parse import urlencode, urlsplit
           from sqlalchemy import text
           from app.db.postgres import engine
           from app.core.limiter import _redis
+
+          def request(url, data=None, headers=None):
+              try:
+                  with urllib.request.urlopen(
+                      urllib.request.Request(url, data=data, headers=headers or {}), timeout=8
+                  ) as response:
+                      return response.status, response.read()
+              except urllib.error.HTTPError as error:
+                  # Log only route and status; never emit credentials, response bodies, or tokens.
+                  print(f'HTTP integration probe failed path={urlsplit(url).path} status={error.code}')
+                  raise
+
+          login_url = 'http://127.0.0.1:8000/api/v1/auth/admin/login'
+          login_data = urlencode({
+              'username': os.environ['ADMIN_USERNAME'],
+              'password': os.environ['ADMIN_PASSWORD'],
+          }).encode()
+          login_status, login_body = request(
+              login_url, data=login_data,
+              headers={'Content-Type': 'application/x-www-form-urlencoded'},
+          )
+          assert login_status == 200, f'Admin login returned HTTP {login_status}'
+          access_token = json.loads(login_body)['access_token']
+          if not access_token:
+              raise AssertionError('Admin login response did not contain an access token')
 
           urls = ('http://127.0.0.1:8000/health',
                   'http://127.0.0.1:8000/api/v1/graph/health')
           for _ in range(30):
               for url in urls:
-                  with urllib.request.urlopen(url, timeout=8) as response:
-                      assert response.status == 200
+                  headers = {'Authorization': f'Bearer {access_token}'} if url.endswith('/graph/health') else {}
+                  status, _ = request(url, headers=headers)
+                  assert status == 200, f'Integration probe returned HTTP {status}'
               with engine.connect() as connection:
                   assert connection.scalar(text('SELECT count(*) FROM users')) >= 1
               client = _redis()
