@@ -5,7 +5,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     PORT=10000
 
-RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin siem
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --uid 10001 --shell /usr/sbin/nologin siem
 WORKDIR /app
 
 COPY backend/requirements.txt /app/requirements.txt

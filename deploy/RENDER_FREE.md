@@ -9,7 +9,7 @@ This is a prototype deployment profile. Render Free currently provides 512 MB RA
 - Health check path: `/health`.
 - Dockerfile binds `0.0.0.0:$PORT` (default 10000) and its health check follows `PORT`. Leave Render's provided `PORT` in place.
 - Docker start command: keep the image command; do not override it.
-- Pre-deploy command: `python -m alembic upgrade head` only after the fresh Neon baseline is implemented and verified. The current migration chain does not initialize a genuinely empty database, so first deploy is blocked until then. Existing DBs at a recognized revision can use the command after backup and review.
+- Pre-deploy command: `python -m app.scripts.render_migrate`. It invokes the frozen `20261215` baseline only when the current schema is empty, upgrades to Alembic head, and runs `alembic check`. Existing versioned databases take the normal upgrade path. Non-empty, unversioned databases are refused and require a reviewed legacy procedure.
 - No persistent disk is available on the Free web service; upload staging is ephemeral. Persisted records must be in Neon. Do not store logs, keys, uploads, or SQLite files on the service filesystem.
 
 ## Environment variables
@@ -48,7 +48,7 @@ Set these in Render Dashboard → Environment. Never put secret values in Git. U
 | `FORWARDED_ALLOW_IPS` | `*` only when the service is reachable exclusively through Render's managed ingress; do not expose the container directly |
 | `DATABASE_POOL_SIZE` | `3` (reduce idle Neon connections) |
 | `DATABASE_MAX_OVERFLOW` | `2` |
-| `UPLOAD_STAGING_MAX_BYTES` | start at `268435456` (256 MiB) or lower for memory/disk headroom |
+| `UPLOAD_STAGING_MAX_BYTES` | `134217728` (128 MiB) for ephemeral disk and memory headroom |
 | `UPLOAD_MIN_FREE_BYTES` | `0` (platform ephemeral-space check cannot promise a durable free-space budget) |
 | `POSTGRES_UPLOAD_BUDGET_BYTES` | set a conservative limit appropriate to Neon storage |
 
@@ -65,8 +65,8 @@ Create a Vercel project for `SIEM-ai/frontend`, framework Vite, build command `n
 ## First deploy and database initialization
 
 1. Create Neon and Upstash resources yourself, copy credentials directly into Render's environment UI, and configure the email SMTP provider.
-2. Resolve the fresh-install Alembic baseline blocker before running a new empty Neon database. Do not use `create_all` plus an unconditional head stamp.
-3. After baseline verification, deploy with pre-deploy `python -m alembic upgrade head`; verify `alembic current`, `/health`, login email OTP, RBAC, Redis rate limiting/counters, Gemini evidence controls, and graph sync after Cyphra approval.
+2. The fresh-install baseline is frozen in `backend/alembic/baseline/20261215_baseline.py`; `python -m app.scripts.render_migrate` safely applies it only to an empty schema and then runs the preserved migration chain. It refuses unknown non-empty schemas. CI exercises this path on a disposable database.
+3. Deploy with pre-deploy `python -m app.scripts.render_migrate`; verify `alembic current`, `/health`, login email OTP, RBAC, Redis rate limiting/counters, Gemini evidence controls, and graph sync after Cyphra approval.
 4. Confirm first-admin creation, then remove `ADMIN_PASSWORD` and redeploy. Existing admin accounts are not overwritten by bootstrap.
 5. Free Render sleeps after inactivity, so expect cold starts; client requests may need longer timeouts. Verify uploads stay below staging limits and retry behavior survives ephemeral filesystem loss.
 

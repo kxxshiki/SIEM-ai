@@ -125,7 +125,37 @@ jobs:
           docker compose up -d --wait postgres redis neo4j
           deploy/bootstrap-migrations.sh
           docker compose up -d --wait backend
+          docker compose exec -T backend python -m app.scripts.render_migrate
+          docker update --memory 512m --memory-swap 512m --cpus 0.1 "$(docker compose ps -q backend)"
           docker compose exec -T backend python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"
+          docker compose exec -T backend python - <<'PY'
+          import time
+          import urllib.request
+          from sqlalchemy import text
+          from app.db.postgres import engine
+          from app.core.limiter import _redis
+
+          urls = ('http://127.0.0.1:8000/health',
+                  'http://127.0.0.1:8000/api/v1/graph/health')
+          for _ in range(30):
+              for url in urls:
+                  with urllib.request.urlopen(url, timeout=8) as response:
+                      assert response.status == 200
+              with engine.connect() as connection:
+                  assert connection.scalar(text('SELECT count(*) FROM users')) >= 1
+              client = _redis()
+              assert client.ping()
+              client.incr('ci:render-memory-probe')
+              client.delete('ci:render-memory-probe')
+              time.sleep(0.1)
+          with open('/sys/fs/cgroup/memory.peak', encoding='ascii') as f:
+              used = int(f.read().strip())
+          with open('/sys/fs/cgroup/memory.max', encoding='ascii') as f:
+              limit = int(f.read().strip())
+          assert limit <= 512 * 1024 * 1024, f'Container limit is {limit} bytes'
+          assert used <= limit, f'Container memory usage {used} exceeded {limit}'
+          print(f'Render Free memory peak: {used} / {limit} bytes after representative workload')
+          PY
           docker compose exec -T backend python -c "import tempfile; from app.config import settings; f=tempfile.TemporaryFile(dir=settings.UPLOAD_STAGING_DIR); f.close()"
           docker compose exec -T backend python -c "from app.db.postgres import engine; from sqlalchemy import text; c=engine.connect(); assert c.scalar(text('SELECT ssl FROM pg_stat_ssl WHERE pid=pg_backend_pid()')); c.close()"
           if docker compose exec -T -e REDIS_PASSWORD=incorrect-ci-password redis sh /usr/local/bin/siem-redis-healthcheck; then
