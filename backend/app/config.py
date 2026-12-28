@@ -69,6 +69,11 @@ class Settings(BaseSettings):
     ANALYST_USERNAME: str = "analyst"
     ANALYST_PASSWORD: str = ""
 
+    # SMTP remains the default for existing local installations.
+    EMAIL_PROVIDER: Literal["smtp", "brevo"] = "smtp"
+    BREVO_API_KEY: SecretStr = SecretStr("")
+    BREVO_FROM_EMAIL: str = ""
+
     # Email (SMTP)
     SMTP_HOST: str = ""
     SMTP_PORT: int = 587

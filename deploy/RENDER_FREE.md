@@ -35,12 +35,9 @@ Set these in Render Dashboard → Environment. Never put secret values in Git. U
 | `ADMIN_USERNAME` | one-time initial admin username, not `admin` in production |
 | `ADMIN_EMAIL` | initial admin's verified/public email address |
 | `ADMIN_PASSWORD` | strong one-time bootstrap password meeting app policy; remove after first successful admin creation |
-| `SMTP_HOST` | authenticated TLS SMTP host for email verification/login OTP |
-| `SMTP_PORT` | provider port, usually `587` with STARTTLS |
-| `SMTP_USERNAME` | SMTP account |
-| `SMTP_PASSWORD` | SMTP secret |
-| `SMTP_FROM_EMAIL` | verified sender address |
-| `SMTP_STARTTLS` | `true` |
+| `EMAIL_PROVIDER` | `brevo` |
+| `BREVO_API_KEY` | Brevo transactional email API key; paste privately |
+| `BREVO_FROM_EMAIL` | sender email verified in your Brevo account |
 | `PORT` | leave unset; Render injects it (normally `10000`) |
 | `FORWARDED_ALLOW_IPS` | `*` only when the service is reachable exclusively through Render's managed ingress; do not expose the container directly |
 | `DATABASE_POOL_SIZE` | `3` (reduce idle Neon connections) |
@@ -50,6 +47,8 @@ Set these in Render Dashboard → Environment. Never put secret values in Git. U
 | `POSTGRES_UPLOAD_BUDGET_BYTES` | set a conservative limit appropriate to Neon storage |
 
 Neon `verify-full` requires a trusted root CA bundle and matches the supplied hostname. The Docker image's Debian CA bundle path is used above; validate the actual Neon chain with the deployed psycopg2/libpq build before relying on it. Do not replace this with `require`.
+
+Render Free restricts outbound SMTP ports. Configure Brevo transactional email and verify the sender address before deployment; delivery uses its HTTPS API. Brevo's free tier has sending limits, so check the account's current allowance. For local SMTP, set `EMAIL_PROVIDER=smtp` (the default), `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_FROM_EMAIL`, and `SMTP_STARTTLS`; Gmail requires an app password. Do not use console delivery in production.
 
 Upstash requires a `rediss://` connection and authentication token. The `redis-py` configuration retains certificate validation and hostname checking. The token must be URL-encoded if it has URI-special characters.
 
@@ -61,7 +60,7 @@ Create a Vercel project for `SIEM-ai/frontend`, framework Vite, build command `n
 
 ## First deploy and database initialization
 
-1. Create Neon and Upstash resources yourself, copy credentials directly into Render's environment UI, and configure the email SMTP provider.
+1. Create Neon and Upstash resources yourself, copy credentials directly into Render's environment UI, and configure Brevo transactional email with a verified sender.
 2. The fresh-install baseline is frozen in `backend/alembic/baseline/20261215_baseline.py`; `python -m app.scripts.render_migrate` safely applies it only to an empty schema and then runs the preserved migration chain. It refuses unknown non-empty schemas. CI exercises this path on a disposable database.
 3. Deploy with pre-deploy `python -m app.scripts.render_migrate`; verify `alembic current`, `/health`, login email OTP, RBAC, Redis rate limiting/counters, Gemini evidence controls, and authenticated `/api/v1/graph/health` plus `/api/v1/graph/visualization`.
 4. Confirm first-admin creation, then remove `ADMIN_PASSWORD` and redeploy. Existing admin accounts are not overwritten by bootstrap.

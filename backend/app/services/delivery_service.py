@@ -5,6 +5,8 @@ import ssl
 from email.message import EmailMessage
 from typing import Tuple
 
+import httpx
+
 from app.config import settings
 
 log = logging.getLogger("siem.delivery")
@@ -15,6 +17,38 @@ class DeliveryError(Exception):
 
 
 def send_email(to: str, subject: str, text: str, html_body: str) -> None:
+    if settings.EMAIL_PROVIDER == "brevo":
+        _send_brevo(to, subject, text, html_body)
+    elif settings.EMAIL_PROVIDER == "smtp":
+        _send_smtp(to, subject, text, html_body)
+    else:
+        raise DeliveryError("Email provider is not configured")
+
+
+def _send_brevo(to: str, subject: str, text: str, html_body: str) -> None:
+    api_key = settings.BREVO_API_KEY.get_secret_value()
+    sender = settings.BREVO_FROM_EMAIL
+    if not api_key or not sender:
+        raise DeliveryError("Email provider is not configured")
+
+    try:
+        response = httpx.post(
+            "https://api.brevo.com/v3/smtp/email",
+            headers={"api-key": api_key, "accept": "application/json"},
+            json={"sender": {"email": sender}, "to": [{"email": to}],
+                  "subject": subject, "textContent": text, "htmlContent": html_body},
+            timeout=10.0,
+            follow_redirects=False,
+        )
+    except httpx.HTTPError:
+        log.error("Brevo email delivery failed")
+        raise DeliveryError("Email delivery failed") from None
+    if not 200 <= response.status_code < 300:
+        log.error("Brevo email delivery failed with status %s", response.status_code)
+        raise DeliveryError("Email delivery failed")
+
+
+def _send_smtp(to: str, subject: str, text: str, html_body: str) -> None:
     sender = settings.SMTP_FROM_EMAIL or settings.SMTP_FROM
     if not (settings.SMTP_HOST and sender and settings.SMTP_USERNAME and settings.SMTP_PASSWORD):
         raise DeliveryError("Email provider is not configured")
@@ -40,7 +74,7 @@ def send_email(to: str, subject: str, text: str, html_body: str) -> None:
             smtp.send_message(msg)
     except (smtplib.SMTPException, OSError) as exc:
         log.error("SMTP delivery failed: %s", type(exc).__name__)  # never log content
-        raise DeliveryError("Email delivery failed") from exc
+        raise DeliveryError("Email delivery failed") from None
 
 
 def verification_email(name: str, otp: str, link: str) -> Tuple[str, str, str]:
